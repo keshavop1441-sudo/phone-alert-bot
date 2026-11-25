@@ -21,12 +21,20 @@ class TelegramLimitError(RuntimeError):
         self.wait_seconds = wait_seconds
 
 
+class NtfyLimitError(RuntimeError):
+    def __init__(self, reason: str, *, cap_reached: bool = False, wait_seconds: float | None = None):
+        super().__init__(reason)
+        self.cap_reached = cap_reached
+        self.wait_seconds = wait_seconds
+
+
 class AlertState:
     """Record one delivery attempt per matching event key and destination."""
 
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, timeout=15)
+        self.db.execute("PRAGMA journal_mode=DELETE")
         self.db.execute(
             """
             CREATE TABLE IF NOT EXISTS deliveries (
@@ -172,6 +180,41 @@ class AlertState:
 
     def reject_telegram_cap_notice(self, claim: str) -> None:
         self.reject_telegram_attempt(claim)
+
+    def _ntfy_tables(self) -> None:
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS ntfy_attempts (
+                id TEXT PRIMARY KEY,
+                sender_hash TEXT NOT NULL,
+                reserved_at REAL NOT NULL,
+                possibly_sent INTEGER NOT NULL
+            )"""
+        )
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS ntfy_attempts_sender ON ntfy_attempts(sender_hash, reserved_at)"
+        )
+
+    def reserve_ntfy_attempt(self, target: str, now: float, spacing: int, limit: int) -> str:
+        attempt = uuid4().hex
+        sender_hash = _hash(target)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self._ntfy_tables()
+            self.db.execute("DELETE FROM ntfy_attempts WHERE reserved_at <= ?", (now - 86400,))
+            latest, used = self.db.execute(
+                "SELECT MAX(reserved_at), SUM(possibly_sent) FROM ntfy_attempts WHERE sender_hash = ?",
+                (sender_hash,),
+            ).fetchone()
+            if latest is not None and now - latest < spacing:
+                raise NtfyLimitError("ntfy send spacing is active.", wait_seconds=latest + spacing - now)
+            if (used or 0) >= limit:
+                raise NtfyLimitError("ntfy 24-hour send cap reached.", cap_reached=True)
+            self.db.execute("INSERT INTO ntfy_attempts VALUES (?, ?, ?, 1)", (attempt, sender_hash, now))
+        return attempt
+
+    def reject_ntfy_attempt(self, attempt: str) -> None:
+        with self.db:
+            self.db.execute("UPDATE ntfy_attempts SET possibly_sent = 0 WHERE id = ?", (attempt,))
 
     def telegram_baseline(self) -> datetime | None:
         self.db.execute("CREATE TABLE IF NOT EXISTS bot_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")

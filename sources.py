@@ -40,18 +40,31 @@ OFFICIAL_FEEDS = (
     ("OpenAI News", "https://openai.com/news/rss.xml", "OpenAI"),
     ("Google DeepMind Blog", "https://deepmind.google/blog/rss.xml", "Alphabet / Google"),
     ("Google AI Blog", "https://blog.google/innovation-and-ai/technology/ai/rss/", "Alphabet / Google"),
+    ("Google Gemini Blog", "https://blog.google/products/gemini/rss/", "Alphabet / Google"),
     ("Anthropic Release Notes", "https://platform.claude.com/docs/en/release-notes/feed.xml", "Anthropic"),
     ("Amazon News", "https://www.aboutamazon.com/news.rss", "Amazon"),
     ("AWS News", "https://www.aboutamazon.com/news/aws.rss", "Amazon"),
     ("Nvidia Press Releases", "https://nvidianews.nvidia.com/cats/press_release.xml", "Nvidia"),
+    ("Nvidia Blog", "https://blogs.nvidia.com/feed/", "Nvidia"),
+    ("Nvidia Investor Press Releases", "https://investor.nvidia.com/rss/pressrelease.aspx", "Nvidia"),
+    ("Meta Newsroom", "https://about.fb.com/news/feed/", "Meta"),
+    ("Meta Investor Press Releases", "https://investor.atmeta.com/rss/pressrelease.aspx", "Meta"),
+    ("Microsoft Blog", "https://blogs.microsoft.com/feed/", "Microsoft"),
     ("AMD Press Releases", "https://ir.amd.com/news-events/press-releases/rss", "AMD"),
     ("Intel Press Releases", "https://www.intc.com/news-events/press-releases/rss", "Intel"),
+    ("Micron Press Releases", "https://investors.micron.com/rss/pressrelease.aspx", "Micron"),
+    ("SK Hynix Newsroom", "https://news.skhynix.com/feed/", "SK Hynix"),
     ("Samsung Newsroom", "https://news.samsung.com/global/feed", "Samsung"),
     ("Federal Reserve Monetary Policy", "https://www.federalreserve.gov/feeds/press_monetary.xml", "Fed Rate"),
     ("BLS Consumer Price Index", "https://www.bls.gov/feed/cpi.rss", "US Inflation"),
     ("OpenAI gpt-oss Releases", "https://github.com/openai/gpt-oss/releases.atom", "OpenAI"),
     ("DeepSeek-V3 Releases", "https://github.com/deepseek-ai/DeepSeek-V3/releases.atom", "DeepSeek"),
     ("Qwen3 Releases", "https://github.com/QwenLM/Qwen3/releases.atom", "Alibaba"),
+)
+OFFICIAL_MIRROR_FEEDS = (
+    ("Anthropic News", "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_news.xml", "Anthropic"),
+    ("Anthropic Research", "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_research.xml", "Anthropic"),
+    ("Anthropic Engineering", "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_engineering.xml", "Anthropic"),
 )
 ISSUER_EVENT_FEEDS = {
     "NVDA": "https://investor.nvidia.com/rss/event.aspx",
@@ -89,6 +102,7 @@ NEWS_GROUP_QUERIES = {
     "US AI labs": (
         ("OpenAI", '"OpenAI"'),
         ("Anthropic", '"Anthropic"'),
+        ("Thinking Machines Lab", '"Thinking Machines Lab" OR "Mira Murati"'),
         ("xAI", '"xAI"'),
     ),
     "Chinese AI labs": (
@@ -120,6 +134,24 @@ MACRO_AND_VOICE_NEWS_GROUPS = (
     ("Donald Trump", "Donald Trump", '"Donald Trump" OR "Trump"', TRUMP_TRIGGER_TERMS),
     ("US Inflation", "US Inflation", '"US inflation" OR "U.S. inflation" OR "CPI" OR "Consumer Price Index" OR "PCE inflation" OR "Core PCE" OR "PPI"', INFLATION_TRIGGER_TERMS),
     ("Fed Rate", "Fed Rate", '"Federal Reserve" OR "FOMC" OR "Fed rate" OR "Jerome Powell" OR "Fed Chair"', FED_TRIGGER_TERMS),
+)
+SOCIAL_NEWS_GROUPS = (
+    ("Google DeepMind & AI Studio", "Alphabet / Google", "x", ("googledeepmind", "googleaistudio", "geminiapp", "officiallogank", "_mohansolo")),
+    ("Google AI Leaders", "Alphabet / Google", "x", ("demishassabis", "jeffdean", "joshwoodward", "tulseedoshi", "barret_zoph")),
+    ("OpenAI Official & Execs", "OpenAI", "x", ("openai", "openaidevs", "sama", "gdb")),
+    ("OpenAI Product & Research", "OpenAI", "x", ("thsottiaux", "markchen90", "_catwu")),
+    ("Thinking Machines Lab", "Thinking Machines Lab", "x", ("thinkymachines", "miramurati", "johnschulman2")),
+    ("Anthropic & Claude Code", "Anthropic", "x", ("anthropicai", "claudeai", "bcherny", "alexalbert__", "trq212", "mikeyk")),
+    ("Nvidia", "Nvidia", "x", ("nvidia", "nvidiaai")),
+    ("DeepSeek", "DeepSeek", "x", ("deepseek_ai",)),
+    ("Alibaba / Qwen", "Alibaba", "x", ("alibaba_qwen",)),
+    ("Moonshot AI", "Moonshot AI", "x", ("kimi_moonshot",)),
+    ("Zhipu AI", "Zhipu AI", "x", ("zai_org",)),
+    ("Meta AI", "Meta", "x", ("aiatmeta",)),
+    ("Microsoft", "Microsoft", "x", ("microsoft", "msftresearch")),
+    ("Jim Cramer", "Jim Cramer", "x", ("jimcramer",)),
+    ("Michael Burry", "Michael Burry", "x", ("michaeljburry",)),
+    ("Donald Trump", "Donald Trump", "truth", ("realDonaldTrump",)),
 )
 WEIGHT_TAGS = {"safetensors", "pytorch", "gguf", "mlx", "onnx", "diffusers", "tensorflow", "flax", "jax"}
 ACCESSION = re.compile(r"\b(\d{10}-\d{2}-\d{6})\b")
@@ -270,9 +302,23 @@ def _rss_candidates(response: requests.Response, source: str, *, kind="news", en
 
 
 def fetch_official_rss(_now: datetime, *, name: str, url: str, entity: str,
-                       timeout: float) -> list[Candidate]:
+                       timeout: float, verified: bool = True) -> list[Candidate]:
     response = _get(url, timeout)
-    return _rss_candidates(response, name, entity=entity, verified=True)
+    return _rss_candidates(response, name, entity=entity, verified=verified)
+
+
+def _gnews_get(timeout: float, params: dict) -> requests.Response:
+    url = "https://news.google.com/rss/search"
+    _pace_gnews()
+    try:
+        return _get(url, timeout, params=params)
+    except requests.HTTPError as error:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        if status != 429:
+            raise
+        time.sleep(1.5)
+        _pace_gnews()
+        return _get(url, timeout, params=params)
 
 
 def fetch_google_news(
@@ -283,22 +329,63 @@ def fetch_google_news(
     timeout: float,
     trigger_terms: str = NEWS_TRIGGER_TERMS,
 ) -> list[Candidate]:
-    url = "https://news.google.com/rss/search"
     params = {
         "q": f"({query}) ({trigger_terms}) when:1d",
         "hl": "en-US", "gl": "US", "ceid": "US:en",
     }
-    _pace_gnews()
-    try:
-        response = _get(url, timeout, params=params)
-    except requests.HTTPError as error:
-        status = getattr(getattr(error, "response", None), "status_code", None)
-        if status != 429:
-            raise
-        time.sleep(1.5)
-        _pace_gnews()
-        response = _get(url, timeout, params=params)
+    response = _gnews_get(timeout, params)
     return _rss_candidates(response, f"Google News: {group}")
+
+
+def fetch_google_news_social(
+    _now: datetime,
+    *,
+    group: str,
+    entity: str,
+    platform: str,
+    accounts: tuple[str, ...],
+    timeout: float,
+) -> list[Candidate]:
+    if platform == "truth":
+        clauses = [f"site:truthsocial.com/@{handle}/posts" for handle in accounts]
+        source_name = f"Truth Social @{accounts[0]}"
+    elif platform == "x":
+        clauses = [f"site:x.com/{handle}/status" for handle in accounts]
+        source_name = f"X: {group}"
+    else:
+        raise ValueError("Invalid social platform")
+    if not clauses:
+        return []
+    site_query = f"({' OR '.join(clauses)})" if len(clauses) > 1 else clauses[0]
+    params = {
+        "q": f"{site_query} when:1d",
+        "hl": "en-US", "gl": "US", "ceid": "US:en",
+    }
+    response = _gnews_get(timeout, params)
+    single_account = accounts[0].lower() if len(accounts) == 1 else ""
+    items = []
+    for entry in _feeds_entries(response)[:100]:
+        title, url = _plain(entry.get("title", "")), entry.get("link", "")
+        if not title or not _http_url(url):
+            continue
+        provider = _plain(entry.get("source", {}).get("title", ""))
+        if provider and title.endswith(f" - {provider}"):
+            title = title[: -(len(provider) + 3)].strip()
+        for suffix in (" - X", " - Truth Social"):
+            if title.endswith(suffix):
+                title = title[: -len(suffix)].strip()
+        if not title or title.lstrip().startswith("@") or re.match(r"^(?:RT\s+@|reposted\b|retweet(?:ed)?\b)", title, re.I):
+            continue
+        summary = _plain(entry.get("summary", ""))
+        if summary.startswith(title):
+            summary = ""
+        items.append(Candidate(
+            title=title, url=url, source=source_name, kind="social",
+            published_at=_entry_time(entry), summary=summary[:3000],
+            entity=entity, external_id=entry.get("id", ""),
+            account=single_account, verified=True,
+        ))
+    return items
 
 
 def fetch_sec_regulator(_now: datetime, *, name: str, url: str, timeout: float,
@@ -486,37 +573,61 @@ def fetch_rss_bridge(_now: datetime, *, platform: str, account: str, url: str,
     return items
 
 
+def _chunk_x_accounts(accounts: tuple[str, ...], max_query_len: int = 512) -> list[tuple[str, ...]]:
+    suffix = ") -is:retweet"
+    overhead = 1 + len(suffix)
+    batches: list[tuple[str, ...]] = []
+    current: list[str] = []
+    current_len = overhead
+    for handle in accounts:
+        clause = f"from:{handle}"
+        added = len(clause) + (4 if current else 0)
+        if current and current_len + added > max_query_len:
+            batches.append(tuple(current))
+            current = [handle]
+            current_len = overhead + len(clause)
+        else:
+            current.append(handle)
+            current_len += added
+    if current:
+        batches.append(tuple(current))
+    return batches
+
+
 def fetch_x_api(now: datetime, *, token: str, accounts: tuple[str, ...],
-                timeout: float) -> list[Candidate]:
+                timeout: float, window_minutes: int = 90) -> list[Candidate]:
     accounts = tuple(handle for handle in accounts if handle in SOCIAL_ACCOUNTS)
     if not accounts:
         return []
-    query = " OR ".join(f"from:{handle}" for handle in accounts)
-    response = _get(
-        "https://api.x.com/2/tweets/search/recent", timeout,
-        headers={"Authorization": f"Bearer {token}"},
-        params={
-            "query": f"({query}) -is:retweet", "max_results": 100,
-            "start_time": (now - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "tweet.fields": "created_at,author_id,note_tweet", "expansions": "author_id",
-        },
-    )
-    data = response.json()
-    users = {str(user["id"]): user["username"].lower() for user in data.get("includes", {}).get("users", [])}
+    start_time = (now - timedelta(minutes=window_minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
     items = []
-    for post in data.get("data", []):
-        account = users.get(str(post.get("author_id", "")))
-        post_id = str(post.get("id", ""))
-        stamp = _iso_datetime(post.get("created_at"))
-        body = (post.get("note_tweet") or {}).get("text") or post.get("text", "")
-        if account not in accounts or not post_id.isdigit() or not body or stamp is None:
-            continue
-        items.append(Candidate(
-            title=body[:230], url=f"https://x.com/{account}/status/{post_id}",
-            source=f"X @{account}", kind="social", published_at=stamp, summary=body[:3000],
-            entity=SOCIAL_ACCOUNTS[account], external_id=f"x:{post_id}",
-            account=account, verified=True,
-        ))
+    for batch in _chunk_x_accounts(accounts):
+        query = " OR ".join(f"from:{handle}" for handle in batch)
+        response = _get(
+            "https://api.x.com/2/tweets/search/recent", timeout,
+            headers={"Authorization": f"Bearer {token}"},
+            params={
+                "query": f"({query}) -is:retweet", "max_results": 100,
+                "start_time": start_time,
+                "tweet.fields": "created_at,author_id,note_tweet", "expansions": "author_id",
+            },
+        )
+        data = response.json()
+        users = {str(user["id"]): user["username"].lower() for user in data.get("includes", {}).get("users", [])}
+        batch_set = set(batch)
+        for post in data.get("data", []):
+            account = users.get(str(post.get("author_id", "")))
+            post_id = str(post.get("id", ""))
+            stamp = _iso_datetime(post.get("created_at"))
+            body = (post.get("note_tweet") or {}).get("text") or post.get("text", "")
+            if account not in batch_set or not post_id.isdigit() or not body or stamp is None:
+                continue
+            items.append(Candidate(
+                title=body[:230], url=f"https://x.com/{account}/status/{post_id}",
+                source=f"X @{account}", kind="social", published_at=stamp, summary=body[:3000],
+                entity=SOCIAL_ACCOUNTS[account], external_id=f"x:{post_id}",
+                account=account, verified=True,
+            ))
     return items
 
 
@@ -579,8 +690,12 @@ def fetch_issuer_calls(now: datetime, *, ticker: str, feed_url: str,
                 or urlsplit(page_url).hostname != issuer_host):
             continue
         day = re.match(r"^(\d{1,2}/\d{1,2}/\d{4})\s*:", title)
-        if day and datetime.strptime(day.group(1), "%m/%d/%Y").date() < now.date() - timedelta(days=1):
-            continue
+        if day:
+            try:
+                if datetime.strptime(day.group(1), "%m/%d/%Y").date() < now.date() - timedelta(days=1):
+                    continue
+            except ValueError:
+                pass
         page = _get(page_url, timeout)
         calendar_link = ICAL_LINK.search(page.text)
         if not calendar_link:
@@ -632,6 +747,11 @@ def get_sources(settings: Settings) -> list[Source]:
         for name, url, entity in OFFICIAL_FEEDS
         if entity in enabled
     ]
+    sources.extend(
+        (name, partial(fetch_official_rss, name=name, url=url, entity=entity, timeout=timeout, verified=False))
+        for name, url, entity in OFFICIAL_MIRROR_FEEDS
+        if entity in enabled
+    )
     for group, entries in NEWS_GROUP_QUERIES.items():
         fragments = [fragment for entity, fragment in entries if entity in enabled]
         if fragments:
@@ -644,6 +764,16 @@ def get_sources(settings: Settings) -> list[Source]:
             sources.append((
                 f"Google News: {group}",
                 partial(fetch_google_news, group=group, query=query, trigger_terms=trigger_terms, timeout=timeout),
+            ))
+    for group, entity, platform, accounts in SOCIAL_NEWS_GROUPS:
+        if entity in enabled:
+            source_name = f"Truth Social @{accounts[0]}" if platform == "truth" else f"X: {group}"
+            sources.append((
+                source_name,
+                partial(
+                    fetch_google_news_social,
+                    group=group, entity=entity, platform=platform, accounts=accounts, timeout=timeout,
+                ),
             ))
     sources.extend(
         (f"Hugging Face: {org}", partial(fetch_hugging_face, org=org, entity=entity, timeout=timeout))
@@ -681,6 +811,12 @@ def get_sources(settings: Settings) -> list[Source]:
     if settings.x_bearer_token and settings.x_accounts:
         sources.append((
             "X API",
-            partial(fetch_x_api, token=settings.x_bearer_token, accounts=settings.x_accounts, timeout=timeout),
+            partial(
+                fetch_x_api,
+                token=settings.x_bearer_token,
+                accounts=settings.x_accounts,
+                timeout=timeout,
+                window_minutes=min(settings.news_max_age_minutes, 120),
+            ),
         ))
     return sources

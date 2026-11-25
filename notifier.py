@@ -11,12 +11,12 @@ import sqlite3
 from time import sleep, time
 from typing import TYPE_CHECKING
 from unicodedata import category
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
 from config import CHANNELS, ConfigurationError
-from state import AlertState, WhatsAppLimitError, TelegramLimitError
+from state import AlertState, NtfyLimitError, TelegramLimitError, WhatsAppLimitError
 
 if TYPE_CHECKING:
     from config import Settings
@@ -38,9 +38,10 @@ WHATSAPP_ERRORS = {
 class DeliveryError(RuntimeError):
     """Indicates whether a failed attempt might already have been accepted."""
 
-    def __init__(self, message: str, *, uncertain: bool) -> None:
+    def __init__(self, message: str, *, uncertain: bool, per_alert: bool = False) -> None:
         super().__init__(message)
         self.uncertain = uncertain
+        self.per_alert = per_alert
 
 
 class DeliveryDeferred(DeliveryError):
@@ -63,8 +64,16 @@ def _source_url(value: str) -> str:
             and url.username is None
             and not any(character.isspace() or ord(character) < 32 for character in value)
         ):
-            return requests.utils.requote_uri(value)
-    except (ValueError, requests.exceptions.RequestException):
+            host = url.hostname.encode("idna").decode("ascii")
+            if ":" in host:
+                host = f"[{host}]"
+            port = url.port
+            netloc = f"{host}:{port}" if port is not None else host
+            rebuilt = urlunsplit((url.scheme, netloc, url.path, url.query, url.fragment))
+            quoted = requests.utils.requote_uri(rebuilt)
+            quoted.encode("ascii")
+            return quoted
+    except (ValueError, UnicodeError, requests.exceptions.RequestException):
         pass
     return ""
 
@@ -72,6 +81,29 @@ def _source_url(value: str) -> str:
 def _heading(alert: Alert) -> str:
     icon = "🚨" if alert.urgency.upper() == "CRITICAL" else "⚡"
     return _one_line(f"{icon} {alert.urgency.upper()} [{alert.category}] | {alert.entity}", 180)
+
+
+def _ntfy_title(alert: Alert) -> str:
+    return _one_line(f"[{alert.category}] {alert.entity}", 180)
+
+
+def _ntfy_body(alert: Alert, url: str) -> str:
+    lines = [_one_line(alert.title, 300)]
+    meta = []
+    if alert.source:
+        meta.append(f"Source: {_one_line(alert.source, 120)}")
+    if alert.published_at is not None:
+        stamp = (
+            alert.published_at.astimezone(timezone.utc)
+            if alert.published_at.utcoffset() is not None
+            else alert.published_at
+        )
+        meta.append(stamp.strftime("%Y-%m-%d %H:%M UTC"))
+    if meta:
+        lines.append(" · ".join(meta))
+    if url:
+        lines.append(url)
+    return "\n".join(lines)
 
 
 def _telegram_chunks(text: str, limit: int = 4096) -> list[str]:
@@ -257,29 +289,65 @@ class Notifier:
                 return
             raise DeliveryError("Telegram returned an unconfirmed response.", uncertain=True)
 
+    def _reserve_ntfy_attempt(self, state: AlertState, target: str) -> str:
+        spacing = self.settings.send_spacing_seconds
+        limit = self.settings.max_sends_per_24h
+        try:
+            return state.reserve_ntfy_attempt(target, time(), spacing, limit)
+        except NtfyLimitError as error:
+            if error.wait_seconds is None or error.wait_seconds >= self.settings.poll_seconds:
+                raise
+            sleep(error.wait_seconds)
+            return state.reserve_ntfy_attempt(target, time(), spacing, limit)
+
     def _ntfy(self, alert: Alert) -> None:
         if not self.settings.ntfy_url:
             raise DeliveryError("An ntfy topic URL is required.", uncertain=False)
 
         is_critical = alert.urgency.upper() == "CRITICAL"
-        headers = {
-            "Content-Type": "text/plain; charset=utf-8",
-            "X-Title": Header(_heading(alert), "utf-8").encode(linesep=" "),
-            "X-Priority": "5" if is_critical else "4",
-            "X-Tags": "rotating_light" if is_critical else "zap",
-        }
-        url = _source_url(alert.url)
-        if url:
-            headers["X-Click"] = url
+        try:
+            url = _source_url(alert.url)
+            encoded_title = Header(_ntfy_title(alert), "utf-8").encode(linesep=" ")
+            encoded_title.encode("ascii")
+            headers = {
+                "Content-Type": "text/plain; charset=utf-8",
+                "X-Title": encoded_title,
+                "X-Priority": "5" if is_critical else "4",
+                "X-Tags": "rotating_light" if is_critical else "zap",
+            }
+            if url:
+                url.encode("ascii")
+                headers["X-Click"] = url
+            body = _ntfy_body(alert, url).encode("utf-8")
+        except (UnicodeEncodeError, ValueError):
+            raise DeliveryError("ntfy alert could not be formatted.", uncertain=False, per_alert=True) from None
+
         if self.settings.ntfy_token:
             headers["Authorization"] = f"Bearer {self.settings.ntfy_token}"
 
-        response = self._post(
-            "ntfy",
-            self.settings.ntfy_url,
-            headers=headers,
-            data=_one_line(alert.title, 300).encode("utf-8"),
-        )
+        post_attempted = False
+        try:
+            with AlertState(self.settings.state_path) as state:
+                try:
+                    attempt = self._reserve_ntfy_attempt(state, self.settings.ntfy_url)
+                except NtfyLimitError as error:
+                    raise DeliveryDeferred(str(error), uncertain=False) from None
+                try:
+                    post_attempted = True
+                    response = self._post(
+                        "ntfy",
+                        self.settings.ntfy_url,
+                        retry_429=True,
+                        headers=headers,
+                        data=body,
+                    )
+                except DeliveryError as error:
+                    if not error.uncertain:
+                        state.reject_ntfy_attempt(attempt)
+                    raise
+        except (sqlite3.Error, OSError):
+            raise DeliveryError("ntfy safety state is unavailable.", uncertain=post_attempted) from None
+
         if response.get("event") != "message" or not response.get("id"):
             raise DeliveryError("ntfy returned an unconfirmed response.", uncertain=True)
 
@@ -381,41 +449,59 @@ class Notifier:
         ):
             raise DeliveryError("WhatsApp returned an unconfirmed response.", uncertain=True)
 
-    def _post(self, service: str, url: str, **kwargs) -> dict:
-        try:
-            response = requests.post(
-                url, timeout=self.settings.http_timeout, allow_redirects=False, **kwargs
-            )
-        except requests.exceptions.ConnectTimeout:
-            raise DeliveryError(f"{service} did not connect before the timeout.", uncertain=False) from None
-        except (
-            requests.exceptions.InvalidHeader,
-            requests.exceptions.InvalidSchema,
-            requests.exceptions.InvalidURL,
-            requests.exceptions.MissingSchema,
-        ):
-            raise DeliveryError(f"{service} request configuration is invalid.", uncertain=False) from None
-        except requests.exceptions.RequestException:
-            raise DeliveryError(f"{service} request ended without confirmation.", uncertain=True) from None
+    def _post(self, service: str, url: str, *, retry_429: bool = False, **kwargs) -> dict:
+        attempts = 2 if retry_429 else 1
+        for attempt in range(attempts):
+            try:
+                response = requests.post(
+                    url, timeout=self.settings.http_timeout, allow_redirects=False, **kwargs
+                )
+            except requests.exceptions.ConnectTimeout:
+                raise DeliveryError(f"{service} did not connect before the timeout.", uncertain=False) from None
+            except (
+                requests.exceptions.InvalidHeader,
+                requests.exceptions.InvalidSchema,
+                requests.exceptions.InvalidURL,
+                requests.exceptions.MissingSchema,
+                UnicodeEncodeError,
+            ):
+                raise DeliveryError(f"{service} request configuration is invalid.", uncertain=False) from None
+            except requests.exceptions.RequestException:
+                raise DeliveryError(f"{service} request ended without confirmation.", uncertain=True) from None
 
-        status = response.status_code
-        if not 200 <= status < 300:
-            uncertain = not (400 <= status < 500 and status != 408)
-            if service == "WhatsApp" and not uncertain:
-                try:
-                    payload = response.json()
-                except ValueError:
-                    payload = None
-                error = payload.get("error") if isinstance(payload, dict) else None
-                code = error.get("code") if isinstance(error, dict) else None
-                if isinstance(code, int) and code in WHATSAPP_ERRORS:
-                    raise DeliveryError(WHATSAPP_ERRORS[code], uncertain=False)
-            raise DeliveryError(f"{service} returned HTTP {status}.", uncertain=uncertain)
+            status = response.status_code
+            if status == 429 and retry_429 and attempt + 1 < attempts:
+                raw_retry = getattr(response, "headers", None)
+                retry_header = raw_retry.get("Retry-After") if hasattr(raw_retry, "get") else None
+                delay = 2.0
+                if retry_header is not None:
+                    try:
+                        parsed_delay = float(str(retry_header).strip())
+                        if parsed_delay >= 0:
+                            delay = min(10.0, parsed_delay)
+                    except ValueError:
+                        pass
+                sleep(delay)
+                continue
 
-        try:
-            body = response.json()
-        except ValueError:
-            raise DeliveryError(f"{service} returned an unreadable response.", uncertain=True) from None
-        if not isinstance(body, dict):
-            raise DeliveryError(f"{service} returned an unexpected response.", uncertain=True)
-        return body
+            if not 200 <= status < 300:
+                uncertain = not ((400 <= status < 500 and status != 408) or status in {502, 503, 504})
+                if service == "WhatsApp" and not uncertain:
+                    try:
+                        payload = response.json()
+                    except ValueError:
+                        payload = None
+                    error = payload.get("error") if isinstance(payload, dict) else None
+                    code = error.get("code") if isinstance(error, dict) else None
+                    if isinstance(code, int) and code in WHATSAPP_ERRORS:
+                        raise DeliveryError(WHATSAPP_ERRORS[code], uncertain=False)
+                raise DeliveryError(f"{service} returned HTTP {status}.", uncertain=uncertain)
+
+            try:
+                body = response.json()
+            except ValueError:
+                raise DeliveryError(f"{service} returned an unreadable response.", uncertain=True) from None
+            if not isinstance(body, dict):
+                raise DeliveryError(f"{service} returned an unexpected response.", uncertain=True)
+            return body
+        raise DeliveryError(f"{service} returned HTTP 429.", uncertain=False)

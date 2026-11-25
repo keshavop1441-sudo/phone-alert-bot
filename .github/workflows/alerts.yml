@@ -53,7 +53,7 @@ jobs:
     if: >-
       github.event.repository.private &&
       github.ref_name == github.event.repository.default_branch &&
-      ((github.event_name == 'workflow_dispatch' && inputs.dry_run) ||
+      ((github.event_name == 'workflow_dispatch' && inputs.dry_run && vars.HOSTED_POLL_ENABLED != 'true') ||
        (vars.ALERTS_SCHEDULE_ENABLED == 'true' &&
         (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))))
     runs-on: [self-hosted, linux, phone-alerts]
@@ -132,6 +132,35 @@ jobs:
           umask 077
           ALERT_STATE_PATH="$ALERT_STATE_DIR/seen_alerts.sqlite3" "$ALERT_PYTHON" bot.py --once
 
+  hosted_dry_run:
+    if: >-
+      github.event.repository.private &&
+      github.ref_name == github.event.repository.default_branch &&
+      vars.HOSTED_POLL_ENABLED == 'true' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Check out alert bot
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run tests and check public feeds
+        shell: bash
+        run: |
+          python -m unittest discover -s tests
+          python bot.py --once --dry-run
+
   hosted_poll:
     if: >-
       github.event.repository.private &&
@@ -158,12 +187,15 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .alert-state
-          key: phone-alert-state-${{ github.run_id }}
+          key: phone-alert-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: phone-alert-state-
 
       - name: Poll sources and send matching notifications
         env:
+          NOTIFY_CHANNEL: ${{ vars.NOTIFY_CHANNEL }}
           NOTIFICATION_CHANNELS: ${{ vars.NOTIFICATION_CHANNELS || 'ntfy' }}
+          SEND_SPACING_SECONDS: ${{ vars.SEND_SPACING_SECONDS }}
+          MAX_SENDS_PER_24H: ${{ vars.MAX_SENDS_PER_24H }}
           NTFY_URL: ${{ secrets.NTFY_URL }}
           NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
           NTFY_MIN_URGENCY: ${{ vars.NTFY_MIN_URGENCY || 'high' }}
@@ -188,9 +220,22 @@ jobs:
           mkdir -p .alert-state
           ALERT_STATE_PATH=".alert-state/seen_alerts.sqlite3" python bot.py --once
 
-      - name: Save deduplication state
+      - name: Verify deduplication state
+        id: verify_state
         if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f .alert-state/seen_alerts.sqlite3-journal .alert-state/seen_alerts.sqlite3-wal .alert-state/seen_alerts.sqlite3-shm
+          if [ -f .alert-state/seen_alerts.sqlite3 ] && python -c "import sqlite3, sys; con = sqlite3.connect('.alert-state/seen_alerts.sqlite3'); res = con.execute('PRAGMA integrity_check').fetchone(); con.close(); sys.exit(0 if res == ('ok',) else 1)"; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save deduplication state
+        if: always() && steps.verify_state.outputs.valid == 'true'
         uses: actions/cache/save@v4
         with:
           path: .alert-state
-          key: phone-alert-state-${{ github.run_id }}
+          key: phone-alert-state-${{ github.run_id }}-${{ github.run_attempt }}

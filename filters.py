@@ -23,6 +23,7 @@ ENTITY_ALIASES = {
     "Microsoft": (r"Microsoft", r"(?-i:MSFT)"),
     "OpenAI": (r"OpenAI",),
     "Anthropic": (r"Anthropic",),
+    "Thinking Machines Lab": (r"Thinking Machines(?:\s+Lab)?", r"Mira Murati"),
     "Meta": (r"Meta(?:\s+(?:AI|Platforms|Superintelligence Labs))?", r"(?-i:META)"),
     "xAI": (r"xAI",),
     "AMD": (r"Advanced Micro Devices", r"(?-i:AMD)"),
@@ -115,6 +116,11 @@ GOVERNANCE = (
     ("board", r"\bboard\b.{0,55}\b(?:appoints?|elects?|resigns?|votes? to|approves?|rejects?|expands?|forms? a (?:special|independent) committee)\b|\b(?:nominates?|adds?|appoints?|elects?)\b.{0,50}\b(?:to (?:its |the )?board|(?:new|independent) director)\b"),
 )
 
+AI_ENTITIES = frozenset({
+    "OpenAI", "Alphabet / Google", "Anthropic", "Thinking Machines Lab", "xAI",
+    "DeepSeek", "Alibaba", "Moonshot AI", "Zhipu AI", "ByteDance",
+    "Meta", "Microsoft", "Amazon", "Nvidia",
+})
 AI_EXPLICIT = re.compile(
     r"\b(?:(?:reset(?:s|ting)?|refresh(?:es|ed)?|lift(?:s|ed)?|rais(?:es|ed)|increas(?:es|ed)|"
     r"expand(?:s|ed)?|doubl(?:es|ed)|restor(?:es|ed)|replenish(?:es|ed)?|lower(?:s|ed)?|cut(?:s)?|chang(?:es|ed)|updat(?:es|ed))\b.{0,60}\b"
@@ -126,9 +132,13 @@ AI_EXPLICIT = re.compile(
     re.I,
 )
 AI_API_PRICE = re.compile(
-    r"\b(?:api|inference|(?:input|output) token(?:s)?)\b.{0,50}\b(?:price|pricing|cost|cheaper)\b.{0,45}"
-    r"\b(?:cut|drop|lower|reduc|cheaper)\w*\b|\b(?:cuts?|lowers?|reduc\w+|drops?|cheaper)\b"
-    r".{0,70}\b(?:api|inference|token) (?:price|pricing|cost)\w*\b",
+    r"\b(?:api|inference|(?:input|output) token(?:s)?|billing|pricing)\b.{0,50}"
+    r"\b(?:price|pricing|cost|cheaper|billing)\b.{0,45}"
+    r"\b(?:cut|drop|lower|reduc|cheaper|increas|rais|hike|chang|updat|new|tier|introduc)\w*\b|"
+    r"\b(?:cuts?|lowers?|reduc\w+|drops?|cheaper|increas(?:es?|ed|ing)|rais(?:es?|ed|ing)|"
+    r"hikes?|chang(?:es?|ed|ing)|updat(?:es?|ed|ing))\b.{0,70}"
+    r"\b(?:api|inference|token|context|cache|batch)\s+(?:price|pricing|cost|billing)\w*\b|"
+    r"\b(?:api|token|billing)\s+(?:price|pricing|cost|billing)?\s*(?:update|change|cut|increase|reduction|hike)\b",
     re.I,
 )
 AI_RELEASE = re.compile(
@@ -145,7 +155,7 @@ AI_MODEL_TERMS = re.compile(
 )
 MODEL_NAME = re.compile(
     r"(?<!\w)(?:(?:gpt[- ](?:oss(?:[- ]\d+b)?|image[- ]?\d+(?:\.\d+)*|\d+(?:\.\d+)*)(?:[- ](?:mini|nano|pro|turbo))?)|"
-    r"(?:gemini|gemma|grok|llama|qwen|mistral|kimi|doubao|seedance|seedream|glm|deepseek|nemotron)[- ]?(?:v|r|k)?\d+(?:\.\d+)*(?:[- ](?:pro|flash|lite|turbo|thinking|preview|max|coder))?|"
+    r"(?:gemini|gemma|grok|llama|qwen|mistral|kimi|doubao|seedance|seedream|glm|deepseek|nemotron|inkling)[- ]?(?:v|r|k)?\d+(?:\.\d+)*(?:[- ](?:pro|flash|lite|turbo|thinking|preview|max|coder|mini))?|"
     r"(?:amazon[- ])?nova[- ]?(?:\d+(?:\.\d+)*|pro|lite|micro|premier|sonic|reel|omni)|"
     r"(?:claude[- ](?:opus|sonnet|haiku)[- ]\d+(?:\.\d+)*|claude[- ]\d+(?:\.\d+)*[- ](?:opus|sonnet|haiku))|"
     r"(?:openai[- ])?o[1-9](?:[- ](?:pro|mini))?)(?!\w|\.\d)",
@@ -155,6 +165,64 @@ AI_DERIVATIVE = re.compile(
     r"\b(?:lora|qlora|gguf|gptq|awq|onnx|mlx|int[248]|fp[48]|adapter|quantiz\w+|"
     r"finetun(?:e|ed|ing)|fine[- ]tun(?:e|ed|ing)|paper only|dataset|collection|"
     r"api wrapper|rumou?r|leak(?:s|ed)?)\b",
+    re.I,
+)
+SOCIAL_NOISE = re.compile(
+    r"^\s*(?:@|rt\s+@|we(?:'re| are) hiring\b|join (?:our|the) team\b|"
+    r"come (?:visit|see|meet) us at\b|see you at\b|happy (?:new year|thanksgiving|holidays|birthday)\b|"
+    r"good morning\b)",
+    re.I,
+)
+SOCIAL_RETROSPECTIVE = re.compile(
+    r"\b(?:(?:it(?:'s|’s| has) been|been)\s+(?:\w+\s+){0,3}(?:days?|weeks?|months?|years?)\s+since\b|"
+    r"since we (?:launched|released|introduced|shipped|unveiled|announced|open[- ]sourced)\b|"
+    r"(?:one|two|three|a|\d+)\s+(?:weeks?|months?|years?)\s+(?:ago|later)\b)",
+    re.I,
+)
+SOCIAL_RELEASE = re.compile(
+    r"\b(?:launch(?:es|ed|ing)?|releas(?:e|es|ed|ing)|unveil(?:s|ed|ing)?|introduc(?:e|es|ed|ing)|"
+    r"debut(?:s|ed|ing)?|open[- ]sourc(?:e|es|ed|ing)|drop(?:s|ped|ping)?|announc(?:e|es|ed|ing)|"
+    r"now available|generally available|available now|out now|now live|live now|"
+    r"rolling out|shipping|just shipped|today we(?:'re| are) (?:launching|releasing|introducing|announcing|shipping|open[- ]sourcing|bringing))\b",
+    re.I,
+)
+SOCIAL_AI_PRODUCT = re.compile(
+    r"\b(?:claude code|codex|gemini|ai studio|antigravity|mcp|model context protocol|"
+    r"tinker|inkling|chatgpt|claude|api|sdk|cli|agents?|agentic|computer use|"
+    r"deep research|canvas|artifacts?|voice mode|realtime|reasoning|thinking mode|"
+    r"context window|tool use|function calling|structured outputs?|batch api|"
+    r"prompt caching|fine[- ]?tuning|evals?|sandbox|workspace|ide|extension|plugin|"
+    r"model weights|open[- ]weights|checkpoints?|models?|platform|developer|"
+    r"cuda|tensorrt|blackwell|rubin|triton|vllm|sglang|llama|copilot|foundry|azure ai|"
+    r"fp[48]|int[48]|mlx|onnx|quantiz\w+|dataset)\b",
+    re.I,
+)
+SOCIAL_OUTAGE = re.compile(
+    r"\b(?:outage|incident|degraded performance|elevated error rates?|service disruption|"
+    r"experiencing issues|investigating (?:an )?(?:issue|outage|errors|elevated)|"
+    r"downtime|partial outage|major outage)\b",
+    re.I,
+)
+SOCIAL_RESEARCH = re.compile(
+    r"\b(?:benchmark(?:s)?|sota|state[- ]of[- ]the[- ]art|technical report|research paper|"
+    r"new paper|system card|model card|eval(?:uation)?s?|leaderboard|"
+    r"swe[- ]bench|gpqa|aime|arc[- ]agi|mmlu|humanity'?s last exam)\b",
+    re.I,
+)
+SOCIAL_RESEARCH_VERB = re.compile(
+    r"\b(?:publish(?:es|ed|ing)?|releas(?:e|es|ed|ing)|shar(?:e|es|ed|ing)|"
+    r"scor(?:e|es|ed|ing)|beats?|tops?|achiev(?:e|es|ed|ing)|outperforms?|"
+    r"introducing|new|our|paper|report|card|results?)\b",
+    re.I,
+)
+SOCIAL_ORG = re.compile(
+    r"\b(?:joining|joined|stepping down|leaving|co-?founder|new role|leading|"
+    r"acquir(?:e|es|ed|ing)|acquisition|funding|series [a-f]|valuation|partnership)\b",
+    re.I,
+)
+SOCIAL_ORG_ROLE = re.compile(
+    r"\b(?:ceo|cfo|coo|cto|cro|cpo|president|vp|vice president|head of|chief|board|"
+    r"openai|anthropic|deepmind|google|thinking machines|nvidia|meta|microsoft|lab|team)\b",
     re.I,
 )
 MARKET_POST = re.compile(
@@ -175,14 +243,25 @@ CRAMER_ACTION = re.compile(
     r"sells?|selling|short(?:s|ing)?)\b|(?<!best\s)\bbuy(?:s|ing)?\b",
     re.I,
 )
-CRAMER_SCOPE = re.compile(
-    r"\b(?:ai|chips?|semiconductors?|stocks?|stock market|market|crash|rally|recession|fed|inflation)\b",
+CRAMER_STRONG_CALL = re.compile(
+    r"\b(?:crash|bubble|bear market|recession|sell[- ]?off|sell|sells|selling|"
+    r"short|shorts|shorting|warns?|bullish|bearish)\b|(?<!best\s)\bbuy(?:s|ing)?\b",
+    re.I,
+)
+CRAMER_SOCIAL_CALL = re.compile(
+    r"\b(?:buy|buys|buying|sell|sells|selling|short|shorts|shorting|bullish|bearish|"
+    r"warns?|crash|bubble|recession|sell[- ]?off|bear market|upgrade|downgrade|earnings|guidance|fed|rates?|tariffs?)\b",
     re.I,
 )
 BURRY_MENTION = re.compile(r"\b(?:michael burry|scion asset management)\b", re.I)
 BURRY_ACTION = re.compile(
     r"\b(?:short|shorts|shorting|puts?|13f|portfolio|crash|bubble|warns?|bets?|stakes?|"
-    r"buys?|sells?|stocks?|market|nvidia|ai|eyes?)\b",
+    r"buys?|sells?|disclos(?:es?|ed)|reveals?|dumps?|exits?|loads?\s+up|bearish|bullish)\b",
+    re.I,
+)
+BURRY_SOCIAL_CALL = re.compile(
+    r"\b(?:short|shorts|shorting|puts?|13f|portfolio|crash|bubble|warns?|bets?|stakes?|"
+    r"buys?|sells?|bearish|bullish|recession|overvalued|valuation|fed|rates?|inflation|tariffs?|earnings)\b",
     re.I,
 )
 BURRY_CRITICAL = re.compile(r"\b(?:short|shorts|shorting|puts?|13f|crash|bubble|warns?)\b", re.I)
@@ -221,9 +300,15 @@ FED_ACTION = re.compile(
     r"fomc minutes|hawkish|dovish|quantitative tightening|powell\s+(?:says?|warns?|signals?|hints?))\b",
     re.I,
 )
-FED_DECISION = re.compile(
-    r"\b(?:rate cuts?|rate hikes?|cuts? rates?|raises? rates?|hikes? rates?|holds? rates?|"
-    r"keeps? rates?|leaves? rates? unchanged|basis points?|fomc\s+(?:statement|decision))\b",
+FED_SPECULATION = re.compile(
+    r"\b(?:looks? locked in|likely|expected to|odds of|traders? bet(?:ting)?|"
+    r"could|may|might|weighs?|preview|seen (?:cutting|hiking|raising|holding)|"
+    r"bets? on|priced in|pricing in|chance of|probability of)\b",
+    re.I,
+)
+FED_CONFIRMED_DECISION = re.compile(
+    r"\b(?:cuts?|raises?|hikes?|holds?|keeps?|leaves?)\s+(?:interest\s+|benchmark\s+|key\s+)?rates?\b|"
+    r"\bfomc\s+(?:statement|decision)\b",
     re.I,
 )
 MATERIAL_8K = {
@@ -375,11 +460,19 @@ def _macro_or_voice_match(title: str, hinted_entity: str, verified: bool) -> tup
         return "Michael Burry", "MICHAEL BURRY", urgency, family
     if CRAMER_MENTION.search(title) and CRAMER_ACTION.search(title):
         matched_entity = next((e for e, p in ENTITY_PATTERNS.items() if p.search(title)), "")
-        if matched_entity or CRAMER_SCOPE.search(title):
+        if matched_entity or CRAMER_STRONG_CALL.search(title):
             family = f"cramer-{matched_entity.casefold()}" if matched_entity else "cramer-market"
             return "Jim Cramer", "JIM CRAMER", "HIGH", family
     trump_match = TRUMP_MENTION.search(title)
-    if trump_match and trump_match.start() <= 65 and TRUMP_ACTION.search(title) and TRUMP_POLICY.search(title):
+    if (
+        trump_match
+        and trump_match.start() <= 65
+        and (
+            (trump_match.start() <= 25 and TRUMP_ACTION.search(title))
+            or TRUMP_ACTION.search(title[trump_match.end():])
+        )
+        and TRUMP_POLICY.search(title)
+    ):
         urgency = "CRITICAL" if TRUMP_CRITICAL.search(title) else "HIGH"
         family = (
             "trump-tariffs" if re.search(r"\b(?:tariffs?|trade war|sanctions)\b", title, re.I)
@@ -398,8 +491,8 @@ def _macro_or_voice_match(title: str, hinted_entity: str, verified: bool) -> tup
         )
         return "US Inflation", "US INFLATION", "CRITICAL", family
     fed_match = FED_MENTION.search(title)
-    if fed_match and fed_match.start() <= 65 and FED_ACTION.search(title):
-        family = "fomc-decision" if FED_DECISION.search(title) else "fed-policy"
+    if fed_match and fed_match.start() <= 65 and FED_ACTION.search(title) and not FED_SPECULATION.search(title):
+        family = "fomc-decision" if FED_CONFIRMED_DECISION.search(title) else "fed-policy"
         return "Fed Rate", "FED RATE", "CRITICAL", family
     return None
 
@@ -441,13 +534,33 @@ def _news_match(title: str, hinted_entity: str, *, verified: bool = False) -> tu
 
 
 def _ai_match(entity: str, story: str) -> tuple[str, str, str, str] | None:
-    if entity in {"OpenAI", "Alphabet / Google"} and AI_EXPLICIT.search(story):
+    if entity in AI_ENTITIES and AI_EXPLICIT.search(story):
         return entity, "AI ACCESS", "HIGH", ""
     if AI_API_PRICE.search(story):
         return entity, "AI PRICING", "HIGH", ""
     named_model = _model_identity(story)
     if not AI_DERIVATIVE.search(story) and AI_RELEASE.search(story) and (named_model or AI_MODEL_TERMS.search(story)):
         return entity, "AI RELEASE", "HIGH", f"model:{named_model}" if named_model else ""
+    return None
+
+
+def _social_ai_match(entity: str, story: str) -> tuple[str, str, str, str] | None:
+    if SOCIAL_NOISE.search(story):
+        return None
+    if entity in AI_ENTITIES and AI_EXPLICIT.search(story):
+        return entity, "AI ACCESS", "HIGH", ""
+    if AI_API_PRICE.search(story):
+        return entity, "AI PRICING", "HIGH", ""
+    if SOCIAL_OUTAGE.search(story):
+        return entity, "AI OUTAGE", "HIGH", ""
+    if not SOCIAL_RETROSPECTIVE.search(story) and SOCIAL_RELEASE.search(story) and (
+        _model_identity(story) or AI_MODEL_TERMS.search(story) or SOCIAL_AI_PRODUCT.search(story)
+    ):
+        return entity, "AI RELEASE", "HIGH", ""
+    if SOCIAL_RESEARCH.search(story) and SOCIAL_RESEARCH_VERB.search(story):
+        return entity, "AI RESEARCH", "HIGH", ""
+    if _match(GOVERNANCE, story) or (SOCIAL_ORG.search(story) and SOCIAL_ORG_ROLE.search(story)):
+        return entity, "GOVERNANCE", "HIGH", ""
     return None
 
 
@@ -497,15 +610,27 @@ def _classification(candidate: Candidate, title: str) -> tuple[str, str, str, st
                 return None
             accounts = {account.lstrip("@").casefold(): name for account, name in SOCIAL_ACCOUNTS.items()}
             account = candidate.account.lstrip("@").casefold()
-            entity = _name(accounts.get(account, ""))
+            entity = _name(accounts.get(account, "")) if account else hinted_entity
             if not entity:
+                return None
+            if title.lstrip().startswith("@"):
                 return None
             story = _clean(f"{title} {candidate.summary}")
             if entity == "Donald Trump":
-                if account == "realdonaldtrump" and MARKET_POST.search(story):
+                if account in {"", "realdonaldtrump"} and MARKET_POST.search(story):
                     return entity, "TRUMP POST", "CRITICAL", ""
                 return None
-            return _ai_match(entity, story)
+            if entity == "Michael Burry":
+                if BURRY_SOCIAL_CALL.search(story):
+                    urgency = "CRITICAL" if BURRY_CRITICAL.search(story) else "HIGH"
+                    return entity, "MICHAEL BURRY", urgency, ""
+                return None
+            if entity == "Jim Cramer":
+                matched_entity = next((e for e, p in ENTITY_PATTERNS.items() if p.search(story)), "")
+                if CRAMER_SOCIAL_CALL.search(story) and (matched_entity or CRAMER_STRONG_CALL.search(story)):
+                    return entity, "JIM CRAMER", "HIGH", ""
+                return None
+            return _social_ai_match(entity, story)
         case "model":
             if not candidate.verified or not hinted_entity or AI_DERIVATIVE.search(title):
                 return None
@@ -522,8 +647,8 @@ def _display_title(candidate: Candidate, title: str, entity: str, category: str)
         body = _clean(candidate.summary)
         if category == "TRUMP POST" and not MARKET_POST.search(title):
             return next((sentence for sentence in re.split(r"(?<=[.!?])\s+", body) if MARKET_POST.search(sentence)), title)
-        if category.startswith("AI ") and not _ai_match(entity, title):
-            return next((sentence for sentence in re.split(r"(?<=[.!?])\s+", body) if _ai_match(entity, sentence)), body)
+        if category.startswith("AI ") and not _social_ai_match(entity, title):
+            return next((sentence for sentence in re.split(r"(?<=[.!?])\s+", body) if _social_ai_match(entity, sentence)), body)
     if candidate.kind != "filing" or not re.search(r"\b8-K\b", title, re.I):
         return title
     items = sorted(_filing_items(f"{title} {candidate.summary}") & MATERIAL_8K)
@@ -553,15 +678,14 @@ def classify(
         return None
     entity, category, urgency, family = matched
     if allowed_entities is not None and entity not in allowed_entities:
-        if not (category == "TRUMP POST" and entity == "Donald Trump"):
-            return None
+        return None
     title = _display_title(candidate, title, entity, category)
     keys = [f"url:{_digest(url)}"]
     if candidate.kind != "filing":
         keys.append(f"title:{_digest(f'{entity}|{_words(title)}')}")
     if candidate.external_id:
         keys.append(f"id:{_digest(f'{candidate.kind}|{candidate.external_id}')}")
-    if family:
+    if family and candidate.kind != "social":
         keys.append(f"event:{_digest(f'{entity}|{family}')}")
     if candidate.kind == "social" and candidate.summary:
         normalized_body = _words(_clean(candidate.summary))

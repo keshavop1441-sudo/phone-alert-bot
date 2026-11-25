@@ -212,7 +212,50 @@ class BotTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join()
-        self.assertEqual(received, [("/alerts", "5", candidate.title)])
+        self.assertEqual(len(received), 1)
+        path, priority, body = received[0]
+        self.assertEqual((path, priority), ("/alerts", "5"))
+        self.assertIn(candidate.title, body)
+        self.assertIn("Source: SEC", body)
+        self.assertIn("2026-11-24 11:59 UTC", body)
+        self.assertIn(candidate.url, body)
+
+    def test_per_alert_delivery_error_does_not_disable_channel(self):
+        second = Alert("Nvidia appoints CEO", "https://example.com/nvidia/new-ceo", "Nvidia",
+                       "GOVERNANCE", "HIGH", "Nvidia", ("url:ceo",))
+        self.notifier.channels.return_value = ("ntfy",)
+        self.notifier.send.side_effect = [
+            DeliveryError("bad header", uncertain=False, per_alert=True),
+            None,
+        ]
+        with self.assertLogs("phone-alerts", level="ERROR"):
+            self.assertEqual(deliver([ALERT, second], self.settings, self.notifier, NOW, False), (1, 1))
+        self.assertEqual(self.notifier.send.call_count, 2)
+
+    def test_seed_telegram_respects_allowed_entities(self):
+        from filters import classify
+
+        settings = replace(self.settings, notification_channels=("telegram",), enabled_entities=("Nvidia",))
+        outside = Candidate(
+            "Broadcom declares a $1 quarterly dividend", "https://example.com/avgo",
+            "Reuters", "news", NOW - timedelta(minutes=1), entity="Broadcom", verified=True,
+        )
+        story_alert = classify(STORY, allowed_entities=("Nvidia",))
+        outside_alert = classify(outside)
+        self.assertIsNotNone(story_alert)
+        self.assertIsNotNone(outside_alert)
+        with patch("bot.get_sources", return_value=[("test", lambda _now: [STORY, outside])]), patch("bot.Notifier") as cls:
+            cls.return_value.channels.return_value = ("telegram",)
+            self.assertEqual(run_once(settings, now=NOW), 0)
+            cls.return_value.send.assert_not_called()
+        with AlertState(self.path) as state:
+            self.assertTrue(state.seen("telegram", story_alert.keys, NOW))
+            self.assertFalse(state.seen("telegram", outside_alert.keys, NOW))
+
+    def test_state_uses_delete_journal_mode(self):
+        with AlertState(self.path) as state:
+            mode = state.db.execute("PRAGMA journal_mode").fetchone()[0]
+        self.assertEqual(mode.lower(), "delete")
 
     def test_run_once_excludes_companies_outside_enabled_entities(self):
         starts_at = NOW + timedelta(hours=24)

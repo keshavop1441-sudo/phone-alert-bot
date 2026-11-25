@@ -1,4 +1,5 @@
 from dataclasses import replace
+from datetime import datetime, timezone
 from email.header import decode_header, make_header
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import requests
 
 from config import ConfigurationError, Settings
 from models import Alert
-from notifier import DeliveryError, Notifier
+from notifier import DeliveryDeferred, DeliveryError, Notifier
 from state import AlertState, WHATSAPP_DAILY_LIMIT
 
 
@@ -88,7 +89,8 @@ class NotifierTests(unittest.TestCase):
     @patch("notifier.requests.post")
     def test_ntfy_sends_max_priority_and_source_click(self, post):
         post.return_value = Mock(status_code=200, json=lambda: {"event": "message", "id": "abcdefgh"})
-        self.notifier.send("ntfy", ALERT)
+        stamped = replace(ALERT, published_at=datetime(2026, 11, 24, 15, 30, tzinfo=timezone.utc))
+        self.notifier.send("ntfy", stamped)
         args, kwargs = post.call_args
         self.assertEqual(args[0], "https://ntfy.example/topic")
         self.assertEqual(kwargs["headers"]["X-Priority"], "5")
@@ -96,12 +98,93 @@ class NotifierTests(unittest.TestCase):
         self.assertEqual(kwargs["headers"]["X-Click"], ALERT.url)
         self.assertEqual(kwargs["headers"]["Authorization"], "Bearer test-ntfy-token")
         title = str(make_header(decode_header(kwargs["headers"]["X-Title"])))
-        self.assertTrue(title.startswith("🚨 CRITICAL"))
-        self.assertEqual(kwargs["data"].decode(), ALERT.title)
+        self.assertEqual(title, "[AI Release] Company & Labs")
+        self.assertNotIn("🚨", title)
+        self.assertNotIn("⚡", title)
+        body = kwargs["data"].decode("utf-8")
+        self.assertIn(ALERT.title, body)
+        self.assertIn("Source: Official source", body)
+        self.assertIn("2026-11-24 15:30 UTC", body)
+        self.assertIn(ALERT.url, body)
 
         self.notifier.send("ntfy", replace(ALERT, urgency="HIGH"))
         self.assertEqual(post.call_args.kwargs["headers"]["X-Priority"], "4")
         self.assertEqual(post.call_args.kwargs["headers"]["X-Tags"], "zap")
+        high_title = str(make_header(decode_header(post.call_args.kwargs["headers"]["X-Title"])))
+        self.assertEqual(high_title, "[AI Release] Company & Labs")
+        self.assertNotIn("⚡", high_title)
+
+    @patch("notifier.requests.post")
+    def test_ntfy_idn_click_url_is_punycoded_and_ascii_safe(self, post):
+        post.return_value = Mock(status_code=200, json=lambda: {"event": "message", "id": "idn-1"})
+        idn_alert = replace(ALERT, url="https://bücher.example/pfad?q=ü")
+        self.notifier.send("ntfy", idn_alert)
+        click = post.call_args.kwargs["headers"]["X-Click"]
+        click.encode("ascii")
+        self.assertIn("xn--bcher-kva.example", click)
+        self.assertIn("%C3%BC", click)
+
+    @patch("notifier.sleep")
+    @patch("notifier.requests.post")
+    def test_ntfy_429_retries_once_with_bounded_retry_after(self, post, pause):
+        post.side_effect = [
+            Mock(status_code=429, headers={"Retry-After": "30"}),
+            Mock(status_code=200, json=lambda: {"event": "message", "id": "ok-after-429"}),
+        ]
+        self.notifier.send("ntfy", ALERT)
+        self.assertEqual(post.call_count, 2)
+        pause.assert_called_once_with(10.0)
+
+        pause.reset_mock()
+        post.reset_mock()
+        post.side_effect = [
+            Mock(status_code=429, headers={}),
+            Mock(status_code=429, headers={}),
+        ]
+        with self.assertRaises(DeliveryError) as exc:
+            self.notifier.send("ntfy", ALERT)
+        self.assertFalse(exc.exception.uncertain)
+        self.assertEqual(post.call_count, 2)
+        pause.assert_called_once_with(2.0)
+
+    @patch("notifier.requests.post")
+    def test_ntfy_502_503_504_are_not_uncertain(self, post):
+        for status in (502, 503, 504):
+            with self.subTest(status=status):
+                post.return_value = Mock(status_code=status)
+                with self.assertRaises(DeliveryError) as exc:
+                    self.notifier.send("ntfy", ALERT)
+                self.assertFalse(exc.exception.uncertain)
+
+    @patch("notifier.time")
+    @patch("notifier.sleep")
+    @patch("notifier.requests.post")
+    def test_ntfy_spacing_and_24h_cap(self, post, pause, current_time):
+        post.return_value = Mock(status_code=200, json=lambda: {"event": "message", "id": "spaced-1"})
+        settings = replace(self.settings, send_spacing_seconds=3, max_sends_per_24h=2)
+
+        def advance(seconds):
+            current_time.return_value += seconds
+
+        pause.side_effect = advance
+        current_time.return_value = 200_000
+        Notifier(settings).send("ntfy", ALERT)
+        current_time.return_value += 1
+        Notifier(settings).send("ntfy", ALERT)
+        pause.assert_called_once_with(2)
+        current_time.return_value += 3
+        with self.assertRaises(DeliveryDeferred):
+            Notifier(settings).send("ntfy", ALERT)
+        self.assertEqual(post.call_count, 2)
+
+    @patch("notifier.Header", side_effect=UnicodeEncodeError("ascii", "x", 0, 1, "bad"))
+    @patch("notifier.requests.post")
+    def test_ntfy_header_encoding_error_raises_per_alert_delivery_error(self, post, _header):
+        with self.assertRaises(DeliveryError) as exc:
+            self.notifier.send("ntfy", ALERT)
+        self.assertFalse(exc.exception.uncertain)
+        self.assertTrue(exc.exception.per_alert)
+        post.assert_not_called()
 
     @patch("config.load_dotenv")
     def test_watchlist_entities_and_ntfy_settings_parsing(self, _dotenv):

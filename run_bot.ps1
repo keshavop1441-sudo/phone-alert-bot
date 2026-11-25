@@ -13,22 +13,36 @@ if (-not (Test-Path -LiteralPath $activationScript) -or -not (Test-Path -Literal
 Set-Location -LiteralPath $projectDirectory
 . $activationScript
 
-# Native stderr is included in the same log. Redact Bot API tokens even if a
-# library unexpectedly includes a request URL in an exception.
+# Native stderr is included in the same log. Redact configured secrets even if a
+# library unexpectedly includes a request URL or token in an exception.
+$secretVarNames = @(
+    'TELEGRAM_BOT_TOKEN',
+    'NTFY_URL',
+    'NTFY_TOKEN',
+    'X_BEARER_TOKEN',
+    'FINNHUB_API_KEY',
+    'LLM_API_KEY',
+    'WHATSAPP_ACCESS_TOKEN'
+)
 $tokensToRedact = @()
-if ($env:TELEGRAM_BOT_TOKEN) {
-    $tokensToRedact += $env:TELEGRAM_BOT_TOKEN
+foreach ($varName in $secretVarNames) {
+    $envVal = [Environment]::GetEnvironmentVariable($varName)
+    if ($envVal) {
+        $tokensToRedact += $envVal
+    }
 }
+$secretPattern = '^\s*(?:export\s+)?(' + ($secretVarNames -join '|') + ')\s*=\s*(.*?)\s*$'
 if (Test-Path -LiteralPath $dotenvPath) {
     foreach ($setting in (Get-Content -LiteralPath $dotenvPath)) {
-        if ($setting -match '^\s*(?:export\s+)?TELEGRAM_BOT_TOKEN\s*=\s*(.*?)\s*$') {
-            $configuredToken = $Matches[1].Trim().Trim([char[]]@('"', "'"))
+        if ($setting -match $secretPattern) {
+            $configuredToken = $Matches[2].Trim().Trim([char[]]@('"', "'"))
             if ($configuredToken) {
                 $tokensToRedact += $configuredToken
             }
         }
     }
 }
+$tokensToRedact = @($tokensToRedact | Sort-Object -Unique -Descending { $_.Length })
 $ErrorActionPreference = 'Continue'
 $previousLauncherId = $env:PHONE_ALERT_LAUNCHER_PID
 $env:PHONE_ALERT_LAUNCHER_PID = [string]$PID

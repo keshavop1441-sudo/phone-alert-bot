@@ -161,7 +161,8 @@ def deliver(
                         state.complete(claim, uncertain=True)
                     else:
                         state.release(claim)
-                    unavailable.add(channel)
+                    if not error.per_alert:
+                        unavailable.add(channel)
                     if isinstance(error, DeliveryDeferred):
                         LOG.info("%s delivery deferred: %s", channel, error)
                     else:
@@ -196,7 +197,7 @@ def run_once(settings: Settings, *, dry_run: bool = False, now: datetime | None 
                     if candidate.published_at is None or candidate.published_at.utcoffset() is None:
                         continue
                     try:
-                        alert = classify(candidate)
+                        alert = classify(candidate, allowed_entities=allowed_entities)
                     except Exception as error:
                         LOG.warning("A candidate from %s failed filtering (%s).", candidate.source, type(error).__name__)
                         continue
@@ -396,7 +397,7 @@ def main() -> int:
     if not settings.sec_user_agent:
         LOG.warning("SEC feeds are disabled. Set SEC_USER_AGENT to enable them.")
     if not settings.bridges and not settings.x_bearer_token:
-        LOG.info("First-party social polling is disabled. Configure a bridge feed or an X token.")
+        LOG.info("Direct X API / RSS bridges are not configured; using built-in public social feeds.")
     try:
         while True:
             started = monotonic()

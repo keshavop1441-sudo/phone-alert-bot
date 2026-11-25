@@ -102,6 +102,10 @@ For a timestamp published by investor relations, create `earnings_schedule.json`
 
 ### X and Truth Social posts
 
+Built-in `$0` X and Truth Social monitoring runs automatically via Google News RSS queries for the tracked AI lab/dev accounts and Truth Social posts—no API key or third-party bridge is required.
+
+If you also want direct first-party social polling:
+
 1. In an RSS bridge you already have access to, such as RSSHub, RSS.app, or a compatible Nitter instance, obtain an RSS or Atom feed for each account. Use a separate feed per account. The original post URL and timestamp must be present in the item. A broken, delayed, or paywalled bridge can leave gaps. [RSSHub route documentation](https://docs.rsshub.app/routes/social-media)
 2. In `.env`, replace `BRIDGE_FEEDS_JSON=[]` with a one-line JSON array enclosed in single quotes. Each object has `platform`, `account`, and `url`. Use `x` or `truth` as the platform, the handle without the `@`, and the working feed URL as `url`. Input the feed URL supplied by your bridge. The bot validates the post link against the configured account.
 3. Use these X handles as needed.
@@ -126,7 +130,7 @@ Choose an always-on Linux machine. It can be a spare PC, a NAS that runs Linux s
 
 If you already have an OCI Free Tier account and choose to use it, open your home region. Go to **Compute → Instances → Create instance**. Choose an **Always Free Eligible** Ubuntu 24.04 image and an eligible shape such as `VM.Standard.A1.Flex` with 1 OCPU and 6 GB RAM, if shown within your available allocation. Use a VCN with internet connectivity and an eligible boot volume within your free storage allowance. Use key-based SSH. If connecting directly over a public address, allow port 22 only from your own administrative IP. The bot uses outbound HTTPS and needs no public application port. Follow Oracle's walkthrough to save your key and connect after the VM is running. [Create an OCI instance](https://docs.oracle.com/en-us/iaas/Content/Compute/Tasks/launchinginstance.htm) · [Oracle tutorial and SSH instructions](https://docs.oracle.com/en-us/iaas/Content/Compute/tutorials/first-linux-instance/overview.htm)
 
-### Option A. Continuous polling every 60 seconds
+### Option A. Continuous polling every 180 seconds (default `POLL_INTERVAL_SECONDS=180`)
 
 1. On the Linux host, install Python 3.12 or later and the corresponding venv support. For Ubuntu 24.04, use `sudo apt-get update` and `sudo apt-get install -y python3 python3-venv unzip`.
 2. Upload the ZIP to your Linux user's home directory with your SSH client's upload function or `scp`. Extract it so `~/phone-alert-bot/bot.py` exists. Recreate `.env` using the settings you tested, and use a separate transfer for `earnings_schedule.json` if you have one. Use the Linux terminal to prepare and verify the installation.
@@ -173,7 +177,7 @@ The workflow at `.github/workflows/alerts.yml` supports **both** a `$0` GitHub-h
 For `$0` GitHub-hosted laptop-off polling:
 1. Push to a **Private** GitHub repository (`git init -b main`, `git add .`, `git commit`, push — `.gitignore` keeps `.env`, `.venv/`, and `*.sqlite3` private).
 2. Under **Settings → Secrets and variables → Actions → Secrets**, add `NTFY_URL` (and optionally `SEC_USER_AGENT`, `FINNHUB_API_KEY`, `NTFY_TOKEN`).
-3. Under **Variables**, set `NOTIFICATION_CHANNELS=ntfy`, `NTFY_MIN_URGENCY=high`, and `HOSTED_POLL_ENABLED=true` (plus `WATCHLIST_ENTITIES` if overriding the default 17 companies).
+3. Under **Variables**, set `NOTIFICATION_CHANNELS=ntfy`, `NTFY_MIN_URGENCY=high`, and `HOSTED_POLL_ENABLED=true` (plus `WATCHLIST_ENTITIES` if overriding the default 23-entity watchlist, which includes Thinking Machines Lab).
 
 Or for a dedicated self-hosted Linux runner:
 
@@ -199,7 +203,7 @@ The workflow stores its database under `${XDG_STATE_HOME:-$HOME/.local/state}/ph
 
 | Feature | Behavior |
 | --- | --- |
-| Freshness | Built-in news candidates need a publication timestamp. The default freshness window is three hours. Actual speed depends on publisher and feed updates, polling and phone connectivity. |
+| Freshness | Built-in news candidates need a publication timestamp. The default freshness window is six hours (`NEWS_MAX_AGE_MINUTES=360`). Actual speed depends on publisher and feed updates, polling and phone connectivity. |
 | Filtering | The rules select governance, regulatory actions, material filings, earnings and guidance, market-relevant Trump posts, and major AI releases, pricing, quotas and free-tier changes. They reject many previews, opinion pieces, stock recaps and rumors. Rule-based classification can miss unusual headlines. |
 | Repeat prevention | SQLite keeps exact alert identity across runs. Event matching also groups common rewrite variants for 36 hours. When a connection ends without confirmation, the bot keeps the attempt in state to avoid a potentially duplicate push. This can suppress a message that never reached the phone. |
 | Reminder timing | A reminder is eligible at 24 hours and 1 hour before its published timestamp. A delayed run has 45 and 30 minutes respectively to catch up. Date-only entries are counted in the log. |

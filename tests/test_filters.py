@@ -100,11 +100,79 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(classify(candidate(example, kind="social", account="@GoogleAIStudio", verified=True)).category, "AI ACCESS")
         self.assertIsNone(classify(candidate(example, kind="social", account="@GoogleAIStudio")))
         self.assertIsNone(classify(candidate(example, kind="social", account="@unrelated", verified=True)))
-        self.assertIsNone(classify(candidate("We updated our free tier quotas.", kind="social", account="@AnthropicAI", verified=True)))
+        self.assertEqual(
+            classify(candidate("We updated our free tier quotas.", kind="social", account="@AnthropicAI", verified=True)).category,
+            "AI ACCESS",
+        )
         trump_fields = dict(kind="social", account="realDonaldTrump", verified=True)
         self.assertEqual(classify(candidate("New semiconductor tariffs go into effect.", **trump_fields)).category, "TRUMP POST")
         self.assertIsNone(classify(candidate("Great visit with the team today.", **trump_fields)))
         self.assertIsNone(classify(candidate("AI is changing markets.", kind="social", account="POTUS", verified=True)))
+
+    def test_social_ai_dev_team_releases_pricing_outages_research_and_noise(self):
+        positive = [
+            ("We just shipped Claude Code MCP support and new tool use features.", dict(account="@bcherny"), ("Anthropic", "AI RELEASE")),
+            ("Today we're releasing Inkling 2 Mini with fine-tuning and FP8 support in Tinker.", dict(account="@miramurati"), ("Thinking Machines Lab", "AI RELEASE")),
+            ("Announcing Codex CLI updates with sandbox execution.", dict(account="@thsottiaux"), ("OpenAI", "AI RELEASE")),
+            ("Antigravity IDE is now available in Google AI Studio.", dict(account="@_mohansolo"), ("Alphabet / Google", "AI RELEASE")),
+            ("We are increasing API token pricing for high-context batch jobs.", dict(account="@OpenAIDevs"), ("OpenAI", "AI PRICING")),
+            ("Rate limits and free tier quotas have been doubled for DeepSeek API.", dict(account="@deepseek_ai"), ("DeepSeek", "AI ACCESS")),
+            ("Investigating elevated error rates and partial outage on the Claude API.", dict(entity="Anthropic"), ("Anthropic", "AI OUTAGE")),
+            ("Publishing our new technical report with SOTA SWE-bench results.", dict(account="@thinkymachines"), ("Thinking Machines Lab", "AI RESEARCH")),
+            ("Excited to share I am joining OpenAI as Head of Core Product.", dict(account="@_catwu"), ("OpenAI", "GOVERNANCE")),
+            ("Open-sourcing quantized MLX and ONNX weights for Qwen4.", dict(account="@alibaba_qwen"), ("Alibaba", "AI RELEASE")),
+        ]
+        for text, kwargs, expected in positive:
+            with self.subTest(text=text):
+                alert = classify(candidate(text, kind="social", verified=True, **kwargs))
+                self.assertIsNotNone(alert)
+                self.assertEqual((alert.entity, alert.category), expected)
+                self.assertFalse(any(k.startswith("event:") for k in alert.keys))
+
+        negative = [
+            ("@jxnlco very tool of you", dict(account="@trq212")),
+            ("We're hiring engineers to build Claude Code!", dict(account="@bcherny")),
+            ("See you at NeurIPS booth #42 tomorrow!", dict(account="@OpenAI")),
+            ("Happy birthday to the best team ever!", dict(account="@sama")),
+            ("Coffee tastes great this morning.", dict(entity="Anthropic")),
+            ("It’s been two weeks since we released Claude Fable 5.2. Here’s what people have been exploring with it...", dict(account="@AnthropicAI")),
+        ]
+        for text, kwargs in negative:
+            with self.subTest(noise=text):
+                self.assertIsNone(classify(candidate(text, kind="social", verified=True, **kwargs)))
+
+    def test_social_voices_and_trump_allowed_entities_scope(self):
+        self.assertEqual(
+            classify(candidate("Short NVDA, AI bubble is peaking.", kind="social", account="@michaeljburry", verified=True)).category,
+            "MICHAEL BURRY",
+        )
+        self.assertIsNone(classify(candidate("Listening to Metallica tonight.", kind="social", account="@michaeljburry", verified=True)))
+        self.assertEqual(
+            classify(candidate("Buy Nvidia on this pullback.", kind="social", account="@jimcramer", verified=True)).category,
+            "JIM CRAMER",
+        )
+        self.assertEqual(
+            classify(candidate("Bear market incoming, sell everything.", kind="social", account="@jimcramer", verified=True)).category,
+            "JIM CRAMER",
+        )
+        self.assertIsNone(classify(candidate("Great dinner in New York tonight!", kind="social", account="@jimcramer", verified=True)))
+        self.assertIsNone(
+            classify(
+                candidate("New semiconductor tariffs go into effect.", kind="social", account="realDonaldTrump", verified=True),
+                allowed_entities=frozenset({"Nvidia", "OpenAI"}),
+            )
+        )
+
+    def test_thinking_machines_lab_news_and_api_price_increases(self):
+        t = classify(candidate("Thinking Machines Lab launches Inkling 2 Mini"))
+        self.assertIsNotNone(t)
+        self.assertEqual((t.entity, t.category), ("Thinking Machines Lab", "AI RELEASE"))
+        m = classify(candidate("Mira Murati unveils new flagship model for Thinking Machines"))
+        self.assertIsNotNone(m)
+        self.assertEqual((m.entity, m.category), ("Thinking Machines Lab", "AI RELEASE"))
+        p = classify(candidate("OpenAI raises API pricing for GPT-5"))
+        self.assertIsNotNone(p)
+        self.assertEqual((p.entity, p.category), ("OpenAI", "AI PRICING"))
 
     def test_model_dedup_matches_news_and_filters_variants(self):
         official = candidate(
@@ -158,9 +226,23 @@ class RuleTests(unittest.TestCase):
             "Jim Cramer vs. Robert Kiyosaki: Whose 5 picks made more money in 2026?",
             "Jim Cramer picks Best Buy, Abercrombie after retail earnings rally",
             "Bitcoin Price Falls Below $60,000 Again – Will US Inflation Data Trigger Another Sell-off?",
+            "Hassett says he never discussed his Nvidia stake with Trump",
+            "Michael Burry Has a Urgent Message For Nvidia Stock Investors",
+            "December Fed rate hike looks locked in as traders bet on tightening",
+            "Fed likely to raise interest rates next month",
+            "Fed’s preferred inflation gauge accelerated to 3.8% in October, likely sealing rate hike",
+            "Jim Cramer Says Tuesday's Stock Market Pullback Is Actually Good News",
         ):
             with self.subTest(noise_title=noise_title):
                 self.assertIsNone(classify(candidate(noise_title)))
+        cramer_crash = classify(candidate("Jim Cramer warns of stock market crash"))
+        self.assertIsNotNone(cramer_crash)
+        self.assertEqual(cramer_crash.category, "JIM CRAMER")
+        fed_speech = classify(candidate("Jerome Powell signals hawkish stance on interest rates", url="https://example.org/news/fed-1"))
+        fed_decision = classify(candidate("Federal Reserve raises interest rates for the 1st time since 2023", url="https://example.org/news/fed-2"))
+        self.assertIsNotNone(fed_speech)
+        self.assertIsNotNone(fed_decision)
+        self.assertFalse(set(fed_speech.keys) & set(fed_decision.keys))
         trump_a = classify(candidate("Donald Trump announces 25% tariffs on imported semiconductors"))
         trump_b = classify(candidate("President Trump imposes new tariffs on foreign chipmakers"))
         self.assertIsNotNone(trump_a)

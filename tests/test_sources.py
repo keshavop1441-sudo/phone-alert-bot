@@ -1,19 +1,34 @@
 import json
+import os
 import tempfile
 import unittest
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+import requests
 from requests import Response
 
-from config import Settings
+from config import (
+    DEFAULT_ENABLED_ENTITIES,
+    ENTITIES,
+    ENTITY_INPUT_ALIASES,
+    SOCIAL_ACCOUNTS,
+    ConfigurationError,
+    Settings,
+)
 from sources import (
+    NEWS_GROUP_QUERIES,
+    OFFICIAL_FEEDS,
+    OFFICIAL_MIRROR_FEEDS,
+    SOCIAL_NEWS_GROUPS,
     fetch_earnings_schedule,
     fetch_finnhub_earnings,
     fetch_google_news,
+    fetch_google_news_social,
     fetch_hugging_face,
     fetch_issuer_calls,
+    fetch_official_rss,
     fetch_rss_bridge,
     fetch_sec_atom,
     fetch_sec_company,
@@ -198,20 +213,165 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(event.timing, "call")
         self.assertEqual(event.period, "FY27 Q4")
 
-    def test_get_sources_scopes_to_enabled_17_companies(self):
+    def test_get_sources_scopes_to_enabled_entities(self):
         names = {name for name, _ in get_sources(Settings(sec_user_agent="Test test@example.org"))}
-        self.assertIn("Amazon News", names)
-        self.assertIn("AWS News", names)
-        self.assertIn("Samsung Newsroom", names)
-        self.assertIn("Federal Reserve Monetary Policy", names)
-        self.assertIn("BLS Consumer Price Index", names)
-        self.assertIn("Hugging Face: zai-org", names)
-        self.assertIn("SEC Submissions: AMZN", names)
-        for name in ("Google News: Jim Cramer", "Google News: Michael Burry", "Google News: Donald Trump", "Google News: US Inflation", "Google News: Fed Rate"):
+        for name in (
+            "Amazon News", "AWS News", "Samsung Newsroom",
+            "Federal Reserve Monetary Policy", "BLS Consumer Price Index",
+            "Google Gemini Blog", "Nvidia Blog", "Nvidia Investor Press Releases",
+            "Meta Newsroom", "Meta Investor Press Releases", "Microsoft Blog",
+            "Micron Press Releases", "SK Hynix Newsroom",
+            "Anthropic News", "Anthropic Research", "Anthropic Engineering",
+            "Hugging Face: zai-org", "SEC Submissions: AMZN",
+            "Google News: Jim Cramer", "Google News: Michael Burry",
+            "Google News: Donald Trump", "Google News: US Inflation", "Google News: Fed Rate",
+            "X: Google DeepMind & AI Studio", "X: Google AI Leaders",
+            "X: OpenAI Official & Execs", "X: OpenAI Product & Research",
+            "X: Thinking Machines Lab", "X: Anthropic & Claude Code",
+            "X: Nvidia", "X: DeepSeek", "X: Alibaba / Qwen", "X: Moonshot AI",
+            "X: Zhipu AI", "X: Meta AI", "X: Microsoft",
+            "X: Jim Cramer", "X: Michael Burry", "Truth Social @realDonaldTrump",
+        ):
             self.assertIn(name, names)
         self.assertNotIn("SEC Submissions: WDC", names)
         self.assertNotIn("SEC Submissions: TSM", names)
         self.assertNotIn("SEC Submissions: AVGO", names)
+
+    def test_config_thinking_machines_handles_defaults_and_ntfy_channel(self):
+        self.assertIn("Thinking Machines Lab", ENTITIES)
+        self.assertIn("Thinking Machines Lab", DEFAULT_ENABLED_ENTITIES)
+        self.assertEqual(len(DEFAULT_ENABLED_ENTITIES), 23)
+        for alias in ("thinking machines", "thinking machines lab", "thinking mind", "thinkymachines", "mira murati"):
+            self.assertEqual(ENTITY_INPUT_ALIASES[alias], "Thinking Machines Lab")
+        self.assertEqual(Settings().news_max_age_minutes, 360)
+        self.assertEqual(len(SOCIAL_ACCOUNTS), 38)
+        for handle, entity in (
+            ("_mohansolo", "Alphabet / Google"),
+            ("thsottiaux", "OpenAI"),
+            ("_catwu", "OpenAI"),
+            ("thinkymachines", "Thinking Machines Lab"),
+            ("miramurati", "Thinking Machines Lab"),
+            ("johnschulman2", "Thinking Machines Lab"),
+            ("bcherny", "Anthropic"),
+            ("trq212", "Anthropic"),
+            ("zai_org", "Zhipu AI"),
+            ("michaeljburry", "Michael Burry"),
+        ):
+            self.assertEqual(SOCIAL_ACCOUNTS[handle], entity)
+        grouped_handles = {
+            handle.lower()
+            for _, _, _, accounts in SOCIAL_NEWS_GROUPS
+            for handle in accounts
+        }
+        self.assertEqual(grouped_handles, set(SOCIAL_ACCOUNTS))
+        self.assertIn(
+            ("Thinking Machines Lab", '"Thinking Machines Lab" OR "Mira Murati"'),
+            NEWS_GROUP_QUERIES["US AI labs"],
+        )
+        with patch.dict(os.environ, {"NOTIFY_CHANNEL": "ntfy", "NTFY_URL": "https://ntfy.sh/test-topic"}, clear=True):
+            settings = Settings.from_env(mode="run", dry_run=True)
+        self.assertEqual(settings.notification_channels, ("ntfy",))
+        bridges = [
+            {"platform": "x", "account": "openai", "url": f"https://bridge.example/{i}"}
+            for i in range(25)
+        ]
+        with patch.dict(os.environ, {"BRIDGE_FEEDS_JSON": json.dumps(bridges)}, clear=True):
+            settings = Settings.from_env(mode="run", dry_run=True)
+        self.assertEqual(len(settings.bridges), 25)
+        too_many = bridges * 5
+        with patch.dict(os.environ, {"BRIDGE_FEEDS_JSON": json.dumps(too_many)}, clear=True):
+            with self.assertRaises(ConfigurationError):
+                Settings.from_env(mode="run", dry_run=True)
+
+    def test_mirror_feeds_are_unverified_while_official_feeds_are_verified(self):
+        xml = rss(f"""<item><title>Anthropic launches Claude Sonnet 5</title>
+            <link>https://www.anthropic.com/news/claude-5</link><pubDate>{PUBDATE}</pubDate></item>""")
+        with patch("sources._get", return_value=response(xml)):
+            official, = fetch_official_rss(NOW, name="Google Gemini Blog", url="https://blog.google/products/gemini/rss/", entity="Alphabet / Google", timeout=2)
+            mirror, = fetch_official_rss(NOW, name="Anthropic News", url=OFFICIAL_MIRROR_FEEDS[0][1], entity="Anthropic", timeout=2, verified=False)
+        self.assertTrue(official.verified)
+        self.assertFalse(mirror.verified)
+        self.assertEqual(len(OFFICIAL_MIRROR_FEEDS), 3)
+        self.assertGreaterEqual(len(OFFICIAL_FEEDS), 23)
+
+    def test_google_news_social_filters_replies_retweets_and_retries_429(self):
+        xml = rss(f"""
+            <item><title>Today we're launching Claude Code MCP support - X</title><guid>g1</guid>
+                <link>https://news.google.com/rss/articles/A1</link>
+                <source url="https://x.com">X</source><pubDate>{PUBDATE}</pubDate></item>
+            <item><title>@someone thanks for the feedback! - X</title><guid>g2</guid>
+                <link>https://news.google.com/rss/articles/A2</link>
+                <source url="https://x.com">X</source><pubDate>{PUBDATE}</pubDate></item>
+            <item><title>RT @other: Retweeted post - X</title><guid>g3</guid>
+                <link>https://news.google.com/rss/articles/A3</link>
+                <source url="https://x.com">X</source><pubDate>{PUBDATE}</pubDate></item>
+        """)
+        rate_limited = Response()
+        rate_limited.status_code = 429
+        http_429 = requests.HTTPError(response=rate_limited)
+        with (
+            patch("sources._pace_gnews"),
+            patch("sources.time.sleep") as sleep,
+            patch("sources._get", side_effect=[http_429, response(xml)]) as get,
+        ):
+            items = fetch_google_news_social(
+                NOW, group="Anthropic & Claude Code", entity="Anthropic",
+                platform="x", accounts=("anthropicai", "bcherny"), timeout=2,
+            )
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].title, "Today we're launching Claude Code MCP support")
+        self.assertEqual(items[0].kind, "social")
+        self.assertEqual(items[0].entity, "Anthropic")
+        self.assertEqual(items[0].source, "X: Anthropic & Claude Code")
+        self.assertEqual(items[0].account, "")
+        self.assertTrue(items[0].verified)
+        self.assertEqual(get.call_count, 2)
+        sleep.assert_called_once_with(1.5)
+        self.assertEqual(
+            get.call_args.kwargs["params"]["q"],
+            "(site:x.com/anthropicai/status OR site:x.com/bcherny/status) when:1d",
+        )
+
+    def test_google_news_social_truth_social_formatting(self):
+        xml = rss(f"""<item><title>New semiconductor tariffs start tomorrow - Truth Social</title><guid>t1</guid>
+            <link>https://news.google.com/rss/articles/T1</link>
+            <source url="https://truthsocial.com">Truth Social</source><pubDate>{PUBDATE}</pubDate></item>""")
+        with patch("sources._pace_gnews"), patch("sources._get", return_value=response(xml)) as get:
+            item, = fetch_google_news_social(
+                NOW, group="Donald Trump", entity="Donald Trump",
+                platform="truth", accounts=("realDonaldTrump",), timeout=2,
+            )
+        self.assertEqual(item.title, "New semiconductor tariffs start tomorrow")
+        self.assertEqual(item.source, "Truth Social @realDonaldTrump")
+        self.assertEqual(item.account, "realdonaldtrump")
+        self.assertEqual(item.entity, "Donald Trump")
+        self.assertTrue(item.verified)
+        self.assertEqual(
+            get.call_args.kwargs["params"]["q"],
+            "site:truthsocial.com/@realDonaldTrump/posts when:1d",
+        )
+
+    def test_x_api_chunks_large_account_list_and_uses_window_minutes(self):
+        all_handles = tuple(SOCIAL_ACCOUNTS)
+        empty = json_response({"data": [], "includes": {"users": []}})
+        with patch("sources._get", return_value=empty) as get:
+            fetch_x_api(NOW, token="test", accounts=all_handles, timeout=2, window_minutes=120)
+        self.assertGreaterEqual(get.call_count, 2)
+        for call in get.call_args_list:
+            query = call.kwargs["params"]["query"]
+            self.assertLessEqual(len(query), 512)
+            self.assertEqual(call.kwargs["params"]["start_time"], "2026-11-24T10:00:00Z")
+
+    def test_issuer_calendar_handles_invalid_date_prefix(self):
+        feed_url = "https://investor.nvidia.com/rss/event.aspx"
+        page_url = "https://investor.nvidia.com/next-results"
+        feed = response(rss(f"""<item><title>99/99/2026 : NVIDIA Financial Results</title>
+            <link>{page_url}</link></item>"""), feed_url)
+        page = response('<a href="/DownloadICal.aspx?id=1883">Calendar</a>', page_url)
+        ical = response('BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART;TZID="America/New_York":20261125T170000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n')
+        with patch("sources._get", side_effect=[feed, page, ical]):
+            event, = fetch_issuer_calls(NOW, ticker="NVDA", feed_url=feed_url, timeout=2)
+        self.assertEqual(event.ticker, "NVDA")
 
 
 if __name__ == "__main__":

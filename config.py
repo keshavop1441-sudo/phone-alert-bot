@@ -32,7 +32,7 @@ WATCHLIST = {
 }
 
 ENTITIES = tuple(dict.fromkeys((
-    *WATCHLIST.values(), "OpenAI", "Anthropic", "xAI",
+    *WATCHLIST.values(), "OpenAI", "Anthropic", "Thinking Machines Lab", "xAI",
     "DeepSeek", "Moonshot AI", "Zhipu AI", "ByteDance",
     "Jim Cramer", "Michael Burry", "Donald Trump", "US Inflation", "Fed Rate",
 )))
@@ -43,6 +43,7 @@ DEFAULT_ENABLED_ENTITIES = (
     "Alphabet / Google",
     "Anthropic",
     "OpenAI",
+    "Thinking Machines Lab",
     "Alibaba",
     "Zhipu AI",
     "Moonshot AI",
@@ -68,6 +69,11 @@ ENTITY_INPUT_ALIASES = {
     "google": "Alphabet / Google",
     "alphabet": "Alphabet / Google",
     "aws": "Amazon",
+    "thinking machines": "Thinking Machines Lab",
+    "thinking machines lab": "Thinking Machines Lab",
+    "thinking mind": "Thinking Machines Lab",
+    "thinkymachines": "Thinking Machines Lab",
+    "mira murati": "Thinking Machines Lab",
     "qwen": "Alibaba",
     "z.ai": "Zhipu AI",
     "zai": "Zhipu AI",
@@ -94,15 +100,48 @@ ENTITY_INPUT_ALIASES = {
 }
 
 SOCIAL_ACCOUNTS = {
-    "openaidevs": "OpenAI",
-    "openai": "OpenAI",
-    "googleaistudio": "Alphabet / Google",
+    # Alphabet / Google (DeepMind / AI Studio / Gemini)
     "googledeepmind": "Alphabet / Google",
+    "googleaistudio": "Alphabet / Google",
+    "geminiapp": "Alphabet / Google",
     "officiallogank": "Alphabet / Google",
+    "_mohansolo": "Alphabet / Google",
+    "demishassabis": "Alphabet / Google",
+    "jeffdean": "Alphabet / Google",
+    "joshwoodward": "Alphabet / Google",
+    "tulseedoshi": "Alphabet / Google",
+    "barret_zoph": "Alphabet / Google",
+    # OpenAI
+    "openai": "OpenAI",
+    "openaidevs": "OpenAI",
+    "thsottiaux": "OpenAI",
+    "sama": "OpenAI",
+    "gdb": "OpenAI",
+    "markchen90": "OpenAI",
+    "_catwu": "OpenAI",
+    # Thinking Machines Lab
+    "thinkymachines": "Thinking Machines Lab",
+    "miramurati": "Thinking Machines Lab",
+    "johnschulman2": "Thinking Machines Lab",
+    # Anthropic
     "anthropicai": "Anthropic",
+    "claudeai": "Anthropic",
+    "bcherny": "Anthropic",
+    "alexalbert__": "Anthropic",
+    "trq212": "Anthropic",
+    "mikeyk": "Anthropic",
+    # Other tracked entities & voices
+    "nvidia": "Nvidia",
+    "nvidiaai": "Nvidia",
     "deepseek_ai": "DeepSeek",
     "alibaba_qwen": "Alibaba",
     "kimi_moonshot": "Moonshot AI",
+    "zai_org": "Zhipu AI",
+    "aiatmeta": "Meta",
+    "microsoft": "Microsoft",
+    "msftresearch": "Microsoft",
+    "jimcramer": "Jim Cramer",
+    "michaeljburry": "Michael Burry",
     "realdonaldtrump": "Donald Trump",
 }
 
@@ -158,8 +197,8 @@ def _bridges() -> list[dict[str, str]]:
         rows = json.loads(_env("BRIDGE_FEEDS_JSON", "[]"))
     except json.JSONDecodeError:
         raise ConfigurationError("BRIDGE_FEEDS_JSON must be a JSON list of feed objects.") from None
-    if not isinstance(rows, list) or len(rows) > 20:
-        raise ConfigurationError("BRIDGE_FEEDS_JSON must contain at most 20 feed objects.")
+    if not isinstance(rows, list) or len(rows) > 100:
+        raise ConfigurationError("BRIDGE_FEEDS_JSON must contain at most 100 feed objects.")
     bridges = []
     for index, row in enumerate(rows, start=1):
         if not isinstance(row, dict) or not all(isinstance(row.get(key), str)
@@ -237,7 +276,7 @@ class Settings:
     llm_model: str = ""
     http_timeout: float = 10
     poll_seconds: int = 180
-    news_max_age_minutes: int = 180
+    news_max_age_minutes: int = 360
     fetch_workers: int = 8
     state_path: Path = ROOT / "alert-state.sqlite3"
 
@@ -277,8 +316,8 @@ class Settings:
         raw_channels = "whatsapp" if mode == "whatsapp-check" else (
             "telegram" if mode == "telegram-check" else _env("NOTIFY_CHANNEL", _env("NOTIFICATION_CHANNELS", "telegram")).lower()
         )
-        if _env("NOTIFY_CHANNEL") and raw_channels not in {"telegram", "whatsapp"}:
-            raise ConfigurationError("NOTIFY_CHANNEL must be telegram or whatsapp.")
+        if _env("NOTIFY_CHANNEL") and raw_channels not in {"telegram", "ntfy", "whatsapp"}:
+            raise ConfigurationError("NOTIFY_CHANNEL must be telegram, ntfy or whatsapp.")
         if raw_channels == "both":
             raw_channels = "telegram,ntfy"
         selected = {channel.strip() for channel in raw_channels.split(",")}
