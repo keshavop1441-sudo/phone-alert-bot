@@ -171,7 +171,7 @@ class NotifierTests(unittest.TestCase):
         Notifier(settings).send("ntfy", ALERT)
         current_time.return_value += 1
         Notifier(settings).send("ntfy", ALERT)
-        pause.assert_called_once_with(2)
+        pause.assert_called_once_with(2.05)
         current_time.return_value += 3
         with self.assertRaises(DeliveryDeferred):
             Notifier(settings).send("ntfy", ALERT)
@@ -298,7 +298,7 @@ class NotifierTests(unittest.TestCase):
         Notifier(settings).send("telegram", ALERT)
         current_time.return_value += 1
         Notifier(settings).send("telegram", ALERT)
-        pause.assert_called_once_with(2)
+        pause.assert_called_once_with(2.05)
         current_time.return_value += 3
         with self.assertRaisesRegex(DeliveryError, "cap"):
             Notifier(settings).send("telegram", ALERT)
