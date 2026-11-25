@@ -138,6 +138,48 @@ class RuleTests(unittest.TestCase):
         self.assertIsNone(classify(candidate("Broadcom approves share buyback"), allowed_entities=allowed))
         self.assertIsNone(classify(candidate("xAI launches Grok 6"), allowed_entities=allowed))
 
+    def test_macro_voices_and_export_accusation(self):
+        examples = {
+            "Jim Cramer says buy Nvidia shares after earnings pullback": ("Jim Cramer", "JIM CRAMER", "HIGH"),
+            "NVIDIA Tumbles 9% as Jensen Huang Rally Fades and Michael Burry Eyes a Fresh Short Near $200": ("Michael Burry", "MICHAEL BURRY", "CRITICAL"),
+            "Donald Trump announces 25% tariffs on imported semiconductors": ("Donald Trump", "TRUMP NEWS", "CRITICAL"),
+            "US CPI inflation cools to 2.4% YoY, below expectations": ("US Inflation", "US INFLATION", "CRITICAL"),
+            "Federal Reserve cuts interest rates by 25 basis points as Powell signals pause": ("Fed Rate", "FED RATE", "CRITICAL"),
+            "Schumer accuses Nvidia CEO of violating U.S. export control law": ("Nvidia", "REGULATORY", "CRITICAL"),
+        }
+        for title, expected in examples.items():
+            with self.subTest(title=title):
+                alert = classify(candidate(title))
+                self.assertIsNotNone(alert)
+                self.assertEqual((alert.entity, alert.category, alert.urgency), expected)
+        for noise_title in (
+            "US CPI preview: What to expect from tomorrow's inflation report",
+            "Seth Meyers responds to Trump's AI meme of Jensen Huang",
+            "Jim Cramer vs. Robert Kiyosaki: Whose 5 picks made more money in 2026?",
+            "Jim Cramer picks Best Buy, Abercrombie after retail earnings rally",
+            "Bitcoin Price Falls Below $60,000 Again – Will US Inflation Data Trigger Another Sell-off?",
+        ):
+            with self.subTest(noise_title=noise_title):
+                self.assertIsNone(classify(candidate(noise_title)))
+        trump_a = classify(candidate("Donald Trump announces 25% tariffs on imported semiconductors"))
+        trump_b = classify(candidate("President Trump imposes new tariffs on foreign chipmakers"))
+        self.assertIsNotNone(trump_a)
+        self.assertIsNotNone(trump_b)
+        self.assertTrue(any(k.startswith("event:") for k in set(trump_a.keys) & set(trump_b.keys)))
+        burry_a = classify(candidate("Michael Burry reveals new short bets against Nvidia"))
+        burry_b = classify(candidate("Scion Asset Management warns of AI bubble as Michael Burry shorts chip stocks"))
+        self.assertIsNotNone(burry_a)
+        self.assertIsNotNone(burry_b)
+        self.assertTrue(any(k.startswith("event:") for k in set(burry_a.keys) & set(burry_b.keys)))
+        self.assertEqual(
+            classify(candidate("Federal Reserve issues FOMC statement", kind="news", entity="Fed Rate", verified=True)).category,
+            "FED RATE",
+        )
+        self.assertEqual(
+            classify(candidate("Consumer Price Index - October 2026", kind="news", entity="US Inflation", verified=True)).category,
+            "US INFLATION",
+        )
+
 
 class ScoreTests(unittest.TestCase):
     def setUp(self):

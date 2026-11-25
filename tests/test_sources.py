@@ -203,8 +203,12 @@ class SourceTests(unittest.TestCase):
         self.assertIn("Amazon News", names)
         self.assertIn("AWS News", names)
         self.assertIn("Samsung Newsroom", names)
+        self.assertIn("Federal Reserve Monetary Policy", names)
+        self.assertIn("BLS Consumer Price Index", names)
         self.assertIn("Hugging Face: zai-org", names)
         self.assertIn("SEC Submissions: AMZN", names)
+        for name in ("Google News: Jim Cramer", "Google News: Michael Burry", "Google News: Donald Trump", "Google News: US Inflation", "Google News: Fed Rate"):
+            self.assertIn(name, names)
         self.assertNotIn("SEC Submissions: WDC", names)
         self.assertNotIn("SEC Submissions: TSM", names)
         self.assertNotIn("SEC Submissions: AVGO", names)

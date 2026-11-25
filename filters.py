@@ -61,7 +61,7 @@ LEADING_MARKET_MOVE = re.compile(
 )
 LEADING_ISSUER = re.compile(r"^(?:(?:breaking|exclusive|press release|update|news release)\s*[–—:\-]\s*|\$)*", re.I)
 LEADING_ACTION = re.compile(
-    r"\b(?:against|into|targets?|subpoenas?|charges?|sues?|fines?|orders?|bans?|blocks?|restricts?|"
+    r"\b(?:against|into|targets?|subpoenas?|charges?|accuses?|sues?|fines?|orders?|bans?|blocks?|restricts?|"
     r"clears?|approves?|allows?|permits?|finds?|licenses?)\s+(?:(?:the|both)\s+)?\$?$|"
     r"\b(?:at|on|for|in the matter of)\s+\$?$",
     re.I,
@@ -76,7 +76,7 @@ REGULATORY = (
     ("wells-notice", r"\bwells notice\b"),
     ("subpoena", r"\bsubpoena(?:s|ed)?\b"),
     ("antitrust", r"\bantitrust\s+(?:lawsuit|suit|probe|investigat\w+|case|charges?|complaint|ruling|order|appeal)\b|\b(?:sues?|sued|files? suit|files? a complaint|rules?|finds?)\b.{0,60}\b(?:antitrust|illegal .{0,20}monopoly|competition law)\b"),
-    ("export-controls", r"\bexport controls?\b|\b(?:chip|gpu|semiconductor|ai accelerator)\s+(?:export\s+)?(?:bans?|restrictions?)\b|\b(?:clears?|blocks?|bans?|restricts?|approves?|allows?|permits?|licen[cs]es?)\b.{0,75}\b(?:exports?|shipments?|sales?|sell)\b.{0,65}\b(?:chips?|gpus?|china)\b|\b(?:exports?|shipments?)\b.{0,55}\b(?:banned|restricted|approved|licen[cs]ed)\b"),
+    ("export-controls", r"\bexport controls?\b|\bviolat\w+.{0,30}\bexport control\b|\b(?:chip|gpu|semiconductor|ai accelerator)\s+(?:export\s+)?(?:bans?|restrictions?)\b|\b(?:clears?|blocks?|bans?|restricts?|approves?|allows?|permits?|licen[cs]es?)\b.{0,75}\b(?:exports?|shipments?|sales?|sell)\b.{0,65}\b(?:chips?|gpus?|china)\b|\b(?:exports?|shipments?)\b.{0,55}\b(?:banned|restricted|approved|licen[cs]ed)\b"),
     ("enforcement", r"\b(?:enforcement action|cease[- ]and[- ]desist|administrative proceedings|settles? (?:the |an? )?(?:sec|ftc|doj|antitrust|regulatory) (?:charges?|case|lawsuit)|(?:sec|ftc|doj|eu(?: commission)?|european commission)\b.{0,65}\b(?:charges?|sues?|fines?|penali[sz]es?|files?)\b)"),
     ("investigation", r"\b(?:sec|securities and exchange commission|doj|justice department|ftc|european commission|regulators?|samr)\b.{0,80}\b(?:probes?|investigat\w+)\b|\b(?:formal|regulatory|sec|ftc|doj)\s+(?:probes?|investigat\w+)\b|\b(?:probed|investigated) by (?:the )?(?:sec|ftc|doj|eu)\b"),
 )
@@ -159,7 +159,71 @@ AI_DERIVATIVE = re.compile(
 )
 MARKET_POST = re.compile(
     r"\b(?:tariffs?|semiconductors?|chips?|china|chinese|ai|artificial intelligence|nvidia|"
-    r"big tech|federal reserve|the fed|fed (?:chair|rates?|policy)|wall street|(?:stock|financial) markets?|markets)\b",
+    r"big tech|federal reserve|the fed|fed (?:chair|rates?|policy)|jerome powell|powell|"
+    r"inflation|interest rates?|trade war|sanctions|economy|recession|treasury|"
+    r"wall street|(?:stock|financial) markets?|markets)\b",
+    re.I,
+)
+MACRO_NOISE = re.compile(
+    r"\b(?:meme|late[- ]night|seth meyers|kiyosaki|stock market today|am markets|key items shaping)\b"
+    r"|\bvs\.?(?=\s)|\brule:",
+    re.I,
+)
+CRAMER_MENTION = re.compile(r"\bjim cramer\b", re.I)
+CRAMER_ACTION = re.compile(
+    r"\b(?:says?|calls?|warns?|backs?|recommends?|tells?\s+investors|bullish|bearish|"
+    r"sells?|selling|short(?:s|ing)?)\b|(?<!best\s)\bbuy(?:s|ing)?\b",
+    re.I,
+)
+CRAMER_SCOPE = re.compile(
+    r"\b(?:ai|chips?|semiconductors?|stocks?|stock market|market|crash|rally|recession|fed|inflation)\b",
+    re.I,
+)
+BURRY_MENTION = re.compile(r"\b(?:michael burry|scion asset management)\b", re.I)
+BURRY_ACTION = re.compile(
+    r"\b(?:short|shorts|shorting|puts?|13f|portfolio|crash|bubble|warns?|bets?|stakes?|"
+    r"buys?|sells?|stocks?|market|nvidia|ai|eyes?)\b",
+    re.I,
+)
+BURRY_CRITICAL = re.compile(r"\b(?:short|shorts|shorting|puts?|13f|crash|bubble|warns?)\b", re.I)
+TRUMP_MENTION = re.compile(r"\b(?:donald trump|trump)\b", re.I)
+TRUMP_ACTION = re.compile(
+    r"\b(?:announces?|imposes?|signs?|orders?|threatens?|targets?|plans?|floats?|calls?\s+for|"
+    r"says?|warns?|slaps?|raises?|cuts?|lifts?|pauses?|blocks?|bans?)\b",
+    re.I,
+)
+TRUMP_POLICY = re.compile(
+    r"\b(?:tariffs?|trade war|sanctions|semiconductors?|chips?|export controls?|federal reserve|"
+    r"the fed|jerome powell|powell|interest rates?|nvidia|china)\b",
+    re.I,
+)
+TRUMP_CRITICAL = re.compile(
+    r"\b(?:tariffs?|semiconductors?|chips?|china|chinese|federal reserve|the fed|jerome powell|powell|sanctions|trade war)\b",
+    re.I,
+)
+INFLATION_MENTION = re.compile(
+    r"\b(?:u\.?s\.?\s+inflation|(?:core\s+)?cpi|consumer price index|(?:core\s+)?pce(?:\s+inflation|\s+price index)?|(?:core\s+)?ppi|producer price index)\b",
+    re.I,
+)
+INFLATION_MOVE = re.compile(
+    r"\b(?:rises?|rose|falls?|fell|cools?|cooled|heats?|accelerates?|slows?|jumps?|drops?|"
+    r"ticks? up|edges? down|hotter|cooler|above|below|comes? in at|holds? at|unchanged|"
+    r"surges?|eases?|unexpectedly)\b|\b\d+(?:\.\d+)?%",
+    re.I,
+)
+FED_MENTION = re.compile(
+    r"\b(?:federal reserve|fomc|fed(?:\s+(?:rate|chair|officials?|minutes|cuts?|hikes?|holds?|keeps?|leaves?|signals?))?|jerome powell)\b",
+    re.I,
+)
+FED_ACTION = re.compile(
+    r"\b(?:rate cuts?|rate hikes?|cuts? rates?|raises? rates?|hikes? rates?|holds? rates?|"
+    r"keeps? rates?|leaves? rates? unchanged|basis points?|bps|interest rates?|dot plot|"
+    r"fomc minutes|hawkish|dovish|quantitative tightening|powell\s+(?:says?|warns?|signals?|hints?))\b",
+    re.I,
+)
+FED_DECISION = re.compile(
+    r"\b(?:rate cuts?|rate hikes?|cuts? rates?|raises? rates?|hikes? rates?|holds? rates?|"
+    r"keeps? rates?|leaves? rates? unchanged|basis points?|fomc\s+(?:statement|decision))\b",
     re.I,
 )
 MATERIAL_8K = {
@@ -289,8 +353,66 @@ def _governance_identity(family: str, text: str) -> str:
     return ""
 
 
-def _news_match(title: str, hinted_entity: str) -> tuple[str, str, str, str] | None:
-    if NOISE.search(title) or LEADING_MARKET_MOVE.search(title):
+def _macro_or_voice_match(title: str, hinted_entity: str, verified: bool) -> tuple[str, str, str, str] | None:
+    if title.rstrip().endswith("?") or MACRO_NOISE.search(title):
+        return None
+    if verified and hinted_entity == "Fed Rate" and re.search(
+        r"\b(?:fomc|federal reserve issues fomc|interest rate|monetary policy|federal funds|rate cut|rate hike|basis points)\b",
+        title, re.I,
+    ):
+        return "Fed Rate", "FED RATE", "CRITICAL", "fomc-decision"
+    if verified and hinted_entity == "US Inflation" and re.search(
+        r"\b(?:consumer price index|cpi|inflation)\b", title, re.I
+    ):
+        return "US Inflation", "US INFLATION", "CRITICAL", "us-cpi"
+    if BURRY_MENTION.search(title) and BURRY_ACTION.search(title):
+        urgency = "CRITICAL" if BURRY_CRITICAL.search(title) else "HIGH"
+        family = (
+            "burry-short" if re.search(r"\b(?:short|shorts|shorting|puts?|bearish|crash|bubble)\b", title, re.I)
+            else "burry-13f" if re.search(r"\b(?:13f|portfolio|stakes?|loads?\s+up)\b", title, re.I)
+            else "burry-call"
+        )
+        return "Michael Burry", "MICHAEL BURRY", urgency, family
+    if CRAMER_MENTION.search(title) and CRAMER_ACTION.search(title):
+        matched_entity = next((e for e, p in ENTITY_PATTERNS.items() if p.search(title)), "")
+        if matched_entity or CRAMER_SCOPE.search(title):
+            family = f"cramer-{matched_entity.casefold()}" if matched_entity else "cramer-market"
+            return "Jim Cramer", "JIM CRAMER", "HIGH", family
+    trump_match = TRUMP_MENTION.search(title)
+    if trump_match and trump_match.start() <= 65 and TRUMP_ACTION.search(title) and TRUMP_POLICY.search(title):
+        urgency = "CRITICAL" if TRUMP_CRITICAL.search(title) else "HIGH"
+        family = (
+            "trump-tariffs" if re.search(r"\b(?:tariffs?|trade war|sanctions)\b", title, re.I)
+            else "trump-fed" if re.search(r"\b(?:federal reserve|the fed|jerome powell|powell|interest rates?)\b", title, re.I)
+            else "trump-chips" if re.search(r"\b(?:nvidia|chips?|semiconductors?|export controls?)\b", title, re.I)
+            else "trump-policy"
+        )
+        return "Donald Trump", "TRUMP NEWS", urgency, family
+    inflation_match = INFLATION_MENTION.search(title)
+    if inflation_match and inflation_match.start() <= 65 and INFLATION_MOVE.search(title):
+        family = (
+            "us-cpi" if re.search(r"\b(?:cpi|consumer price index)\b", title, re.I)
+            else "us-pce" if re.search(r"\bpce\b", title, re.I)
+            else "us-ppi" if re.search(r"\b(?:ppi|producer price index)\b", title, re.I)
+            else "us-inflation"
+        )
+        return "US Inflation", "US INFLATION", "CRITICAL", family
+    fed_match = FED_MENTION.search(title)
+    if fed_match and fed_match.start() <= 65 and FED_ACTION.search(title):
+        family = "fomc-decision" if FED_DECISION.search(title) else "fed-policy"
+        return "Fed Rate", "FED RATE", "CRITICAL", family
+    return None
+
+
+def _news_match(title: str, hinted_entity: str, *, verified: bool = False) -> tuple[str, str, str, str] | None:
+    if NOISE.search(title):
+        return None
+
+    macro_match = _macro_or_voice_match(title, hinted_entity, verified)
+    if macro_match is not None:
+        return macro_match
+
+    if LEADING_MARKET_MOVE.search(title):
         return None
 
     regulatory = _match(REGULATORY, title)
@@ -354,7 +476,7 @@ def _classification(candidate: Candidate, title: str) -> tuple[str, str, str, st
     hinted_entity = _name(candidate.entity) if candidate.verified else ""
     match candidate.kind:
         case "news":
-            return _news_match(title, hinted_entity)
+            return _news_match(title, hinted_entity, verified=candidate.verified)
         case "filing":
             return _filing_match(candidate, title, hinted_entity)
         case "regulator":

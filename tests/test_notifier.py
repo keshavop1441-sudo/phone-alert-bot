@@ -121,6 +121,13 @@ class NotifierTests(unittest.TestCase):
         self.assertNotIn("private-topic-123", repr(cfg))
         self.assertNotIn("tk_secret", repr(cfg))
 
+        with patch.dict(os.environ, env | {"WATCHLIST_ENTITIES": "cramer, burry, trump, cpi, fed"}, clear=True):
+            macro_cfg = Settings.from_env(mode="once")
+        self.assertEqual(
+            macro_cfg.enabled_entities,
+            ("Jim Cramer", "Michael Burry", "Donald Trump", "US Inflation", "Fed Rate"),
+        )
+
         with patch.dict(os.environ, env | {"WATCHLIST_ENTITIES": "UnknownCo"}, clear=True):
             with self.assertRaisesRegex(ConfigurationError, "Unknown company"):
                 Settings.from_env(mode="once")

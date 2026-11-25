@@ -31,8 +31,11 @@ WATCHLIST = {
     "BABA": "Alibaba",
 }
 
-ENTITIES = tuple(dict.fromkeys((*WATCHLIST.values(), "OpenAI", "Anthropic", "xAI",
-                              "DeepSeek", "Moonshot AI", "Zhipu AI", "ByteDance")))
+ENTITIES = tuple(dict.fromkeys((
+    *WATCHLIST.values(), "OpenAI", "Anthropic", "xAI",
+    "DeepSeek", "Moonshot AI", "Zhipu AI", "ByteDance",
+    "Jim Cramer", "Michael Burry", "Donald Trump", "US Inflation", "Fed Rate",
+)))
 
 DEFAULT_ENABLED_ENTITIES = (
     "Nvidia",
@@ -52,6 +55,11 @@ DEFAULT_ENABLED_ENTITIES = (
     "Meta",
     "SK Hynix",
     "Samsung",
+    "Jim Cramer",
+    "Michael Burry",
+    "Donald Trump",
+    "US Inflation",
+    "Fed Rate",
 )
 
 ENTITY_INPUT_ALIASES = {
@@ -68,6 +76,21 @@ ENTITY_INPUT_ALIASES = {
     "moonshot": "Moonshot AI",
     "hynix": "SK Hynix",
     "samsung electronics": "Samsung",
+    "cramer": "Jim Cramer",
+    "burry": "Michael Burry",
+    "scion": "Michael Burry",
+    "scion asset management": "Michael Burry",
+    "trump": "Donald Trump",
+    "inflation": "US Inflation",
+    "cpi": "US Inflation",
+    "pce": "US Inflation",
+    "ppi": "US Inflation",
+    "fed": "Fed Rate",
+    "fomc": "Fed Rate",
+    "powell": "Fed Rate",
+    "federal reserve": "Fed Rate",
+    "interest rate": "Fed Rate",
+    "fed rates": "Fed Rate",
 }
 
 SOCIAL_ACCOUNTS = {
@@ -329,7 +352,7 @@ class Settings:
             llm_api_key=llm_key,
             llm_model=llm_model,
             poll_seconds=_integer("POLL_INTERVAL_SECONDS", 180, 30, 86400),
-            news_max_age_minutes=_integer("NEWS_MAX_AGE_MINUTES", 180, 5, 1440),
+            news_max_age_minutes=_integer("NEWS_MAX_AGE_MINUTES", 360, 5, 1440),
             fetch_workers=_integer("FETCH_WORKERS", 8, 1, 16),
         )
 

@@ -47,6 +47,8 @@ OFFICIAL_FEEDS = (
     ("AMD Press Releases", "https://ir.amd.com/news-events/press-releases/rss", "AMD"),
     ("Intel Press Releases", "https://www.intc.com/news-events/press-releases/rss", "Intel"),
     ("Samsung Newsroom", "https://news.samsung.com/global/feed", "Samsung"),
+    ("Federal Reserve Monetary Policy", "https://www.federalreserve.gov/feeds/press_monetary.xml", "Fed Rate"),
+    ("BLS Consumer Price Index", "https://www.bls.gov/feed/cpi.rss", "US Inflation"),
     ("OpenAI gpt-oss Releases", "https://github.com/openai/gpt-oss/releases.atom", "OpenAI"),
     ("DeepSeek-V3 Releases", "https://github.com/deepseek-ai/DeepSeek-V3/releases.atom", "DeepSeek"),
     ("Qwen3 Releases", "https://github.com/QwenLM/Qwen3/releases.atom", "Alibaba"),
@@ -107,6 +109,18 @@ NEWS_TRIGGER_TERMS = (
     '"export controls" OR "chip ban" OR "model release" OR "open weights" OR '
     '"open source" OR "API pricing" OR "price cut" OR quota OR "usage limit" OR "free tier"'
 )
+CRAMER_TRIGGER_TERMS = 'stock OR stocks OR buy OR sell OR market OR Nvidia OR AI OR Fed OR call OR warns OR bullish OR bearish OR "Mad Money"'
+BURRY_TRIGGER_TERMS = 'short OR shorts OR stock OR stocks OR 13F OR portfolio OR crash OR bubble OR warns OR bets OR market OR Nvidia OR AI OR puts'
+TRUMP_TRIGGER_TERMS = 'tariff OR tariffs OR China OR chips OR semiconductor OR Nvidia OR AI OR "Federal Reserve" OR Fed OR Powell OR inflation OR "interest rate" OR "Wall Street" OR "stock market" OR economy OR "trade war" OR sanctions'
+INFLATION_TRIGGER_TERMS = 'rises OR falls OR cools OR heats OR jumps OR drops OR beats OR misses OR report OR data OR percent OR YoY OR MoM OR BLS OR BEA OR "higher than expected" OR "lower than expected"'
+FED_TRIGGER_TERMS = '"rate cut" OR "rate hike" OR "interest rate" OR "interest rates" OR "holds rates" OR "keeps rates" OR "basis points" OR bps OR FOMC OR "dot plot" OR minutes OR "Powell says" OR "Powell warns" OR hawkish OR dovish'
+MACRO_AND_VOICE_NEWS_GROUPS = (
+    ("Jim Cramer", "Jim Cramer", '"Jim Cramer"', CRAMER_TRIGGER_TERMS),
+    ("Michael Burry", "Michael Burry", '"Michael Burry" OR "Scion Asset Management"', BURRY_TRIGGER_TERMS),
+    ("Donald Trump", "Donald Trump", '"Donald Trump" OR "Trump"', TRUMP_TRIGGER_TERMS),
+    ("US Inflation", "US Inflation", '"US inflation" OR "U.S. inflation" OR "CPI" OR "Consumer Price Index" OR "PCE inflation" OR "Core PCE" OR "PPI"', INFLATION_TRIGGER_TERMS),
+    ("Fed Rate", "Fed Rate", '"Federal Reserve" OR "FOMC" OR "Fed rate" OR "Jerome Powell" OR "Fed Chair"', FED_TRIGGER_TERMS),
+)
 WEIGHT_TAGS = {"safetensors", "pytorch", "gguf", "mlx", "onnx", "diffusers", "tensorflow", "flax", "jax"}
 ACCESSION = re.compile(r"\b(\d{10}-\d{2}-\d{6})\b")
 FILING_FORM = re.compile(r"^\s*(8-K(?:/A)?)\s+-", re.I)
@@ -130,6 +144,9 @@ FOREIGN_EVENTS = (
 SEC_GAP_SECONDS = 0.25
 _sec_lock = threading.Lock()
 _sec_next = 0.0
+GOOGLE_NEWS_GAP_SECONDS = 0.65
+_gnews_lock = threading.Lock()
+_gnews_next = 0.0
 
 
 def _pace_sec() -> None:
@@ -137,6 +154,13 @@ def _pace_sec() -> None:
     with _sec_lock:
         time.sleep(max(0.0, _sec_next - time.monotonic()))
         _sec_next = time.monotonic() + SEC_GAP_SECONDS
+
+
+def _pace_gnews() -> None:
+    global _gnews_next
+    with _gnews_lock:
+        time.sleep(max(0.0, _gnews_next - time.monotonic()))
+        _gnews_next = time.monotonic() + GOOGLE_NEWS_GAP_SECONDS
 
 
 def _get(
@@ -251,14 +275,29 @@ def fetch_official_rss(_now: datetime, *, name: str, url: str, entity: str,
     return _rss_candidates(response, name, entity=entity, verified=True)
 
 
-def fetch_google_news(_now: datetime, *, group: str, query: str, timeout: float) -> list[Candidate]:
-    response = _get(
-        "https://news.google.com/rss/search", timeout,
-        params={
-            "q": f"({query}) ({NEWS_TRIGGER_TERMS}) when:1d",
-            "hl": "en-US", "gl": "US", "ceid": "US:en",
-        },
-    )
+def fetch_google_news(
+    _now: datetime,
+    *,
+    group: str,
+    query: str,
+    timeout: float,
+    trigger_terms: str = NEWS_TRIGGER_TERMS,
+) -> list[Candidate]:
+    url = "https://news.google.com/rss/search"
+    params = {
+        "q": f"({query}) ({trigger_terms}) when:1d",
+        "hl": "en-US", "gl": "US", "ceid": "US:en",
+    }
+    _pace_gnews()
+    try:
+        response = _get(url, timeout, params=params)
+    except requests.HTTPError as error:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        if status != 429:
+            raise
+        time.sleep(1.5)
+        _pace_gnews()
+        response = _get(url, timeout, params=params)
     return _rss_candidates(response, f"Google News: {group}")
 
 
@@ -599,6 +638,12 @@ def get_sources(settings: Settings) -> list[Source]:
             sources.append((
                 f"Google News: {group}",
                 partial(fetch_google_news, group=group, query=" OR ".join(fragments), timeout=timeout),
+            ))
+    for group, entity, query, trigger_terms in MACRO_AND_VOICE_NEWS_GROUPS:
+        if entity in enabled:
+            sources.append((
+                f"Google News: {group}",
+                partial(fetch_google_news, group=group, query=query, trigger_terms=trigger_terms, timeout=timeout),
             ))
     sources.extend(
         (f"Hugging Face: {org}", partial(fetch_hugging_face, org=org, entity=entity, timeout=timeout))
