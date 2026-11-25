@@ -4,8 +4,8 @@ on:
   schedule:
     # Peak US market / AI release hours (12:00-23:59 UTC): every 20 minutes; overnight: hourly.
     # ~1,440 runs/month stays within GitHub Free's 2,000 Linux min/month ($0 hard cap).
-    - cron: '*/20 12-23 * * *'
-    - cron: '10 0-11 * * *'
+    - cron: '7,27,47 12-23 * * *'
+    - cron: '17 0-11 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -51,11 +51,12 @@ jobs:
 
   poll:
     if: >-
+      (github.event_name == 'schedule' && vars.ALERTS_SCHEDULE_ENABLED == 'true') ||
+      (github.event_name == 'workflow_dispatch' &&
       github.event.repository.private &&
       github.ref_name == github.event.repository.default_branch &&
-      ((github.event_name == 'workflow_dispatch' && inputs.dry_run && vars.HOSTED_POLL_ENABLED != 'true') ||
-       (vars.ALERTS_SCHEDULE_ENABLED == 'true' &&
-        (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))))
+      ((inputs.dry_run && vars.HOSTED_POLL_ENABLED != 'true') ||
+      (!inputs.dry_run && vars.ALERTS_SCHEDULE_ENABLED == 'true')))
     runs-on: [self-hosted, linux, phone-alerts]
     timeout-minutes: 8
     steps:
@@ -163,10 +164,12 @@ jobs:
 
   hosted_poll:
     if: >-
-      github.event.repository.private &&
-      github.ref_name == github.event.repository.default_branch &&
       vars.HOSTED_POLL_ENABLED == 'true' &&
-      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))
+      (github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' &&
+      !inputs.dry_run &&
+      github.event.repository.private &&
+      github.ref_name == github.event.repository.default_branch))
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
