@@ -248,7 +248,7 @@ class Notifier:
         except TelegramLimitError as error:
             if error.wait_seconds is None or error.wait_seconds >= self.settings.poll_seconds:
                 raise
-            sleep(error.wait_seconds)
+            sleep(error.wait_seconds + 0.05)
             return state.reserve_telegram_attempt(sender_id, time(), spacing, limit)
 
     def _telegram_post(self, text: str) -> None:
@@ -297,7 +297,7 @@ class Notifier:
         except NtfyLimitError as error:
             if error.wait_seconds is None or error.wait_seconds >= self.settings.poll_seconds:
                 raise
-            sleep(error.wait_seconds)
+            sleep(error.wait_seconds + 0.05)
             return state.reserve_ntfy_attempt(target, time(), spacing, limit)
 
     def _ntfy(self, alert: Alert) -> None:
