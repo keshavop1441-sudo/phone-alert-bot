@@ -1,0 +1,208 @@
+# Phone Alert Bot
+
+This Python bot sends high-signal technology and market news to Telegram and, during an open reply window, to WhatsApp. It can also send critical alerts to ntfy at maximum priority. It runs from a terminal or service and stores its deduplication history in SQLite.
+
+## 1. Set up Python and the project
+
+1. Extract the ZIP. Open the extracted `phone-alert-bot` folder in File Explorer. You should see `bot.py` and `requirements.txt`.
+2. Click the File Explorer address bar, type `powershell`, and press Enter. Run the following commands in that window. The bot needs Python 3.12 or later.
+
+   ```powershell
+   py --version
+   py -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   if (-not (Test-Path -LiteralPath '.env')) { Copy-Item .env.example .env }
+   notepad .env
+   ```
+
+   If you are upgrading from an earlier copy, keep your existing `.env` and database. Bring them into the new folder before adding the new settings.
+
+   On macOS or Linux, open a terminal in the project folder and run `python3 -m venv .venv`, then `.venv/bin/python -m pip install -r requirements.txt` and `test -f .env || cp .env.example .env`. Open `.env` in a text editor. Substitute `.venv/bin/python` for the Windows Python path in the following commands. [Python downloads](https://www.python.org/downloads/)
+
+## 2. Connect and test your phone
+
+### ntfy (recommended, zero signup)
+
+1. Install the free **ntfy** app on Android or iOS. Generate a long random topic name in PowerShell with `'alerts-' + [guid]::NewGuid().ToString('N').Substring(0, 24)` and subscribe to that topic in the app. Treat this topic name like an unlisted link; anyone who knows it can read or publish to it. For ACL-protected self-hosted or supporter topics, also set `NTFY_TOKEN`. [ntfy configuration and access control](https://docs.ntfy.sh/config/#access-control)
+2. In `.env`, set `NOTIFICATION_CHANNELS=ntfy`, `NTFY_URL=https://ntfy.sh/<your-topic>`, and `NTFY_MIN_URGENCY=high` (receives both `HIGH` and `CRITICAL` alerts including earnings reminders and AI releases; set `critical` for `CRITICAL`-only).
+3. Lock your phone and run `.\.venv\Scripts\python.exe bot.py --test`. `CRITICAL` alerts use priority `5` and `HIGH` alerts use priority `4`. Confirm the alert rings on your phone. [ntfy message priority](https://docs.ntfy.sh/publish/#message-priority)
+
+### WhatsApp (optional)
+
+WhatsApp delivery uses a Meta Cloud API test sender. A Facebook or managed Meta account is needed to create the sender. Your existing personal WhatsApp can receive the messages. Meta provides test resources separately from production billing. [Meta Cloud API setup](https://developers.facebook.com/documentation/business-messaging/whatsapp/get-started) · [Meta test resources](https://developers.facebook.com/documentation/business-messaging/whatsapp/about-the-platform#test-resources)
+
+1. Open the [Meta App Dashboard](https://developers.facebook.com/apps). Click **Create App**, enter a name and email, and select **Connect with customers through WhatsApp**. Select your business portfolio or create one, then click **Create app**.
+2. In the app, open **WhatsApp → API Setup**. If you see **Start using the API** in Quickstart, click it. Under **From**, select the test number Meta provides. Copy its **Phone number ID** and the **WhatsApp Business Account ID** associated with the test sender. Under **To**, add your personal number with the country code and complete the verification Meta requests.
+3. Click **Generate access token** and keep the token in your private `.env`. With the **test sender** selected, click **Send message** in Meta's dashboard. Open that message on your phone and reply **Start alerts**. This opens the window for the bot's alert text. [Meta Cloud API setup](https://developers.facebook.com/documentation/business-messaging/whatsapp/get-started)
+4. In `.env`, set `NOTIFICATION_CHANNELS=whatsapp`. Set `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, and `WHATSAPP_TEST_WABA_ID` from step 2 and step 3. Set both `WHATSAPP_TO` and `WHATSAPP_ALLOWED_TO` to the verified recipient's full number, starting with `+` and including the country code. Leave `WHATSAPP_MESSAGING_ACCOUNT_ID` blank. The token needs permission to read the test account's phone numbers and to send from the selected sender. [Meta phone-number management](https://developers.facebook.com/documentation/business-messaging/whatsapp/business-phone-numbers/phone-numbers#filter-phone-numbers)
+5. Run the check to verify the sender without sending anything. With the WhatsApp reply window open, run the second command and look for the phone's test alert. Acceptance in the terminal means Meta accepted the API request. Check WhatsApp itself to confirm receipt and sound.
+
+   ```powershell
+   .\.venv\Scripts\python.exe bot.py --whatsapp-check
+   .\.venv\Scripts\python.exe bot.py --test
+   ```
+
+**Send safeguards.** The bot accepts one configured recipient and checks that Meta lists the sender as a test number before sending. If Meta's sandbox filtering is unavailable for the app or the sender check fails, delivery stops. For each sender, live alerts and test messages share a minimum of 60 seconds between attempt reservations and a cap of 20 accepted or uncertain sends over a rolling 24 hours. Keep the SQLite database when moving the bot so its limits persist.
+
+**Delivery window.** The bot sends service text during the 24 hours after your last message to the sender. Reply again to reopen the window. Meta requires templates for unattended sends outside that window and may charge for their delivery. The bot's WhatsApp channel only supports service text. The API Setup token expires quickly. [WhatsApp delivery window](https://developers.facebook.com/documentation/business-messaging/whatsapp/messages/send-messages#customer-service-windows) · [Meta access tokens](https://developers.facebook.com/documentation/business-messaging/whatsapp/access-tokens)
+
+### Telegram
+
+1. In Telegram, open the official [@BotFather](https://t.me/BotFather). Tap **Start**, send `/newbot`, and follow its prompts for a display name and a username ending in `bot`.
+2. Copy BotFather's token. In `.env`, paste it after `TELEGRAM_BOT_TOKEN=` and save. Keep the token in `.env` or a GitHub Actions secret.
+3. In Telegram, open the link BotFather gives you to your new bot. Tap **Start**, then send `hello`.
+4. In PowerShell, run the following command. Copy the printed line beginning with `TELEGRAM_CHAT_ID=` over the corresponding line in `.env` and save. If several IDs appear, use a freshly created bot for your private chat or identify your own ID before proceeding. [Telegram bot setup](https://core.telegram.org/bots/tutorial) · [Telegram getUpdates](https://core.telegram.org/bots/api#getupdates)
+
+   ```powershell
+   .\.venv\Scripts\python.exe bot.py --telegram-chat-id
+   ```
+
+5. Unmute the Telegram bot chat and allow Telegram notifications in your phone settings. Lock your phone, then run this command. Check the lock screen and listen for the notification. A successful terminal result confirms Telegram accepted the message. The phone confirms how it was displayed and whether it made a sound.
+
+   ```powershell
+   .\.venv\Scripts\python.exe bot.py --test
+   ```
+
+### Verify the feeds and start a poll
+
+Check the feeds and then run a live poll when ready. A dry run showing zero matches means there was no eligible fresh headline in that run. It sends zero notifications and creates no state database.
+
+```powershell
+.\.venv\Scripts\python.exe bot.py --once --dry-run --verbose
+.\.venv\Scripts\python.exe bot.py --once
+```
+
+## 3. Enable the sources you want
+
+### SEC filings, enforcement, and corporate announcements
+
+Add your name and actual contact email after `SEC_USER_AGENT=` in `.env`, separated by a space. The bot uses this header with EDGAR and SEC feeds. It checks Form 8-K, selected Form 6-K filings for foreign issuers, SEC enforcement feeds, and headlines about governance, dividends, results and export controls. If the SEC blocks a specific feed, its other feeds keep running. [SEC fair access and User-Agent guidance](https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data)
+
+The built-in feeds also include official AI release notes and blogs, selected GitHub release feeds, Hugging Face model listings from official organizations and targeted Google News queries across the watchlist. The bot links to the original item when the feed exposes it. Google News items may link through Google's news redirect.
+
+### Earnings reminders
+
+The bot checks the Nvidia and Meta investor relations event feeds automatically and uses their calendar files to time earnings call reminders when a call is posted. Put an existing Finnhub API key after `FINNHUB_API_KEY=` to retrieve scheduled dates and market-session labels for more tickers. Before-open, after-close, and during-hours labels remain date-only entries for reminder purposes. The bot watches for results and guidance through headlines and relevant SEC filings. [Nvidia investor events](https://investor.nvidia.com/events-and-presentations/events-and-presentations/default.aspx) · [Meta investor events](https://investor.atmeta.com/investor-events/default.aspx) · [Finnhub earnings calendar](https://finnhub.io/docs/api/earnings-calendar)
+
+For a timestamp published by investor relations, create `earnings_schedule.json` beside `bot.py`. Use this historical example as a format reference and enter a future issuer-confirmed time to schedule a reminder. The timestamp includes the UTC offset. Enter `"event_type": "call"` if you have the webcast or call time. Use `"release"` for the results release, which may happen at a different time. [Nvidia example announcement](https://investor.nvidia.com/news/press-release-details/2026/NVIDIA-Sets-Conference-Call-for-Third-Quarter-Financial-Results/default.aspx)
+
+```json
+{
+  "events": [
+    {
+      "ticker": "NVDA",
+      "starts_at": "2026-11-17T16:20:00-05:00",
+      "event_type": "release",
+      "period": "FY27 Q3",
+      "url": "https://investor.nvidia.com/news/press-release-details/2026/NVIDIA-Sets-Conference-Call-for-Third-Quarter-Financial-Results/default.aspx"
+    }
+  ]
+}
+```
+
+### X and Truth Social posts
+
+1. In an RSS bridge you already have access to, such as RSSHub, RSS.app, or a compatible Nitter instance, obtain an RSS or Atom feed for each account. Use a separate feed per account. The original post URL and timestamp must be present in the item. A broken, delayed, or paywalled bridge can leave gaps. [RSSHub route documentation](https://docs.rsshub.app/routes/social-media)
+2. In `.env`, replace `BRIDGE_FEEDS_JSON=[]` with a one-line JSON array enclosed in single quotes. Each object has `platform`, `account`, and `url`. Use `x` or `truth` as the platform, the handle without the `@`, and the working feed URL as `url`. Input the feed URL supplied by your bridge. The bot validates the post link against the configured account.
+3. Use these X handles as needed.
+   - OpenAI and Google developer updates use `OpenAIDevs`, `OpenAI`, `GoogleAIStudio`, `GoogleDeepMind`, and `OfficialLoganK`.
+   - Other lab accounts include `AnthropicAI`, `deepseek_ai`, `Alibaba_Qwen`, and `Kimi_Moonshot`.
+   - Trump uses `realDonaldTrump` on both X and Truth Social.
+4. If you already have X API access, you can set `X_BEARER_TOKEN` for the official recent-search adapter. Set `X_ACCOUNTS` to a comma-separated subset or leave it empty for the full X watchlist. Availability and charges depend on your existing X access. Truth Social uses its RSS bridge. [X recent search API](https://docs.x.com/x-api/posts/recent-search)
+
+### Optional ntfy backup
+
+1. Install the ntfy app on your phone. For an anonymous topic on ntfy.sh, generate a long random topic name in PowerShell with `[guid]::NewGuid().ToString('N')`. Treat this topic like an unlisted link. Anyone who obtains the name can read or write to the topic. For access-controlled delivery, use an existing ACL-protected ntfy topic and set its publishing token as `NTFY_TOKEN`. [ntfy configuration and access control](https://docs.ntfy.sh/config/#access-control)
+2. In the app, subscribe to the topic you generated or the existing private topic. In `.env`, set `NTFY_URL` to the complete address of that topic and set `NOTIFICATION_CHANNELS=telegram,ntfy`. You can use `ntfy` by itself for critical alerts only.
+3. Run `bot.py --test` using the same Python as above. Verify both apps on the phone. ntfy sends at priority 5. The phone's notification settings, OS permissions and Do Not Disturb mode govern the sound. [ntfy message priority](https://docs.ntfy.sh/publish/#message-priority)
+
+### Optional importance score
+
+Leave `LLM_FILTER_ENABLED=false` for rules-only operation. To use an existing OpenAI-compatible scoring endpoint, set it to `true`, set `LLM_API_URL` to the full chat-completions URL, set `LLM_MODEL`, and set `LLM_API_KEY` if the endpoint requires one. The scorer receives the alert headline, entity, and category. It retains scores of 8–10 and skips candidates it cannot score. Scheduled reminders bypass scoring. Costs depend on the endpoint you configure.
+
+## 4. Keep it running with your laptop shut
+
+Choose an always-on Linux machine. It can be a spare PC, a NAS that runs Linux services, or a cloud VM you already have. Oracle's OCI Always Free VM is one cloud option where eligible capacity exists. Its sign-up can require card verification, and Oracle can reclaim idle instances. Free VM capacity and 24/7 uptime are conditional. The setup below starts once you have SSH access to a Linux host. [Oracle free-tier FAQ](https://www.oracle.com/cloud/free/faq/) · [Always Free compute](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm) · [Oracle first Linux instance](https://docs.oracle.com/en-us/iaas/Content/Compute/tutorials/first-linux-instance/overview.htm)
+
+If you already have an OCI Free Tier account and choose to use it, open your home region. Go to **Compute → Instances → Create instance**. Choose an **Always Free Eligible** Ubuntu 24.04 image and an eligible shape such as `VM.Standard.A1.Flex` with 1 OCPU and 6 GB RAM, if shown within your available allocation. Use a VCN with internet connectivity and an eligible boot volume within your free storage allowance. Use key-based SSH. If connecting directly over a public address, allow port 22 only from your own administrative IP. The bot uses outbound HTTPS and needs no public application port. Follow Oracle's walkthrough to save your key and connect after the VM is running. [Create an OCI instance](https://docs.oracle.com/en-us/iaas/Content/Compute/Tasks/launchinginstance.htm) · [Oracle tutorial and SSH instructions](https://docs.oracle.com/en-us/iaas/Content/Compute/tutorials/first-linux-instance/overview.htm)
+
+### Option A. Continuous polling every 60 seconds
+
+1. On the Linux host, install Python 3.12 or later and the corresponding venv support. For Ubuntu 24.04, use `sudo apt-get update` and `sudo apt-get install -y python3 python3-venv unzip`.
+2. Upload the ZIP to your Linux user's home directory with your SSH client's upload function or `scp`. Extract it so `~/phone-alert-bot/bot.py` exists. Recreate `.env` using the settings you tested, and use a separate transfer for `earnings_schedule.json` if you have one. Use the Linux terminal to prepare and verify the installation.
+
+   ```bash
+   cd ~/phone-alert-bot
+   python3 -m venv .venv
+   .venv/bin/python -m pip install -r requirements.txt
+   chmod 600 .env
+   .venv/bin/python bot.py --test
+   .venv/bin/python bot.py --once --dry-run
+   ```
+
+3. Create a systemd user service. Run these lines in the Linux terminal as the user who owns the project folder.
+
+   ```bash
+   mkdir -p ~/.config/systemd/user
+   cat > ~/.config/systemd/user/phone-alert-bot.service <<'EOF'
+   [Unit]
+   Description=Phone Alert Bot
+
+   [Service]
+   WorkingDirectory=%h/phone-alert-bot
+   ExecStart=%h/phone-alert-bot/.venv/bin/python %h/phone-alert-bot/bot.py --loop
+   Restart=on-failure
+   RestartSec=10
+   UMask=0077
+
+   [Install]
+   WantedBy=default.target
+   EOF
+   sudo loginctl enable-linger "$(whoami)"
+   systemctl --user daemon-reload
+   systemctl --user enable --now phone-alert-bot.service
+   systemctl --user status phone-alert-bot.service
+   ```
+
+4. See recent output with `journalctl --user -u phone-alert-bot.service -n 50`. Once the service is active, you can disconnect and shut the laptop. Restart after settings changes with `systemctl --user restart phone-alert-bot.service`.
+
+### Option B. Free GitHub Actions schedule (no credit card, laptop off)
+
+The workflow at `.github/workflows/alerts.yml` supports **both** a `$0` GitHub-hosted private-repo schedule (`hosted_poll` on `ubuntu-latest`, using `actions/cache` for SQLite deduplication, ~1,440 runs/month inside GitHub Free's 2,000 Linux min/month hard cap) and a self-hosted Linux runner (`poll`). Note that GitHub can delay or drop cron runs. [GitHub Actions terms](https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features#actions) · [GitHub schedule behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule) · [GitHub Actions usage](https://docs.github.com/en/actions/concepts/billing-and-usage)
+
+For `$0` GitHub-hosted laptop-off polling:
+1. Push to a **Private** GitHub repository (`git init -b main`, `git add .`, `git commit`, push — `.gitignore` keeps `.env`, `.venv/`, and `*.sqlite3` private).
+2. Under **Settings → Secrets and variables → Actions → Secrets**, add `NTFY_URL` (and optionally `SEC_USER_AGENT`, `FINNHUB_API_KEY`, `NTFY_TOKEN`).
+3. Under **Variables**, set `NOTIFICATION_CHANNELS=ntfy`, `NTFY_MIN_URGENCY=high`, and `HOSTED_POLL_ENABLED=true` (plus `WATCHLIST_ENTITIES` if overriding the default 17 companies).
+
+Or for a dedicated self-hosted Linux runner:
+
+1. On GitHub, click **+ → New repository**. Name it `phone-alert-bot`, choose **Private**, and click **Create repository**. Leave the initial README and other initialization options off. On the resulting page, copy the commands under **push an existing repository from the command line**. From the extracted folder, first run the lines below. Then run GitHub's `git remote add origin ...` and `git push -u origin main` commands. Use your normal GitHub sign-in. The included `.gitignore` excludes the credentials, virtual environment, and database.
+
+   ```powershell
+   git init -b main
+   git add .
+   git status --short
+   git commit -m "Add phone alert bot"
+   ```
+
+   If Git requests a commit identity, set it locally with `git config user.name` and `git config user.email`, supplying your chosen name and GitHub no-reply email, then retry the commit. [Git installation](https://git-scm.com/install/) · [GitHub commit email settings](https://docs.github.com/en/account-and-profile/how-tos/email-preferences/setting-your-commit-email-address)
+
+2. In your repository, open **Settings → Secrets and variables → Actions → Secrets → New repository secret**. Add the secrets for the channels you tested. Telegram uses `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`. WhatsApp uses `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_TEST_WABA_ID`, `WHATSAPP_TO`, and `WHATSAPP_ALLOWED_TO`. ntfy uses `NTFY_URL` and, for access-controlled topics, `NTFY_TOKEN`. Other optional secrets are `SEC_USER_AGENT`, `FINNHUB_API_KEY`, `BRIDGE_FEEDS_JSON`, `X_BEARER_TOKEN` and `LLM_API_KEY`. Paste the JSON value itself as the bridge secret, without the surrounding single quotes used in `.env`. Use the **Variables** tab for options such as `NOTIFICATION_CHANNELS`, `WHATSAPP_GRAPH_API_VERSION`, `X_ACCOUNTS`, `LLM_FILTER_ENABLED`, `LLM_API_URL`, and `LLM_MODEL`. If you use a public issuer calendar file, commit `earnings_schedule.json` in the project root. [GitHub Actions secrets](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets)
+3. On your always-on Linux host, install `python3` and `python3-venv` for Python 3.12 or later. On GitHub, click **Settings → Actions → Runners → New self-hosted runner**. Select **Linux**, choose the host architecture, and run the generated commands on that host as a regular user. Append `--labels phone-alerts` to the generated `./config.sh` command. From the runner folder, run `sudo ./svc.sh install` and `sudo ./svc.sh start`. Refresh **Runners** and confirm that the runner is online. Use a dedicated runner and keep the repository private. [Add a runner](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners) · [Runner labels](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/apply-labels#programmatically-assign-labels) · [Run the runner as a service](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/configure-the-application)
+4. Click **Actions → Phone alerts → Run workflow**. Select the default branch and leave the dry-run box checked. Open the resulting run and check **Run tests and check public feeds**.
+5. Open **Settings → Secrets and variables → Actions → Variables → New repository variable**. Create `ALERTS_SCHEDULE_ENABLED` with value `true`. The workflow can now send live alerts. Choose **Run workflow** and clear the dry-run box to perform a live poll immediately. A successful live poll may result in zero alerts if no eligible news is available.
+
+The workflow stores its database under `${XDG_STATE_HOME:-$HOME/.local/state}/phone-alert-bot/seen_alerts.sqlite3` on the runner. Continuous mode uses `alert-state.sqlite3` beside `bot.py` by default. When switching hosts or modes, stop the old poller first and copy the database to the new state path. Keep one active deployment per notification destination.
+
+## What to expect
+
+| Feature | Behavior |
+| --- | --- |
+| Freshness | Built-in news candidates need a publication timestamp. The default freshness window is three hours. Actual speed depends on publisher and feed updates, polling and phone connectivity. |
+| Filtering | The rules select governance, regulatory actions, material filings, earnings and guidance, market-relevant Trump posts, and major AI releases, pricing, quotas and free-tier changes. They reject many previews, opinion pieces, stock recaps and rumors. Rule-based classification can miss unusual headlines. |
+| Repeat prevention | SQLite keeps exact alert identity across runs. Event matching also groups common rewrite variants for 36 hours. When a connection ends without confirmation, the bot keeps the attempt in state to avoid a potentially duplicate push. This can suppress a message that never reached the phone. |
+| Reminder timing | A reminder is eligible at 24 hours and 1 hour before its published timestamp. A delayed run has 45 and 30 minutes respectively to catch up. Date-only entries are counted in the log. |
+| Phone verification | `--test` always makes a fresh test send. Use it after setting up the bot or changing phone notification settings. |
+
+Run the automated checks from the project folder with `python -m unittest discover -s tests` using the installed project dependencies.

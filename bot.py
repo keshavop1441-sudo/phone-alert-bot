@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+import logging
+import os
+import sqlite3
+import sys
+from time import monotonic, sleep
+from urllib.parse import urlsplit
+
+import requests
+
+from config import ConfigurationError, Settings
+from filters import ImportanceFilter, classify
+from models import Alert, Candidate, EarningsEvent
+from notifier import DeliveryDeferred, DeliveryError, Notifier
+from sources import get_sources
+from state import AlertState
+
+
+LOG = logging.getLogger("phone-alerts")
+REMINDER_WINDOWS = ((24, timedelta(minutes=45)), (1, timedelta(minutes=30)))
+SOURCE_RANK = {"regulator": 0, "filing": 1, "social": 2, "model": 3, "news": 4}
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def collect(settings: Settings, now: datetime) -> tuple[list[Candidate | EarningsEvent], int, int]:
+    sources = get_sources(settings)
+    candidates = []
+    successes = 0
+    with ThreadPoolExecutor(max_workers=settings.fetch_workers) as executor:
+        futures = {executor.submit(fetch, now): name for name, fetch in sources}
+        for future in as_completed(futures):
+            name = futures[future]
+            try:
+                items = future.result()
+                candidates.extend(items)
+                successes += 1
+                LOG.debug("%s yielded %d records.", name, len(items))
+            except Exception as error:
+                status = getattr(getattr(error, "response", None), "status_code", None)
+                detail = f"HTTP {status}" if isinstance(status, int) else type(error).__name__
+                LOG.warning("Source %s failed (%s).", name, detail)
+    return candidates, successes, len(sources)
+
+
+def reminder_alerts(
+    events: list[EarningsEvent], now: datetime, *, allowed_entities: frozenset[str] | set[str] | tuple[str, ...] | None = None
+) -> list[Alert]:
+    schedule = {}
+    for event in events:
+        if event.starts_at is None or event.starts_at.utcoffset() is None:
+            continue
+        if allowed_entities is not None and event.entity not in allowed_entities:
+            continue
+        ticker = "GOOGL" if event.ticker == "GOOG" else event.ticker
+        slot = (ticker, event.date)
+        prior = schedule.get(slot)
+        if (
+            prior is None
+            or (prior.timing == "call" and event.timing != "call")
+            or (event.timing == prior.timing and event.source == "Issuer schedule")
+        ):
+            schedule[slot] = event
+
+    alerts = []
+    for (ticker, day), event in schedule.items():
+        starts = event.starts_at.astimezone(timezone.utc)
+        for hours, grace in REMINDER_WINDOWS:
+            due = starts - timedelta(hours=hours)
+            if due <= now < due + grace:
+                when = event.starts_at.isoformat(sep=" ", timespec="minutes")
+                event_type = "call" if event.timing == "call" else "release"
+                period = f" ({event.period})" if event.period else ""
+                alerts.append(Alert(
+                    title=f"Earnings {event_type}{period} in about {hours}h · {when}",
+                    url=event.url,
+                    entity=event.entity,
+                    category="EARNINGS REMINDER",
+                    urgency="HIGH",
+                    source=event.source,
+                    keys=(f"reminder:{ticker}:{day.isoformat()}:{hours}h",),
+                    published_at=due,
+                ))
+    return alerts
+
+
+def _candidate_alerts(candidates: list[Candidate], settings: Settings, now: datetime) -> list[Alert]:
+    cutoff = now - timedelta(minutes=settings.news_max_age_minutes)
+    latest = now + timedelta(minutes=5)
+    allowed_entities = frozenset(settings.enabled_entities)
+    eligible = (
+        candidate for candidate in candidates
+        if candidate.published_at is not None
+        and candidate.published_at.utcoffset() is not None
+        and cutoff <= candidate.published_at <= latest
+    )
+    ordered = sorted(eligible, key=lambda item: (
+        not item.verified,
+        SOURCE_RANK.get(item.kind, 5),
+        -item.published_at.timestamp(),
+        item.source,
+        item.url,
+    ))
+    alerts = []
+    for candidate in ordered:
+        try:
+            alert = classify(candidate, allowed_entities=allowed_entities)
+        except Exception as error:
+            LOG.warning("A candidate from %s failed filtering (%s).", candidate.source, type(error).__name__)
+            continue
+        if alert is not None:
+            alerts.append(alert)
+    return alerts
+
+
+def _valid_link(url: str) -> bool:
+    try:
+        link = urlsplit(url)
+        return bool(link.scheme in {"http", "https"} and link.hostname and not link.username)
+    except ValueError:
+        return False
+
+
+def deliver(
+    alerts: list[Alert], settings: Settings, notifier: Notifier, now: datetime, dry_run: bool
+) -> tuple[int, int]:
+    if dry_run:
+        local_keys = set()
+        for alert in alerts:
+            if local_keys.isdisjoint(alert.keys):
+                print(f"{alert.urgency} [{alert.category}] | {alert.entity} | {alert.title}")
+                local_keys.update(alert.keys)
+        return 0, 0
+
+    importance = ImportanceFilter(settings) if settings.llm_filter_enabled else None
+    delivered = errors = 0
+    # Keep one provider rejection from triggering more posts to that destination
+    # during the same run. The next run may retry clearly rejected attempts.
+    unavailable = set()
+    with AlertState(settings.state_path) as state:
+        for alert in alerts:
+            channels = tuple(channel for channel in notifier.channels(alert)
+                             if channel not in unavailable and not state.seen(channel, alert.keys, now))
+            if not channels:
+                continue
+            if importance is not None and alert.category != "EARNINGS REMINDER" and not importance.allows(alert):
+                continue
+            for channel in channels:
+                claim = state.claim(channel, alert.keys, now)
+                if not claim:
+                    continue
+                try:
+                    notifier.send(channel, alert)
+                except DeliveryError as error:
+                    if error.uncertain and channel != "telegram":
+                        state.complete(claim, uncertain=True)
+                    else:
+                        state.release(claim)
+                    unavailable.add(channel)
+                    if isinstance(error, DeliveryDeferred):
+                        LOG.info("%s delivery deferred: %s", channel, error)
+                    else:
+                        errors += 1
+                        LOG.error("%s delivery failed: %s", channel, error)
+                else:
+                    state.complete(claim)
+                    delivered += 1
+                    LOG.info("%s accepted %s for %s.", channel, alert.category, alert.entity)
+    return delivered, errors
+
+
+def run_once(settings: Settings, *, dry_run: bool = False, now: datetime | None = None) -> int:
+    clock = now or utc_now()
+    records, successes, total = collect(settings, clock)
+    if not successes:
+        LOG.error("No configured source could be read.")
+        return 1
+    check_time = now or utc_now()
+    news = [record for record in records if isinstance(record, Candidate) and _valid_link(record.url)]
+    events = [record for record in records if isinstance(record, EarningsEvent)]
+    allowed_entities = frozenset(settings.enabled_entities)
+    alerts = [*reminder_alerts(events, check_time, allowed_entities=allowed_entities),
+              *_candidate_alerts(news, settings, check_time)]
+    alerts = [alert for alert in alerts if _valid_link(alert.url)]
+    if not dry_run and settings.notification_channels == ("telegram",):
+        with AlertState(settings.state_path) as state:
+            baseline = state.telegram_baseline()
+            if baseline is None:
+                seed_alerts = list(alerts)
+                for candidate in news:
+                    if candidate.published_at is None or candidate.published_at.utcoffset() is None:
+                        continue
+                    try:
+                        alert = classify(candidate)
+                    except Exception as error:
+                        LOG.warning("A candidate from %s failed filtering (%s).", candidate.source, type(error).__name__)
+                        continue
+                    if alert is not None:
+                        seed_alerts.append(alert)
+                if state.seed_telegram(seed_alerts, clock):
+                    LOG.info("First run seeded %d visible matches without sending.", len(seed_alerts))
+                    return 0
+                baseline = state.telegram_baseline()
+            if baseline is None:
+                LOG.error("Telegram baseline could not be established.")
+                return 1
+            alerts = [alert for alert in alerts if alert.published_at and alert.published_at > baseline]
+    delivered, errors = deliver(alerts, settings, Notifier(settings), check_time, dry_run)
+    date_only = sum(event.starts_at is None for event in events)
+    LOG.info(
+        "Sources %d/%d | news and filings %d | calendar records %d (%d without exact time) | matched %d | accepted %d%s.",
+        successes, total, len(news), len(events), date_only, len(alerts), delivered,
+        " | dry run" if dry_run else "",
+    )
+    return int(bool(errors))
+
+
+def test_notifications(settings: Settings) -> int:
+    alert = Alert(
+        title="Phone Alert Bot is connected. This is a test notification.",
+        url="https://www.sec.gov/newsroom",
+        entity="Phone Alert Bot",
+        category="TEST",
+        urgency="CRITICAL",
+        source="Local test",
+        keys=("test",),
+        published_at=utc_now(),
+    )
+    notifier = Notifier(settings)
+    failed = False
+    for channel in notifier.channels(alert, test=True):
+        try:
+            notifier.send(channel, alert)
+        except DeliveryError as error:
+            LOG.error("%s test failed: %s", channel, error)
+            failed = True
+        else:
+            LOG.info("%s accepted the test. Check the phone for the push and sound.", channel)
+    return int(failed)
+
+
+def find_chat_ids(settings: Settings) -> int:
+    endpoint = f"https://api.telegram.org/bot{settings.telegram_bot_token}/getUpdates"
+    try:
+        response = requests.get(endpoint, params={"limit": 100}, timeout=settings.http_timeout, allow_redirects=False)
+        response.raise_for_status()
+        data = response.json()
+    except (requests.RequestException, ValueError) as error:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        if status == 409:
+            LOG.error("Telegram getUpdates is unavailable while a webhook or another listener is active.")
+        else:
+            LOG.error("Telegram getUpdates failed%s.", f" (HTTP {status})" if status else "")
+        return 1
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        LOG.error("Telegram rejected getUpdates.")
+        return 1
+    updates = data.get("result")
+    if not isinstance(updates, list):
+        LOG.error("Telegram returned an unexpected getUpdates result.")
+        return 1
+    private = []
+    for update in updates:
+        message = update.get("message") if isinstance(update, dict) else None
+        chat = message.get("chat") if isinstance(message, dict) else None
+        if isinstance(chat, dict) and chat.get("type") == "private" and isinstance(chat.get("id"), int):
+            update_id = update.get("update_id")
+            if isinstance(update_id, int):
+                first_name = str(chat.get("first_name") or "").replace("\n", " ").replace("\r", " ")[:80]
+                private.append((update_id, chat["id"], first_name))
+    if not private:
+        LOG.error("No private chat found. Open your bot in Telegram, tap Start and send it a message.")
+        return 1
+    _, chat_id, first_name = max(private, key=lambda row: row[0])
+    print(f"TELEGRAM_CHAT_ID={chat_id}")
+    print(f"FIRST_NAME={first_name}")
+    return 0
+
+
+def check_telegram(settings: Settings) -> int:
+    try:
+        settings.validate_telegram()
+    except ConfigurationError as error:
+        LOG.error("%s", error)
+        return 2
+    endpoint = f"https://api.telegram.org/bot{settings.telegram_bot_token}/getMe"
+    try:
+        response = requests.get(endpoint, timeout=settings.http_timeout, allow_redirects=False)
+        if response.status_code != 200:
+            LOG.error("Telegram rejected the token (HTTP %d).", response.status_code)
+            return 1
+        result = response.json()
+        if not isinstance(result, dict) or result.get("ok") is not True or not isinstance(result.get("result"), dict):
+            LOG.error("Telegram did not confirm the bot.")
+            return 1
+    except (requests.RequestException, ValueError):
+        LOG.error("Telegram bot validation failed.")
+        return 1
+    LOG.info("Telegram confirmed the bot and recipient lock. No message sent.")
+    return 0
+
+
+def watch_windows_launcher() -> None:
+    launcher = os.environ.get("PHONE_ALERT_LAUNCHER_PID")
+    if sys.platform != "win32" or not launcher:
+        return
+
+    from ctypes import WinDLL, WinError
+    from ctypes.wintypes import BOOL, DWORD, HANDLE
+    from threading import Thread
+
+    pid = int(launcher)
+    if not 0 < pid <= 0xFFFFFFFF:
+        raise ValueError("Invalid Windows launcher process ID.")
+    synchronize = 0x00100000
+    infinite = 0xFFFFFFFF
+    kernel = WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (DWORD, BOOL, DWORD)
+    kernel.OpenProcess.restype = HANDLE
+    kernel.WaitForSingleObject.argtypes = (HANDLE, DWORD)
+    kernel.WaitForSingleObject.restype = DWORD
+    kernel.CloseHandle.argtypes = (HANDLE,)
+    kernel.CloseHandle.restype = BOOL
+    handle = kernel.OpenProcess(synchronize, False, pid)
+    if not handle:
+        raise WinError()
+
+    def stop_with_launcher() -> None:
+        result = kernel.WaitForSingleObject(handle, infinite)
+        kernel.CloseHandle(handle)
+        os._exit(0 if result == 0 else 1)
+
+    Thread(target=stop_with_launcher, name="windows-launcher-monitor", daemon=True).start()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Headless high-signal tech news alerts.")
+    modes = parser.add_mutually_exclusive_group(required=True)
+    for mode, description in (
+        ("once", "Poll every enabled source once and send eligible alerts."),
+        ("loop", "Poll continuously at POLL_INTERVAL_SECONDS."),
+        ("test", "Send one test notification per configured destination."),
+        ("telegram-chat-id", "Print private chat IDs from Telegram bot updates."),
+        ("telegram-get-chat-id", "Print the latest private chat ID and first name."),
+        ("telegram-check", "Validate the Telegram bot and recipient without sending."),
+        ("whatsapp-check", "Verify the Meta sandbox sender without sending a notification."),
+    ):
+        modes.add_argument(f"--{mode}", action="store_true", help=description)
+    parser.add_argument("--dry-run", action="store_true", help="Print rule matches without sending or saving state.")
+    parser.add_argument("--verbose", action="store_true", help="Show record counts for each successful source.")
+    args = parser.parse_args()
+    if args.dry_run and not (args.once or args.loop):
+        parser.error("--dry-run requires --once or --loop.")
+
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.verbose:
+        LOG.setLevel(logging.DEBUG)
+
+    mode = "chat-id" if args.telegram_chat_id or args.telegram_get_chat_id else "test" if args.test else "loop" if args.loop else "once"
+    if args.telegram_check:
+        mode = "telegram-check"
+    if args.whatsapp_check:
+        mode = "whatsapp-check"
+    try:
+        settings = Settings.from_env(mode=mode, dry_run=args.dry_run)
+    except ConfigurationError as error:
+        LOG.error("%s", error)
+        return 2
+    if args.telegram_chat_id or args.telegram_get_chat_id:
+        return find_chat_ids(settings)
+    if args.telegram_check:
+        return check_telegram(settings)
+    if args.whatsapp_check:
+        try:
+            Notifier(settings).check_whatsapp_sender()
+        except DeliveryError as error:
+            LOG.error("%s", error)
+            return 1
+        LOG.info("Meta confirmed the WhatsApp sandbox sender. No message was sent.")
+        return 0
+    if args.test:
+        return test_notifications(settings)
+    if args.loop:
+        try:
+            watch_windows_launcher()
+        except (OSError, ValueError):
+            LOG.error("Could not attach polling to the Windows launcher.")
+            return 1
+    if not settings.sec_user_agent:
+        LOG.warning("SEC feeds are disabled. Set SEC_USER_AGENT to enable them.")
+    if not settings.bridges and not settings.x_bearer_token:
+        LOG.info("First-party social polling is disabled. Configure a bridge feed or an X token.")
+    try:
+        while True:
+            started = monotonic()
+            try:
+                result = run_once(settings, dry_run=args.dry_run)
+            except (OSError, sqlite3.Error) as error:
+                LOG.error("Run failed (%s).", type(error).__name__)
+                result = 1
+            if not args.loop:
+                return result
+            wait = settings.poll_seconds - (monotonic() - started)
+            if wait <= 0:
+                LOG.info("The last poll exceeded the target interval.")
+            sleep(max(1, wait))
+    except KeyboardInterrupt:
+        LOG.info("Stopped.")
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

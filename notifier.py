@@ -1,0 +1,421 @@
+from __future__ import annotations
+
+from email.header import Header
+from hashlib import sha256
+from datetime import datetime, timezone
+from ipaddress import ip_address
+import json
+import logging
+import re
+import sqlite3
+from time import sleep, time
+from typing import TYPE_CHECKING
+from unicodedata import category
+from urllib.parse import urlsplit
+
+import requests
+
+from config import CHANNELS, ConfigurationError
+from state import AlertState, WhatsAppLimitError, TelegramLimitError
+
+if TYPE_CHECKING:
+    from config import Settings
+    from models import Alert
+
+
+LOG = logging.getLogger("phone-alerts")
+
+
+WHATSAPP_ERRORS = {
+    190: "WhatsApp access token expired or was rejected. Update it in the bot settings.",
+    131021: "WhatsApp needs separate sender and recipient phone numbers.",
+    131026: "WhatsApp could not deliver. Check the recipient number and its test registration.",
+    131042: "WhatsApp refused this send due to the account's billing eligibility or free allowance.",
+    131047: "WhatsApp's 24-hour window is closed. Reply to the sender from the recipient's phone.",
+}
+
+
+class DeliveryError(RuntimeError):
+    """Indicates whether a failed attempt might already have been accepted."""
+
+    def __init__(self, message: str, *, uncertain: bool) -> None:
+        super().__init__(message)
+        self.uncertain = uncertain
+
+
+class DeliveryDeferred(DeliveryError):
+    """A local notification limit prevented a send."""
+
+
+def _one_line(value: str, limit: int) -> str:
+    line = " ".join(value.split())
+    if len(line) > limit:
+        return line[: limit - 1].rstrip() + "…"
+    return line
+
+
+def _source_url(value: str) -> str:
+    try:
+        url = urlsplit(value)
+        if (
+            url.scheme in {"http", "https"}
+            and url.hostname
+            and url.username is None
+            and not any(character.isspace() or ord(character) < 32 for character in value)
+        ):
+            return requests.utils.requote_uri(value)
+    except (ValueError, requests.exceptions.RequestException):
+        pass
+    return ""
+
+
+def _heading(alert: Alert) -> str:
+    icon = "🚨" if alert.urgency.upper() == "CRITICAL" else "⚡"
+    return _one_line(f"{icon} {alert.urgency.upper()} [{alert.category}] | {alert.entity}", 180)
+
+
+def _telegram_chunks(text: str, limit: int = 4096) -> list[str]:
+    chunks = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit + 1)
+        if cut <= 0:
+            cut = text.rfind(" ", 0, limit + 1)
+        if cut <= 0:
+            cut = limit
+        chunks.append(text[:cut])
+        text = text[cut:].lstrip("\n ")
+    if text:
+        chunks.append(text)
+    return chunks
+
+
+def _telegram_category(category_name: str) -> str:
+    category_name = category_name.upper()
+    if category_name == "TEST":
+        return "TEST"
+    if "EARNINGS" in category_name:
+        return "EARNINGS"
+    if "SEC" in category_name or "REGULAT" in category_name:
+        return "SEC"
+    if "AI" in category_name:
+        return "AI"
+    if "GOVERNANCE" in category_name:
+        return "STOCK"
+    return "NEWS"
+
+
+def _whatsapp_line(value: str, limit: int) -> str:
+    filtered = "".join(char if category(char) not in {"Cc", "Cf"} else " " for char in value)
+    return _one_line(re.sub(r"(?i)\b(?:https?://|www\.)\S+", "", filtered), limit)
+
+
+def _whatsapp_source_url(value: str) -> str:
+    if any(category(char) in {"Cc", "Cf"} for char in value):
+        return ""
+    url = _source_url(value)
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return ""
+    host = (parsed.hostname or "").rstrip(".")
+    if (
+        parsed.scheme != "https" or port not in {None, 443} or "." not in host
+        or host.rsplit(".", 1)[-1].isdigit()
+        or host.endswith((".localhost", ".local", ".internal", ".test", ".onion"))
+    ):
+        return ""
+    try:
+        ip_address(host)
+    except ValueError:
+        return url
+    return ""
+
+
+class Notifier:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+
+    def channels(self, alert: Alert, *, test: bool = False) -> tuple[str, ...]:
+        selected = self.settings.notification_channels
+        urgency = alert.urgency.upper()
+        ntfy_ok = urgency == "CRITICAL" or (
+            self.settings.ntfy_min_urgency == "high" and urgency == "HIGH"
+        )
+        return tuple(
+            channel
+            for channel in CHANNELS
+            if channel in selected
+            and (channel != "ntfy" or test or ntfy_ok)
+        )
+
+    def send(self, channel: str, alert: Alert) -> None:
+        if channel not in self.settings.notification_channels:
+            raise DeliveryError("Notification channel is disabled.", uncertain=False)
+        if channel == "telegram":
+            self._telegram(alert)
+        elif channel == "ntfy":
+            self._ntfy(alert)
+        elif channel == "whatsapp":
+            self._whatsapp(alert)
+        else:
+            raise DeliveryError("Unknown notification channel.", uncertain=False)
+
+    def _telegram(self, alert: Alert) -> None:
+        try:
+            self.settings.validate_telegram()
+        except ConfigurationError as error:
+            raise DeliveryError(str(error), uncertain=False) from None
+        url = _source_url(alert.url)
+        stamp = alert.published_at.isoformat(timespec="minutes") if alert.published_at else "Time unavailable"
+        text = f"[{_telegram_category(alert.category)}] | {_one_line(alert.entity, 180)}\n{alert.title}\nSource: {_one_line(alert.source, 180)}\nTime: {stamp}"
+        if url:
+            text += f"\n{url}"
+        chunks = _telegram_chunks(text)
+        sender_id = self.settings.telegram_chat_id
+        try:
+            with AlertState(self.settings.state_path) as state:
+                for index, chunk in enumerate(chunks):
+                    digest = sha256((repr(alert.keys) + str(index) + chunk).encode("utf-8")).hexdigest()
+                    part_key = ("id:" + digest,)
+                    now = datetime.now(timezone.utc)
+                    if len(chunks) > 1 and state.seen("telegram-part", part_key, now):
+                        continue
+                    try:
+                        attempt = self._reserve_telegram_attempt(state, sender_id)
+                    except TelegramLimitError as error:
+                        if error.cap_reached:
+                            claim = state.claim_telegram_cap_notice(
+                                sender_id, time(), self.settings.send_spacing_seconds, self.settings.max_sends_per_24h
+                            )
+                            if claim:
+                                try:
+                                    self._telegram_post("Alert limit reached. Further alerts will be retried later.")
+                                except DeliveryError as notice_error:
+                                    if not notice_error.uncertain:
+                                        state.reject_telegram_cap_notice(claim)
+                        raise DeliveryDeferred(str(error), uncertain=False) from None
+                    try:
+                        self._telegram_post(chunk)
+                    except DeliveryError as error:
+                        if not error.uncertain:
+                            state.reject_telegram_attempt(attempt)
+                        raise
+                    if len(chunks) > 1:
+                        part_claim = state.claim("telegram-part", part_key, now)
+                        if part_claim:
+                            state.complete(part_claim)
+        except (sqlite3.Error, OSError):
+            raise DeliveryError("Telegram safety state is unavailable.", uncertain=True) from None
+
+    def _reserve_telegram_attempt(self, state: AlertState, sender_id: str) -> str:
+        spacing = self.settings.send_spacing_seconds
+        limit = self.settings.max_sends_per_24h
+        try:
+            return state.reserve_telegram_attempt(sender_id, time(), spacing, limit)
+        except TelegramLimitError as error:
+            if error.wait_seconds is None or error.wait_seconds >= self.settings.poll_seconds:
+                raise
+            sleep(error.wait_seconds)
+            return state.reserve_telegram_attempt(sender_id, time(), spacing, limit)
+
+    def _telegram_post(self, text: str) -> None:
+        endpoint = f"https://api.telegram.org/bot{self.settings.telegram_bot_token}/sendMessage"
+        for attempt in range(3):
+            try:
+                response = requests.post(
+                    endpoint,
+                    json={"chat_id": self.settings.telegram_chat_id, "text": text,
+                          "link_preview_options": {"is_disabled": True}},
+                    timeout=self.settings.http_timeout,
+                    allow_redirects=False,
+                )
+            except requests.exceptions.ConnectTimeout:
+                raise DeliveryError("Telegram connection timed out.", uncertain=False) from None
+            except requests.exceptions.RequestException:
+                raise DeliveryError("Telegram request ended without confirmation.", uncertain=True) from None
+            if response.status_code == 429:
+                try:
+                    retry_after = response.json()["parameters"]["retry_after"]
+                except (ValueError, TypeError, KeyError):
+                    retry_after = None
+                if type(retry_after) is int and retry_after >= 0:
+                    sleep(retry_after)
+                    if attempt < 2:
+                        continue
+                raise DeliveryError("Telegram rate limit was reached; retry next poll.", uncertain=False)
+            if not 200 <= response.status_code < 300:
+                uncertain = not (400 <= response.status_code < 500 and response.status_code != 408)
+                raise DeliveryError(f"Telegram returned HTTP {response.status_code}.", uncertain=uncertain)
+            try:
+                body = response.json()
+            except ValueError:
+                raise DeliveryError("Telegram returned an unreadable response.", uncertain=True) from None
+            result = body.get("result") if isinstance(body, dict) else None
+            if isinstance(body, dict) and body.get("ok") is True and isinstance(result, dict) and isinstance(result.get("message_id"), int):
+                LOG.info("Telegram accepted message ID %d.", result["message_id"])
+                return
+            raise DeliveryError("Telegram returned an unconfirmed response.", uncertain=True)
+
+    def _ntfy(self, alert: Alert) -> None:
+        if not self.settings.ntfy_url:
+            raise DeliveryError("An ntfy topic URL is required.", uncertain=False)
+
+        is_critical = alert.urgency.upper() == "CRITICAL"
+        headers = {
+            "Content-Type": "text/plain; charset=utf-8",
+            "X-Title": Header(_heading(alert), "utf-8").encode(linesep=" "),
+            "X-Priority": "5" if is_critical else "4",
+            "X-Tags": "rotating_light" if is_critical else "zap",
+        }
+        url = _source_url(alert.url)
+        if url:
+            headers["X-Click"] = url
+        if self.settings.ntfy_token:
+            headers["Authorization"] = f"Bearer {self.settings.ntfy_token}"
+
+        response = self._post(
+            "ntfy",
+            self.settings.ntfy_url,
+            headers=headers,
+            data=_one_line(alert.title, 300).encode("utf-8"),
+        )
+        if response.get("event") != "message" or not response.get("id"):
+            raise DeliveryError("ntfy returned an unconfirmed response.", uncertain=True)
+
+    def check_whatsapp_sender(self) -> None:
+        try:
+            self.settings.validate_whatsapp()
+        except ConfigurationError as error:
+            raise DeliveryError(str(error), uncertain=False) from None
+        settings = self.settings
+        url = f"https://graph.facebook.com/{settings.whatsapp_graph_api_version}/{settings.whatsapp_test_waba_id}/phone_numbers"
+        sender_id = settings.whatsapp_phone_number_id
+        sandbox_ids, _ = self._whatsapp_mode_ids(url, "SANDBOX")
+        if sender_id not in sandbox_ids:
+            raise DeliveryError("Meta did not confirm the sender in the sandbox account.", uncertain=False)
+        live_ids, live_has_more = self._whatsapp_mode_ids(url, "LIVE")
+        if sender_id in live_ids or live_has_more:
+            raise DeliveryError("Meta did not rule out a live WhatsApp sender. Sending is blocked.", uncertain=False)
+
+    def _whatsapp_mode_ids(self, url: str, mode: str) -> tuple[set[str], bool]:
+        invalid = "Meta returned an incomplete sandbox verification response."
+        try:
+            response = requests.get(
+                url,
+                params={"fields": "id", "filtering": json.dumps([
+                    {"field": "account_mode", "operator": "EQUAL", "value": mode}
+                ])},
+                headers={"Authorization": f"Bearer {self.settings.whatsapp_access_token}"},
+                timeout=self.settings.http_timeout,
+                allow_redirects=False,
+            )
+            if response.status_code != 200:
+                raise DeliveryError(
+                    f"Meta sandbox verification failed (HTTP {response.status_code}). "
+                    "The token needs access to the test WhatsApp Business Account and its sender filter.",
+                    uncertain=False,
+                )
+            data = response.json()
+        except (requests.exceptions.RequestException, ValueError):
+            raise DeliveryError("Meta sandbox verification could not be completed.", uncertain=False) from None
+        if not isinstance(data, dict) or "error" in data or not isinstance(data.get("data"), list):
+            raise DeliveryError(invalid, uncertain=False)
+        entries = data["data"]
+        paging = data.get("paging", {})
+        if not isinstance(paging, dict) or any(
+            not isinstance(entry, dict) or not isinstance(entry.get("id"), str)
+            for entry in entries
+        ):
+            raise DeliveryError(invalid, uncertain=False)
+        return {entry["id"] for entry in entries}, bool(paging.get("next"))
+
+    def _whatsapp(self, alert: Alert) -> None:
+        settings = self.settings
+        try:
+            settings.validate_whatsapp()
+        except ConfigurationError as error:
+            raise DeliveryError(str(error), uncertain=False) from None
+
+        body = f"{_whatsapp_line(_heading(alert), 180)}\n{_whatsapp_line(alert.title, 300)}"
+        url = _whatsapp_source_url(alert.url)
+        if url and len(body) + len(url) + 1 <= 4096:
+            body += f"\n{url}"
+
+        payload = {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": settings.whatsapp_allowed_to,
+            "type": "text",
+            "text": {"body": body, "preview_url": False},
+        }
+        post_attempted = False
+        try:
+            with AlertState(settings.state_path) as state:
+                attempt = state.reserve_whatsapp_attempt(settings.whatsapp_phone_number_id, time())
+                try:
+                    self.check_whatsapp_sender()
+                    post_attempted = True
+                    response = self._post(
+                        "WhatsApp",
+                        f"https://graph.facebook.com/{settings.whatsapp_graph_api_version}/{settings.whatsapp_phone_number_id}/messages",
+                        headers={"Authorization": f"Bearer {settings.whatsapp_access_token}"},
+                        json=payload,
+                    )
+                except DeliveryError as error:
+                    if not error.uncertain:
+                        state.reject_whatsapp_attempt(attempt)
+                    raise
+        except WhatsAppLimitError as error:
+            raise DeliveryDeferred(str(error), uncertain=False) from None
+        except (sqlite3.Error, OSError):
+            raise DeliveryError("WhatsApp safety state is unavailable.", uncertain=post_attempted) from None
+
+        messages = response.get("messages")
+        if (
+            not isinstance(messages, list)
+            or len(messages) != 1
+            or not isinstance(messages[0], dict)
+            or not isinstance(messages[0].get("id"), str)
+            or not messages[0]["id"]
+        ):
+            raise DeliveryError("WhatsApp returned an unconfirmed response.", uncertain=True)
+
+    def _post(self, service: str, url: str, **kwargs) -> dict:
+        try:
+            response = requests.post(
+                url, timeout=self.settings.http_timeout, allow_redirects=False, **kwargs
+            )
+        except requests.exceptions.ConnectTimeout:
+            raise DeliveryError(f"{service} did not connect before the timeout.", uncertain=False) from None
+        except (
+            requests.exceptions.InvalidHeader,
+            requests.exceptions.InvalidSchema,
+            requests.exceptions.InvalidURL,
+            requests.exceptions.MissingSchema,
+        ):
+            raise DeliveryError(f"{service} request configuration is invalid.", uncertain=False) from None
+        except requests.exceptions.RequestException:
+            raise DeliveryError(f"{service} request ended without confirmation.", uncertain=True) from None
+
+        status = response.status_code
+        if not 200 <= status < 300:
+            uncertain = not (400 <= status < 500 and status != 408)
+            if service == "WhatsApp" and not uncertain:
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = None
+                error = payload.get("error") if isinstance(payload, dict) else None
+                code = error.get("code") if isinstance(error, dict) else None
+                if isinstance(code, int) and code in WHATSAPP_ERRORS:
+                    raise DeliveryError(WHATSAPP_ERRORS[code], uncertain=False)
+            raise DeliveryError(f"{service} returned HTTP {status}.", uncertain=uncertain)
+
+        try:
+            body = response.json()
+        except ValueError:
+            raise DeliveryError(f"{service} returned an unreadable response.", uncertain=True) from None
+        if not isinstance(body, dict):
+            raise DeliveryError(f"{service} returned an unexpected response.", uncertain=True)
+        return body

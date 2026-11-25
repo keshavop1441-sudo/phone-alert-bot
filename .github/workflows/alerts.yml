@@ -1,0 +1,196 @@
+name: Phone alerts
+
+on:
+  schedule:
+    # Peak US market / AI release hours (12:00-23:59 UTC): every 20 minutes; overnight: hourly.
+    # ~1,440 runs/month stays within GitHub Free's 2,000 Linux min/month ($0 hard cap).
+    - cron: '*/20 12-23 * * *'
+    - cron: '10 0-11 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Test the code and public feeds without sending phone notifications
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phone-alert-state
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.dry_run &&
+      github.ref_name == github.event.repository.default_branch &&
+      !github.event.repository.private
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Check out alert bot
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run tests and check public feeds
+        shell: bash
+        run: |
+          python -m unittest discover -s tests
+          python bot.py --once --dry-run
+
+  poll:
+    if: >-
+      github.event.repository.private &&
+      github.ref_name == github.event.repository.default_branch &&
+      ((github.event_name == 'workflow_dispatch' && inputs.dry_run) ||
+       (vars.ALERTS_SCHEDULE_ENABLED == 'true' &&
+        (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))))
+    runs-on: [self-hosted, linux, phone-alerts]
+    timeout-minutes: 8
+    steps:
+      - name: Check out alert bot
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare persistent state and Python environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/phone-alert-bot"
+          mkdir -p "$state_dir"
+
+          bot_python="$state_dir/venv/bin/python"
+          if [ ! -x "$bot_python" ] || ! cmp -s requirements.txt "$state_dir/requirements.txt"; then
+            python3 -m venv "$state_dir/venv"
+            "$bot_python" -m pip install -r requirements.txt
+            cp requirements.txt "$state_dir/requirements.txt"
+          fi
+
+          {
+            echo "ALERT_STATE_DIR=$state_dir"
+            echo "ALERT_PYTHON=$bot_python"
+          } >> "$GITHUB_ENV"
+
+      - name: Run tests and check public feeds
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        shell: bash
+        run: |
+          "$ALERT_PYTHON" -m unittest discover -s tests
+          "$ALERT_PYTHON" bot.py --once --dry-run
+
+      - name: Poll sources and send matching notifications
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+        env:
+          NOTIFY_CHANNEL: ${{ vars.NOTIFY_CHANNEL }}
+          NOTIFICATION_CHANNELS: ${{ vars.NOTIFICATION_CHANNELS }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_ALLOWED_CHAT_ID: ${{ secrets.TELEGRAM_ALLOWED_CHAT_ID }}
+          SEND_SPACING_SECONDS: ${{ vars.SEND_SPACING_SECONDS }}
+          MAX_SENDS_PER_24H: ${{ vars.MAX_SENDS_PER_24H }}
+          POLL_INTERVAL_SECONDS: ${{ vars.POLL_INTERVAL_SECONDS }}
+          NTFY_URL: ${{ secrets.NTFY_URL }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          NTFY_MIN_URGENCY: ${{ vars.NTFY_MIN_URGENCY }}
+          WATCHLIST_ENTITIES: ${{ vars.WATCHLIST_ENTITIES }}
+          # WhatsApp credentials are optional and unused when ntfy or Telegram is selected.
+          WHATSAPP_ACCESS_TOKEN: ${{ secrets.WHATSAPP_ACCESS_TOKEN }}
+          WHATSAPP_PHONE_NUMBER_ID: ${{ secrets.WHATSAPP_PHONE_NUMBER_ID }}
+          WHATSAPP_TEST_WABA_ID: ${{ secrets.WHATSAPP_TEST_WABA_ID }}
+          WHATSAPP_MESSAGING_ACCOUNT_ID: ${{ secrets.WHATSAPP_MESSAGING_ACCOUNT_ID }}
+          WHATSAPP_TO: ${{ secrets.WHATSAPP_TO }}
+          WHATSAPP_ALLOWED_TO: ${{ secrets.WHATSAPP_ALLOWED_TO }}
+          WHATSAPP_GRAPH_API_VERSION: ${{ vars.WHATSAPP_GRAPH_API_VERSION }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          EARNINGS_SCHEDULE_PATH: ${{ vars.EARNINGS_SCHEDULE_PATH }}
+          BRIDGE_FEEDS_JSON: ${{ secrets.BRIDGE_FEEDS_JSON }}
+          X_BEARER_TOKEN: ${{ secrets.X_BEARER_TOKEN }}
+          X_ACCOUNTS: ${{ vars.X_ACCOUNTS }}
+          LLM_FILTER_ENABLED: ${{ vars.LLM_FILTER_ENABLED }}
+          LLM_API_URL: ${{ vars.LLM_API_URL }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          NEWS_MAX_AGE_MINUTES: ${{ vars.NEWS_MAX_AGE_MINUTES }}
+          HTTP_TIMEOUT: ${{ vars.HTTP_TIMEOUT }}
+          FETCH_WORKERS: ${{ vars.FETCH_WORKERS }}
+        shell: bash
+        run: |
+          umask 077
+          ALERT_STATE_PATH="$ALERT_STATE_DIR/seen_alerts.sqlite3" "$ALERT_PYTHON" bot.py --once
+
+  hosted_poll:
+    if: >-
+      github.event.repository.private &&
+      github.ref_name == github.event.repository.default_branch &&
+      vars.HOSTED_POLL_ENABLED == 'true' &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Check out alert bot
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Restore deduplication state
+        uses: actions/cache/restore@v4
+        with:
+          path: .alert-state
+          key: phone-alert-state-${{ github.run_id }}
+          restore-keys: phone-alert-state-
+
+      - name: Poll sources and send matching notifications
+        env:
+          NOTIFICATION_CHANNELS: ${{ vars.NOTIFICATION_CHANNELS || 'ntfy' }}
+          NTFY_URL: ${{ secrets.NTFY_URL }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          NTFY_MIN_URGENCY: ${{ vars.NTFY_MIN_URGENCY || 'high' }}
+          WATCHLIST_ENTITIES: ${{ vars.WATCHLIST_ENTITIES }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          EARNINGS_SCHEDULE_PATH: ${{ vars.EARNINGS_SCHEDULE_PATH }}
+          BRIDGE_FEEDS_JSON: ${{ secrets.BRIDGE_FEEDS_JSON }}
+          X_BEARER_TOKEN: ${{ secrets.X_BEARER_TOKEN }}
+          X_ACCOUNTS: ${{ vars.X_ACCOUNTS }}
+          LLM_FILTER_ENABLED: ${{ vars.LLM_FILTER_ENABLED }}
+          LLM_API_URL: ${{ vars.LLM_API_URL }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          NEWS_MAX_AGE_MINUTES: ${{ vars.NEWS_MAX_AGE_MINUTES }}
+          HTTP_TIMEOUT: ${{ vars.HTTP_TIMEOUT }}
+          FETCH_WORKERS: ${{ vars.FETCH_WORKERS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p .alert-state
+          ALERT_STATE_PATH=".alert-state/seen_alerts.sqlite3" python bot.py --once
+
+      - name: Save deduplication state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .alert-state
+          key: phone-alert-state-${{ github.run_id }}

@@ -1,0 +1,338 @@
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import re
+from urllib.parse import urlsplit
+
+from dotenv import load_dotenv
+
+
+ROOT = Path(__file__).resolve().parent
+CHANNELS = ("telegram", "ntfy", "whatsapp")
+DEFAULT_WHATSAPP_GRAPH_API_VERSION = "v27.0"
+
+WATCHLIST = {
+    "NVDA": "Nvidia",
+    "AMZN": "Amazon",
+    "GOOGL": "Alphabet / Google",
+    "GOOG": "Alphabet / Google",
+    "MSFT": "Microsoft",
+    "META": "Meta",
+    "AMD": "AMD",
+    "INTC": "Intel",
+    "MU": "Micron",
+    "000660.KS": "SK Hynix",
+    "005930.KS": "Samsung",
+    "SNDK": "SanDisk",
+    "WDC": "Western Digital",
+    "TSM": "TSMC",
+    "AVGO": "Broadcom",
+    "BABA": "Alibaba",
+}
+
+ENTITIES = tuple(dict.fromkeys((*WATCHLIST.values(), "OpenAI", "Anthropic", "xAI",
+                              "DeepSeek", "Moonshot AI", "Zhipu AI", "ByteDance")))
+
+DEFAULT_ENABLED_ENTITIES = (
+    "Nvidia",
+    "Amazon",
+    "Alphabet / Google",
+    "Anthropic",
+    "OpenAI",
+    "Alibaba",
+    "Zhipu AI",
+    "Moonshot AI",
+    "Micron",
+    "SanDisk",
+    "Intel",
+    "AMD",
+    "DeepSeek",
+    "Microsoft",
+    "Meta",
+    "SK Hynix",
+    "Samsung",
+)
+
+ENTITY_INPUT_ALIASES = {
+    **{entity.casefold(): entity for entity in ENTITIES},
+    **{ticker.casefold(): entity for ticker, entity in WATCHLIST.items()},
+    "google": "Alphabet / Google",
+    "alphabet": "Alphabet / Google",
+    "aws": "Amazon",
+    "qwen": "Alibaba",
+    "z.ai": "Zhipu AI",
+    "zai": "Zhipu AI",
+    "zhipu": "Zhipu AI",
+    "kimi": "Moonshot AI",
+    "moonshot": "Moonshot AI",
+    "hynix": "SK Hynix",
+    "samsung electronics": "Samsung",
+}
+
+SOCIAL_ACCOUNTS = {
+    "openaidevs": "OpenAI",
+    "openai": "OpenAI",
+    "googleaistudio": "Alphabet / Google",
+    "googledeepmind": "Alphabet / Google",
+    "officiallogank": "Alphabet / Google",
+    "anthropicai": "Anthropic",
+    "deepseek_ai": "DeepSeek",
+    "alibaba_qwen": "Alibaba",
+    "kimi_moonshot": "Moonshot AI",
+    "realdonaldtrump": "Donald Trump",
+}
+
+
+class ConfigurationError(ValueError):
+    pass
+
+
+def _env(name: str, default: str = "") -> str:
+    return os.environ.get(name, "").strip() or default
+
+
+def _integer(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        result = int(_env(name, str(default)))
+    except ValueError:
+        raise ConfigurationError(f"{name} must be a whole number.") from None
+    if not minimum <= result <= maximum:
+        raise ConfigurationError(f"{name} must be between {minimum} and {maximum}.")
+    return result
+
+
+def _bool(name: str) -> bool:
+    value = _env(name, "false").lower()
+    if value in {"true", "yes", "1", "on"}:
+        return True
+    if value in {"false", "no", "0", "off"}:
+        return False
+    raise ConfigurationError(f"{name} must be true or false.")
+
+
+def _path(name: str, default: str) -> Path:
+    value = Path(_env(name, default)).expanduser()
+    return (ROOT / value).resolve()
+
+
+def _safe_service_url(value: str) -> bool:
+    try:
+        parts = urlsplit(value)
+        return bool(
+            parts.hostname
+            and not parts.username
+            and not parts.password
+            and (parts.scheme == "https" or
+                 (parts.scheme == "http" and parts.hostname in {"127.0.0.1", "::1", "localhost"}))
+        )
+    except ValueError:
+        return False
+
+
+def _bridges() -> list[dict[str, str]]:
+    try:
+        rows = json.loads(_env("BRIDGE_FEEDS_JSON", "[]"))
+    except json.JSONDecodeError:
+        raise ConfigurationError("BRIDGE_FEEDS_JSON must be a JSON list of feed objects.") from None
+    if not isinstance(rows, list) or len(rows) > 20:
+        raise ConfigurationError("BRIDGE_FEEDS_JSON must contain at most 20 feed objects.")
+    bridges = []
+    for index, row in enumerate(rows, start=1):
+        if not isinstance(row, dict) or not all(isinstance(row.get(key), str)
+                                               for key in ("platform", "account", "url")):
+            raise ConfigurationError(f"Bridge entry {index} requires platform, account and url strings.")
+        platform = row["platform"].strip().lower()
+        platform = {"twitter": "x", "truthsocial": "truth", "truth-social": "truth"}.get(platform, platform)
+        account = row["account"].strip().lower().lstrip("@")
+        url = row["url"].strip()
+        if platform not in {"x", "truth"} or account not in SOCIAL_ACCOUNTS:
+            raise ConfigurationError(f"Bridge entry {index} has an unsupported platform or account.")
+        if platform == "truth" and account != "realdonaldtrump":
+            raise ConfigurationError(f"Bridge entry {index} must use realDonaldTrump on Truth Social.")
+        if not _safe_service_url(url):
+            raise ConfigurationError(f"Bridge entry {index} requires an HTTPS feed URL.")
+        bridges.append({"platform": platform, "account": account, "url": url})
+    return bridges
+
+
+def _ntfy_min_urgency() -> str:
+    value = _env("NTFY_MIN_URGENCY", "high").lower()
+    if value not in {"high", "critical"}:
+        raise ConfigurationError("NTFY_MIN_URGENCY must be high or critical.")
+    return value
+
+
+def _enabled_entities() -> tuple[str, ...]:
+    raw = _env("WATCHLIST_ENTITIES")
+    if not raw:
+        return DEFAULT_ENABLED_ENTITIES
+    if raw.lower() == "all":
+        return ENTITIES
+    selected = []
+    for item in raw.split(","):
+        token = " ".join(item.strip().split())
+        if not token:
+            continue
+        canonical = ENTITY_INPUT_ALIASES.get(token.casefold())
+        if canonical is None:
+            raise ConfigurationError(f"Unknown company in WATCHLIST_ENTITIES: {token}")
+        selected.append(canonical)
+    if not selected:
+        raise ConfigurationError("WATCHLIST_ENTITIES must include at least one supported company or all.")
+    return tuple(dict.fromkeys(selected))
+
+
+@dataclass(frozen=True)
+class Settings:
+    notification_channels: tuple[str, ...] = ("telegram",)
+    telegram_bot_token: str = field(default="", repr=False)
+    telegram_chat_id: str = field(default="", repr=False)
+    telegram_allowed_chat_id: str = field(default="", repr=False)
+    send_spacing_seconds: int = 3
+    max_sends_per_24h: int = 300
+    ntfy_url: str = field(default="", repr=False)
+    ntfy_token: str = field(default="", repr=False)
+    ntfy_min_urgency: str = "high"
+    whatsapp_access_token: str = field(default="", repr=False)
+    whatsapp_phone_number_id: str = ""
+    whatsapp_test_waba_id: str = ""
+    whatsapp_messaging_account_id: str = ""
+    whatsapp_to: str = field(default="", repr=False)
+    whatsapp_allowed_to: str = field(default="", repr=False)
+    whatsapp_graph_api_version: str = DEFAULT_WHATSAPP_GRAPH_API_VERSION
+    enabled_entities: tuple[str, ...] = DEFAULT_ENABLED_ENTITIES
+    sec_user_agent: str = ""
+    finnhub_api_key: str = ""
+    earnings_schedule_path: Path = ROOT / "earnings_schedule.json"
+    bridges: list[dict[str, str]] = field(default_factory=list)
+    x_bearer_token: str = ""
+    x_accounts: tuple[str, ...] = ()
+    llm_filter_enabled: bool = False
+    llm_api_url: str = ""
+    llm_api_key: str = ""
+    llm_model: str = ""
+    http_timeout: float = 10
+    poll_seconds: int = 180
+    news_max_age_minutes: int = 180
+    fetch_workers: int = 8
+    state_path: Path = ROOT / "alert-state.sqlite3"
+
+    def validate_telegram(self) -> None:
+        if not _valid_token(self.telegram_bot_token):
+            raise ConfigurationError("Set TELEGRAM_BOT_TOKEN to the token issued by BotFather.")
+        if not re.fullmatch(r"[1-9][0-9]*", self.telegram_chat_id):
+            raise ConfigurationError("Set TELEGRAM_CHAT_ID to your private numeric chat ID.")
+        if self.telegram_chat_id != self.telegram_allowed_chat_id:
+            raise ConfigurationError("TELEGRAM_CHAT_ID must match TELEGRAM_ALLOWED_CHAT_ID.")
+
+    def validate_whatsapp(self) -> None:
+        if not self.whatsapp_access_token or any(char.isspace() for char in self.whatsapp_access_token):
+            raise ConfigurationError("Set WHATSAPP_ACCESS_TOKEN to the Meta Cloud API access token.")
+        if not re.fullmatch(r"[1-9][0-9]*", self.whatsapp_phone_number_id):
+            raise ConfigurationError("Set WHATSAPP_PHONE_NUMBER_ID to the test sender's numeric Phone number ID.")
+        if not re.fullmatch(r"[1-9][0-9]*", self.whatsapp_test_waba_id):
+            raise ConfigurationError("Set WHATSAPP_TEST_WABA_ID to the test WhatsApp Business Account ID.")
+        if self.whatsapp_messaging_account_id:
+            raise ConfigurationError("Keep WHATSAPP_MESSAGING_ACCOUNT_ID blank to use the test sender's account.")
+        if not re.fullmatch(r"\+[1-9][0-9]{1,14}", self.whatsapp_to):
+            raise ConfigurationError("Set WHATSAPP_TO to the recipient's full international number starting with +.")
+        if self.whatsapp_to != self.whatsapp_allowed_to:
+            raise ConfigurationError("WHATSAPP_TO must match the authorized recipient in WHATSAPP_ALLOWED_TO.")
+        if not re.fullmatch(r"v[1-9][0-9]*\.[0-9]+", self.whatsapp_graph_api_version):
+            raise ConfigurationError("Set WHATSAPP_GRAPH_API_VERSION to a version such as v27.0.")
+
+    @classmethod
+    def from_env(cls, *, mode: str, dry_run: bool = False) -> "Settings":
+        load_dotenv(ROOT / ".env")
+        bot_token = _env("TELEGRAM_BOT_TOKEN")
+        if mode == "chat-id":
+            if not _valid_token(bot_token):
+                raise ConfigurationError("Set TELEGRAM_BOT_TOKEN to the token issued by BotFather.")
+            return cls(telegram_bot_token=bot_token, http_timeout=_integer("HTTP_TIMEOUT", 10, 2, 60))
+
+        raw_channels = "whatsapp" if mode == "whatsapp-check" else (
+            "telegram" if mode == "telegram-check" else _env("NOTIFY_CHANNEL", _env("NOTIFICATION_CHANNELS", "telegram")).lower()
+        )
+        if _env("NOTIFY_CHANNEL") and raw_channels not in {"telegram", "whatsapp"}:
+            raise ConfigurationError("NOTIFY_CHANNEL must be telegram or whatsapp.")
+        if raw_channels == "both":
+            raw_channels = "telegram,ntfy"
+        selected = {channel.strip() for channel in raw_channels.split(",")}
+        if not selected <= set(CHANNELS):
+            raise ConfigurationError("NOTIFICATION_CHANNELS accepts telegram, ntfy and whatsapp, separated by commas.")
+        channels = tuple(channel for channel in CHANNELS if channel in selected)
+        chat_id = _env("TELEGRAM_CHAT_ID")
+        ntfy_url = _env("NTFY_URL")
+        if "ntfy" in channels and (not dry_run or ntfy_url):
+            if not _safe_service_url(ntfy_url) or not urlsplit(ntfy_url).path.strip("/"):
+                raise ConfigurationError("NTFY_URL requires the HTTPS server address and its topic path.")
+        shared = {
+            "notification_channels": channels,
+            "telegram_bot_token": bot_token,
+            "telegram_chat_id": chat_id,
+            "telegram_allowed_chat_id": _env("TELEGRAM_ALLOWED_CHAT_ID"),
+            "send_spacing_seconds": _integer("SEND_SPACING_SECONDS", 3, 0, 3600),
+            "max_sends_per_24h": _integer("MAX_SENDS_PER_24H", 300, 1, 10000),
+            "ntfy_url": ntfy_url,
+            "ntfy_token": _env("NTFY_TOKEN"),
+            "ntfy_min_urgency": _ntfy_min_urgency(),
+            "whatsapp_access_token": _env("WHATSAPP_ACCESS_TOKEN"),
+            "whatsapp_phone_number_id": _env("WHATSAPP_PHONE_NUMBER_ID"),
+            "whatsapp_test_waba_id": _env("WHATSAPP_TEST_WABA_ID"),
+            "whatsapp_messaging_account_id": _env("WHATSAPP_MESSAGING_ACCOUNT_ID"),
+            "whatsapp_to": _env("WHATSAPP_TO"),
+            "whatsapp_allowed_to": _env("WHATSAPP_ALLOWED_TO"),
+            "whatsapp_graph_api_version": _env("WHATSAPP_GRAPH_API_VERSION", DEFAULT_WHATSAPP_GRAPH_API_VERSION),
+            "enabled_entities": _enabled_entities(),
+            "http_timeout": _integer("HTTP_TIMEOUT", 10, 2, 60),
+            "state_path": _path("ALERT_STATE_PATH", "alert-state.sqlite3"),
+        }
+        notifier_settings = cls(**shared)
+        if "telegram" in channels and not dry_run:
+            notifier_settings.validate_telegram()
+        if "whatsapp" in channels and not dry_run:
+            notifier_settings.validate_whatsapp()
+        if mode in {"test", "whatsapp-check", "telegram-check"}:
+            return notifier_settings
+
+        sec_user_agent = _env("SEC_USER_AGENT")
+        if sec_user_agent and not re.fullmatch(r".+\s[^\s@]+@[^\s@]+\.[^\s@]+", sec_user_agent):
+            raise ConfigurationError("SEC_USER_AGENT requires a name followed by a real contact email.")
+        llm_enabled = _bool("LLM_FILTER_ENABLED")
+        llm_url = _env("LLM_API_URL")
+        llm_key = _env("LLM_API_KEY")
+        llm_model = _env("LLM_MODEL")
+        if llm_enabled and (not _safe_service_url(llm_url) or not llm_model):
+            raise ConfigurationError("Set LLM_API_URL and LLM_MODEL to enable the importance filter.")
+
+        x_token = _env("X_BEARER_TOKEN")
+        x_accounts = tuple(dict.fromkeys(
+            handle.strip().lower().lstrip("@")
+            for handle in _env("X_ACCOUNTS").split(",") if handle.strip()
+        ))
+        if any(handle not in SOCIAL_ACCOUNTS for handle in x_accounts):
+            raise ConfigurationError("X_ACCOUNTS contains a handle outside the social watchlist.")
+        if x_token and not x_accounts:
+            x_accounts = tuple(SOCIAL_ACCOUNTS)
+
+        return cls(
+            **shared,
+            sec_user_agent=sec_user_agent,
+            finnhub_api_key=_env("FINNHUB_API_KEY"),
+            earnings_schedule_path=_path("EARNINGS_SCHEDULE_PATH", "earnings_schedule.json"),
+            bridges=_bridges(),
+            x_bearer_token=x_token,
+            x_accounts=x_accounts,
+            llm_filter_enabled=llm_enabled,
+            llm_api_url=llm_url,
+            llm_api_key=llm_key,
+            llm_model=llm_model,
+            poll_seconds=_integer("POLL_INTERVAL_SECONDS", 180, 30, 86400),
+            news_max_age_minutes=_integer("NEWS_MAX_AGE_MINUTES", 180, 5, 1440),
+            fetch_workers=_integer("FETCH_WORKERS", 8, 1, 16),
+        )
+
+
+def _valid_token(value: str) -> bool:
+    return bool(re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{20,}", value))

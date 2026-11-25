@@ -1,0 +1,376 @@
+from dataclasses import replace
+from email.header import decode_header, make_header
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+import requests
+
+from config import ConfigurationError, Settings
+from models import Alert
+from notifier import DeliveryError, Notifier
+from state import AlertState, WHATSAPP_DAILY_LIMIT
+
+
+ALERT = Alert(
+    title="Company <test> & more",
+    url="https://example.com/source?one=1&two=2",
+    entity="Company & Labs",
+    category="AI Release",
+    urgency="CRITICAL",
+    source="Official source",
+    keys=("test",),
+)
+
+WHATSAPP_ENV = {
+    "NOTIFICATION_CHANNELS": "whatsapp",
+    "WHATSAPP_ACCESS_TOKEN": "fake-meta-token",
+    "WHATSAPP_PHONE_NUMBER_ID": "120000000001",
+    "WHATSAPP_TEST_WABA_ID": "120000000002",
+    "WHATSAPP_TO": "+12025550123",
+    "WHATSAPP_ALLOWED_TO": "+12025550123",
+}
+
+
+class NotifierTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.settings = Settings(
+            notification_channels=("telegram", "ntfy"),
+            telegram_bot_token="123456:abcdefghijklmnopqrstuvwxyz",
+            telegram_chat_id="123",
+            telegram_allowed_chat_id="123",
+            send_spacing_seconds=0,
+            state_path=Path(directory.name) / "alerts.sqlite3",
+            ntfy_url="https://ntfy.example/topic",
+            ntfy_token="test-ntfy-token",
+        )
+        self.notifier = Notifier(self.settings)
+
+    def test_channels_route_backup_and_test(self):
+        high = replace(ALERT, urgency="HIGH")
+        self.assertEqual(self.notifier.channels(ALERT), ("telegram", "ntfy"))
+        self.assertEqual(self.notifier.channels(high), ("telegram", "ntfy"))
+        critical_only = Notifier(replace(self.settings, ntfy_min_urgency="critical"))
+        self.assertEqual(critical_only.channels(high), ("telegram",))
+        self.assertEqual(critical_only.channels(high, test=True), ("telegram", "ntfy"))
+        ntfy_only = Notifier(replace(self.settings, notification_channels=("ntfy",), ntfy_min_urgency="critical"))
+        self.assertEqual(ntfy_only.channels(high), ())
+        self.assertEqual(ntfy_only.channels(ALERT), ("ntfy",))
+
+    @patch("notifier.requests.post")
+    def test_telegram_sends_plain_text_and_source_url(self, post):
+        post.return_value = Mock(
+            status_code=200, json=lambda: {"ok": True, "result": {"message_id": 123}}
+        )
+        self.notifier.send("telegram", ALERT)
+        args, kwargs = post.call_args
+        self.assertTrue(args[0].endswith("/sendMessage"))
+        self.assertFalse(kwargs["allow_redirects"])
+        message = kwargs["json"]
+        self.assertNotIn("parse_mode", message)
+        self.assertEqual(message["chat_id"], "123")
+        self.assertIn("Company & Labs", message["text"])
+        self.assertIn("Company <test> & more", message["text"])
+        self.assertIn("\nhttps://example.com/source?one=1&two=2", message["text"])
+
+    @patch("notifier.requests.post")
+    def test_reject_non_http_link(self, post):
+        post.return_value = Mock(
+            status_code=200, json=lambda: {"ok": True, "result": {"message_id": 123}}
+        )
+        self.notifier.send("telegram", replace(ALERT, url="javascript:alert(1)"))
+        self.assertNotIn("javascript:", post.call_args.kwargs["json"]["text"])
+
+    @patch("notifier.requests.post")
+    def test_ntfy_sends_max_priority_and_source_click(self, post):
+        post.return_value = Mock(status_code=200, json=lambda: {"event": "message", "id": "abcdefgh"})
+        self.notifier.send("ntfy", ALERT)
+        args, kwargs = post.call_args
+        self.assertEqual(args[0], "https://ntfy.example/topic")
+        self.assertEqual(kwargs["headers"]["X-Priority"], "5")
+        self.assertEqual(kwargs["headers"]["X-Tags"], "rotating_light")
+        self.assertEqual(kwargs["headers"]["X-Click"], ALERT.url)
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer test-ntfy-token")
+        title = str(make_header(decode_header(kwargs["headers"]["X-Title"])))
+        self.assertTrue(title.startswith("🚨 CRITICAL"))
+        self.assertEqual(kwargs["data"].decode(), ALERT.title)
+
+        self.notifier.send("ntfy", replace(ALERT, urgency="HIGH"))
+        self.assertEqual(post.call_args.kwargs["headers"]["X-Priority"], "4")
+        self.assertEqual(post.call_args.kwargs["headers"]["X-Tags"], "zap")
+
+    @patch("config.load_dotenv")
+    def test_watchlist_entities_and_ntfy_settings_parsing(self, _dotenv):
+        env = {
+            "NOTIFICATION_CHANNELS": "ntfy",
+            "NTFY_URL": "https://ntfy.sh/private-topic-123",
+            "NTFY_TOKEN": "tk_secret",
+            "WATCHLIST_ENTITIES": "NVDA, amzn, google, z.ai, kimi, samsung",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            cfg = Settings.from_env(mode="once")
+        self.assertEqual(cfg.ntfy_min_urgency, "high")
+        self.assertEqual(
+            cfg.enabled_entities,
+            ("Nvidia", "Amazon", "Alphabet / Google", "Zhipu AI", "Moonshot AI", "Samsung"),
+        )
+        self.assertNotIn("private-topic-123", repr(cfg))
+        self.assertNotIn("tk_secret", repr(cfg))
+
+        with patch.dict(os.environ, env | {"WATCHLIST_ENTITIES": "UnknownCo"}, clear=True):
+            with self.assertRaisesRegex(ConfigurationError, "Unknown company"):
+                Settings.from_env(mode="once")
+
+        with patch.dict(os.environ, env | {"NTFY_MIN_URGENCY": "low"}, clear=True):
+            with self.assertRaisesRegex(ConfigurationError, "high or critical"):
+                Settings.from_env(mode="once")
+
+    @patch("notifier.requests.post")
+    def test_distinguishes_timeout_from_definite_rejection_and_hides_credentials(self, post):
+        for failure, uncertain in (
+            (requests.exceptions.ConnectTimeout("secret"), False),
+            (requests.exceptions.ReadTimeout("secret"), True),
+        ):
+            with self.subTest(failure=failure):
+                post.side_effect = failure
+                with self.assertRaises(DeliveryError) as exc:
+                    self.notifier.send("telegram", ALERT)
+                self.assertEqual(exc.exception.uncertain, uncertain)
+                self.assertNotIn("secret", str(exc.exception))
+                self.assertTrue(exc.exception.__suppress_context__)
+
+        post.side_effect = None
+        for status, uncertain in ((429, False), (408, True), (502, True), (307, True)):
+            with self.subTest(status=status):
+                post.return_value = Mock(status_code=status)
+                with self.assertRaises(DeliveryError) as exc:
+                    self.notifier.send("telegram", ALERT)
+                self.assertEqual(exc.exception.uncertain, uncertain)
+
+    @patch("notifier.requests.post")
+    def test_rejects_unconfirmed_success(self, post):
+        post.return_value = Mock(status_code=200, json=lambda: {"ok": True})
+        with self.assertRaises(DeliveryError) as exc:
+            self.notifier.send("telegram", ALERT)
+        self.assertTrue(exc.exception.uncertain)
+
+    @patch("notifier.sleep")
+    @patch("notifier.requests.post")
+    def test_rate_limit_retries_after_server_delay(self, post, pause):
+        post.side_effect = [
+            Mock(status_code=429, json=lambda: {"parameters": {"retry_after": 75}}),
+            Mock(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 7}}),
+        ]
+        self.notifier.send("telegram", ALERT)
+        self.assertEqual(post.call_count, 2)
+        pause.assert_called_once_with(75)
+
+    @patch("notifier.requests.post")
+    def test_recipient_lock_blocks_all_sends(self, post):
+        with self.assertRaisesRegex(DeliveryError, "must match"):
+            Notifier(replace(self.settings, telegram_allowed_chat_id="124")).send("telegram", ALERT)
+        post.assert_not_called()
+
+    @patch("notifier.requests.post")
+    def test_long_message_is_split_and_remainder_retries(self, post):
+        long_alert = replace(ALERT, title="A" * 9000)
+        post.side_effect = [
+            Mock(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 7}}),
+            requests.ReadTimeout("private"),
+        ]
+        with self.assertRaises(DeliveryError):
+            self.notifier.send("telegram", long_alert)
+        first = post.call_args_list[0].kwargs["json"]["text"]
+        post.side_effect = None
+        post.return_value = Mock(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 8}})
+        self.notifier.send("telegram", long_alert)
+        retried = [call.kwargs["json"]["text"] for call in post.call_args_list[2:]]
+        self.assertNotIn(first, retried)
+        self.assertTrue(all(len(chunk) <= 4096 for chunk in retried))
+        self.assertTrue(retried[-1].endswith(ALERT.url))
+
+    @patch("notifier.time")
+    @patch("notifier.sleep")
+    @patch("notifier.requests.post")
+    def test_persistent_spacing_and_one_daily_cap_notice(self, post, pause, current_time):
+        post.return_value = Mock(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 7}})
+        settings = replace(self.settings, send_spacing_seconds=3, max_sends_per_24h=3)
+
+        def advance(seconds):
+            current_time.return_value += seconds
+
+        pause.side_effect = advance
+        current_time.return_value = 100_000
+        Notifier(settings).send("telegram", ALERT)
+        current_time.return_value += 1
+        Notifier(settings).send("telegram", ALERT)
+        pause.assert_called_once_with(2)
+        current_time.return_value += 3
+        with self.assertRaisesRegex(DeliveryError, "cap"):
+            Notifier(settings).send("telegram", ALERT)
+        current_time.return_value += 3
+        with self.assertRaisesRegex(DeliveryError, "cap"):
+            Notifier(settings).send("telegram", ALERT)
+        self.assertEqual(post.call_count, 3)
+        self.assertIn("limit reached", post.call_args.kwargs["json"]["text"])
+
+
+class WhatsAppTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.settings = Settings(
+            notification_channels=("whatsapp",),
+            whatsapp_access_token=WHATSAPP_ENV["WHATSAPP_ACCESS_TOKEN"],
+            whatsapp_phone_number_id=WHATSAPP_ENV["WHATSAPP_PHONE_NUMBER_ID"],
+            whatsapp_test_waba_id=WHATSAPP_ENV["WHATSAPP_TEST_WABA_ID"],
+            whatsapp_to=WHATSAPP_ENV["WHATSAPP_TO"],
+            whatsapp_allowed_to=WHATSAPP_ENV["WHATSAPP_ALLOWED_TO"],
+            state_path=Path(directory.name) / "alerts.sqlite3",
+        )
+        get = patch("notifier.requests.get", side_effect=[
+            Mock(status_code=200, json=lambda: {"data": [{"id": "120000000001"}]}),
+            Mock(status_code=200, json=lambda: {"data": []}),
+        ])
+        self.get = get.start()
+        self.addCleanup(get.stop)
+
+    @patch("config.load_dotenv")
+    def test_configuration_allows_whatsapp_only_and_requires_country_code(self, _dotenv):
+        with patch.dict(os.environ, WHATSAPP_ENV, clear=True):
+            result = Settings.from_env(mode="test")
+        self.assertEqual(result.notification_channels, ("whatsapp",))
+        self.assertEqual(result.whatsapp_to, WHATSAPP_ENV["WHATSAPP_TO"])
+        self.assertNotIn(result.whatsapp_to, repr(result))
+        self.assertNotIn(result.whatsapp_access_token, repr(result))
+
+        with patch.dict(os.environ, WHATSAPP_ENV | {"WHATSAPP_TO": "2025550123"}, clear=True):
+            with self.assertRaisesRegex(ConfigurationError, "international number"):
+                Settings.from_env(mode="test")
+
+    @patch("config.load_dotenv")
+    def test_public_dry_run_accepts_whatsapp_without_credentials(self, _dotenv):
+        with patch.dict(os.environ, {"NOTIFICATION_CHANNELS": "whatsapp"}, clear=True):
+            settings = Settings.from_env(mode="once", dry_run=True)
+        self.assertEqual(settings.notification_channels, ("whatsapp",))
+        self.assertEqual(settings.whatsapp_access_token, "")
+
+    def test_whatsapp_routes_high_critical_and_tests_with_other_channels(self):
+        high = replace(ALERT, urgency="HIGH")
+        notifier = Notifier(replace(self.settings, notification_channels=("telegram", "ntfy", "whatsapp")))
+        self.assertEqual(notifier.channels(high), ("telegram", "ntfy", "whatsapp"))
+        self.assertEqual(notifier.channels(ALERT), ("telegram", "ntfy", "whatsapp"))
+        critical_only = Notifier(replace(self.settings, notification_channels=("telegram", "ntfy", "whatsapp"), ntfy_min_urgency="critical"))
+        self.assertEqual(critical_only.channels(high), ("telegram", "whatsapp"))
+        self.assertEqual(critical_only.channels(high, test=True), ("telegram", "ntfy", "whatsapp"))
+
+    @patch("notifier.requests.post")
+    def test_cloud_api_posts_only_service_text_with_https_link(self, post):
+        post.return_value = Mock(status_code=200, json=lambda: {"messages": [{"id": "wamid.test"}]})
+        Notifier(self.settings).send("whatsapp", ALERT)
+        args, kwargs = post.call_args
+        self.assertEqual(args[0], "https://graph.facebook.com/v27.0/120000000001/messages")
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer fake-meta-token")
+        self.assertFalse(kwargs["allow_redirects"])
+        self.assertEqual(kwargs["json"], {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": WHATSAPP_ENV["WHATSAPP_TO"],
+            "type": "text",
+            "text": {
+                "body": f"🚨 CRITICAL [AI Release] | Company & Labs\n{ALERT.title}\n{ALERT.url}",
+                "preview_url": False,
+            },
+        })
+        self.assertEqual(self.get.call_count, 2)
+        self.assertTrue(all(not call.kwargs["allow_redirects"] for call in self.get.call_args_list))
+        self.assertTrue(all(call.args[0].endswith("/120000000002/phone_numbers") for call in self.get.call_args_list))
+
+    @patch("notifier.requests.post")
+    def test_read_only_check_never_posts_or_creates_state(self, post):
+        Notifier(self.settings).check_whatsapp_sender()
+        post.assert_not_called()
+        self.assertFalse(self.settings.state_path.exists())
+
+    @patch("notifier.requests.post")
+    def test_live_sender_and_unavailable_verification_never_post(self, post):
+        for response in (
+            Mock(status_code=200, json=lambda: {"data": [{"id": "120000000001"}]}),
+            Mock(status_code=403),
+            Mock(status_code=200, json=lambda: {"data": [], "paging": {"next": "https://example.com"}}),
+        ):
+            with self.subTest(status=response.status_code):
+                self.get.side_effect = [
+                    Mock(status_code=200, json=lambda: {"data": [{"id": "120000000001"}]}),
+                    response,
+                ]
+                with patch("notifier.time", return_value=100_000 + self.get.call_count * 60):
+                    with self.assertRaisesRegex(DeliveryError, "verification|live") as failure:
+                        Notifier(self.settings).send("whatsapp", ALERT)
+                self.assertFalse(failure.exception.uncertain)
+        post.assert_not_called()
+
+    @patch("notifier.requests.post")
+    def test_mismatched_recipient_or_messaging_override_is_blocked(self, post):
+        for settings in (
+            replace(self.settings, whatsapp_to="+12025550124"),
+            replace(self.settings, whatsapp_messaging_account_id="120000000003"),
+        ):
+            with self.assertRaises(DeliveryError):
+                Notifier(settings).send("whatsapp", ALERT)
+        self.get.assert_not_called()
+        post.assert_not_called()
+
+    @patch("notifier.requests.post")
+    def test_strip_untrusted_links_and_controls_from_whatsapp_content(self, post):
+        post.return_value = Mock(status_code=200, json=lambda: {"messages": [{"id": "wamid.test"}]})
+        alert = replace(ALERT, title="Headline\u202e https://example.com/untrusted", url="http://127.0.0.1/")
+        Notifier(self.settings).send("whatsapp", alert)
+        body = post.call_args.kwargs["json"]["text"]["body"]
+        self.assertTrue(body.endswith("\nHeadline"))
+        self.assertNotIn("\u202e", body)
+        self.assertNotIn("http", body)
+
+    @patch("notifier.requests.post")
+    def test_burst_and_daily_limits_survive_notifier_restarts(self, post):
+        start = 100_000
+        sender = self.settings.whatsapp_phone_number_id
+        with AlertState(self.settings.state_path) as state:
+            state.reserve_whatsapp_attempt(sender, start)
+        with patch("notifier.time", return_value=start + 59):
+            with self.assertRaisesRegex(DeliveryError, "60 seconds"):
+                Notifier(self.settings).send("whatsapp", ALERT)
+        with AlertState(self.settings.state_path) as state:
+            for index in range(1, WHATSAPP_DAILY_LIMIT):
+                state.reserve_whatsapp_attempt(sender, start + index * 60)
+        with patch("notifier.time", return_value=start + WHATSAPP_DAILY_LIMIT * 60):
+            with self.assertRaisesRegex(DeliveryError, "rolling 24 hours"):
+                Notifier(self.settings).send("whatsapp", ALERT)
+        self.get.assert_not_called()
+        post.assert_not_called()
+
+    @patch("notifier.requests.post")
+    def test_closed_window_is_rejected_without_a_template_fallback(self, post):
+        post.return_value = Mock(
+            status_code=400,
+            json=lambda: {"error": {"code": 131047, "message": "private raw error"}},
+        )
+        with self.assertRaisesRegex(DeliveryError, "24-hour window") as failure:
+            Notifier(self.settings).send("whatsapp", ALERT)
+        self.assertFalse(failure.exception.uncertain)
+        self.assertNotIn("private raw error", str(failure.exception))
+        post.assert_called_once()
+        self.assertEqual(post.call_args.kwargs["json"]["type"], "text")
+        self.assertNotIn("messaging_account_id", post.call_args.kwargs["json"])
+
+    @patch("notifier.requests.post")
+    def test_whatsapp_requires_a_message_id_to_confirm_acceptance(self, post):
+        post.return_value = Mock(status_code=200, json=lambda: {"messages": [{"id": ""}]})
+        with self.assertRaises(DeliveryError) as failure:
+            Notifier(self.settings).send("whatsapp", ALERT)
+        self.assertTrue(failure.exception.uncertain)
+
