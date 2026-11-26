@@ -76,16 +76,12 @@ HF_ORGS = {
 }
 NEWS_GROUP_QUERIES = {
     "Nvidia": (("Nvidia", '"Nvidia" OR "NVDA"'),),
-    "Amazon": (("Amazon", '"Amazon" OR "AMZN" OR "Amazon Web Services"'),),
+    "Amazon": (("Amazon", '"Amazon" OR "AMZN" OR "AWS" OR "Amazon Web Services"'),),
     "Alphabet and DeepMind": (("Alphabet / Google", '"Google" OR "Alphabet" OR "DeepMind" OR "GOOGL"'),),
-    "Microsoft and Meta": (
-        ("Microsoft", '"Microsoft" OR "MSFT"'),
-        ("Meta", '"Meta Platforms" OR "Meta AI" OR "Llama"'),
-    ),
-    "AMD and Intel": (
-        ("AMD", '"AMD" OR "Advanced Micro Devices"'),
-        ("Intel", '"Intel" OR "INTC"'),
-    ),
+    "Microsoft": (("Microsoft", '"Microsoft" OR "MSFT" OR "Azure"'),),
+    "Meta": (("Meta", '"Meta Platforms" OR "Meta AI" OR "Llama"'),),
+    "AMD": (("AMD", '"AMD" OR "Advanced Micro Devices"'),),
+    "Intel": (("Intel", '"Intel" OR "INTC"'),),
     "Micron and Broadcom": (
         ("Micron", '"Micron"'),
         ("Broadcom", '"Broadcom" OR "AVGO"'),
@@ -94,20 +90,22 @@ NEWS_GROUP_QUERIES = {
         ("SanDisk", '"SanDisk" OR "SNDK"'),
         ("Western Digital", '"Western Digital" OR "WDC"'),
     ),
-    "Asia semiconductors": (
-        ("SK Hynix", '"SK Hynix"'),
+    "SK Hynix": (("SK Hynix", '"SK Hynix"'),),
+    "Samsung and TSMC": (
         ("Samsung", '"Samsung Electronics" OR "Samsung Semiconductor" OR "Samsung Foundry"'),
         ("TSMC", '"TSMC" OR "Taiwan Semiconductor"'),
     ),
+    "OpenAI": (("OpenAI", '"OpenAI"'),),
     "US AI labs": (
-        ("OpenAI", '"OpenAI"'),
         ("Anthropic", '"Anthropic"'),
         ("Thinking Machines Lab", '"Thinking Machines Lab" OR "Mira Murati"'),
         ("xAI", '"xAI"'),
     ),
-    "Chinese AI labs": (
+    "DeepSeek and Alibaba": (
         ("DeepSeek", '"DeepSeek"'),
         ("Alibaba", '"Alibaba" OR "Qwen"'),
+    ),
+    "Moonshot and Zhipu": (
         ("Moonshot AI", '"Moonshot AI" OR "Kimi"'),
         ("Zhipu AI", '"Zhipu AI" OR "Z.ai"'),
         ("ByteDance", '"ByteDance"'),
@@ -118,16 +116,70 @@ NEWS_GROUPS = {
     for group, entries in NEWS_GROUP_QUERIES.items()
 }
 NEWS_TRIGGER_TERMS = (
-    'earnings OR dividend OR buyback OR "stock split" OR CEO OR CFO OR board OR '
-    'antitrust OR subpoena OR "Wells notice" OR investigation OR probe OR '
-    '"export controls" OR "chip ban" OR "model release" OR "open weights" OR '
-    '"open source" OR "API pricing" OR "price cut" OR quota OR "usage limit" OR "free tier"'
+    'acquires OR acquisition OR merger OR "billion" OR partnership OR contract OR deal OR '
+    'invests OR investment OR funding OR valuation OR IPO OR '
+    'earnings OR guidance OR buyback OR dividend OR CEO OR '
+    'layoffs OR outage OR lawsuit OR tariff OR sanctions OR "export controls" OR antitrust'
 )
-CRAMER_TRIGGER_TERMS = 'stock OR stocks OR buy OR sell OR market OR Nvidia OR AI OR Fed OR call OR warns OR bullish OR bearish OR "Mad Money"'
-BURRY_TRIGGER_TERMS = 'short OR shorts OR stock OR stocks OR 13F OR portfolio OR crash OR bubble OR warns OR bets OR market OR Nvidia OR AI OR puts'
-TRUMP_TRIGGER_TERMS = 'tariff OR tariffs OR China OR chips OR semiconductor OR Nvidia OR AI OR "Federal Reserve" OR Fed OR Powell OR inflation OR "interest rate" OR "Wall Street" OR "stock market" OR economy OR "trade war" OR sanctions'
-INFLATION_TRIGGER_TERMS = 'rises OR falls OR cools OR heats OR jumps OR drops OR beats OR misses OR report OR data OR percent OR YoY OR MoM OR BLS OR BEA OR "higher than expected" OR "lower than expected"'
-FED_TRIGGER_TERMS = '"rate cut" OR "rate hike" OR "interest rate" OR "interest rates" OR "holds rates" OR "keeps rates" OR "basis points" OR bps OR FOMC OR "dot plot" OR minutes OR "Powell says" OR "Powell warns" OR hawkish OR dovish'
+CHIP_INFRA_TRIGGER_TERMS = (
+    'Blackwell OR Rubin OR HBM OR HBM4 OR foundry OR 2nm OR 18A OR "data center" OR '
+    '"AI chip" OR GPU OR TPU OR Trainium OR MI350 OR MI400 OR NAND OR DRAM OR '
+    '"mass production" OR capex OR "export controls" OR "chip ban"'
+)
+AI_PRODUCT_TRIGGER_TERMS = (
+    'launches OR unveils OR introduces OR releases OR "new model" OR "model release" OR '
+    '"open weights" OR benchmark OR Claude OR Gemini OR GPT OR Codex OR Llama OR Qwen OR '
+    'DeepSeek OR Kimi OR GLM OR Inkling OR "API pricing" OR "price cut" OR outage'
+)
+COMPANY_CATALYST_NEWS_GROUPS = (
+    (
+        "Semiconductors & AI Chips",
+        (
+            ("Nvidia", '"Nvidia" OR "NVDA"'),
+            ("AMD", '"AMD" OR "Advanced Micro Devices"'),
+            ("Intel", '"Intel" OR "INTC"'),
+        ),
+        CHIP_INFRA_TRIGGER_TERMS,
+    ),
+    (
+        "Memory & Foundry",
+        (
+            ("Micron", '"Micron"'),
+            ("SanDisk", '"SanDisk" OR "SNDK"'),
+            ("SK Hynix", '"SK Hynix"'),
+            ("Samsung", '"Samsung Electronics" OR "Samsung Foundry"'),
+        ),
+        CHIP_INFRA_TRIGGER_TERMS,
+    ),
+    (
+        "Cloud & AI Products",
+        (
+            ("Amazon", '"Amazon" OR "AWS"'),
+            ("Alphabet / Google", '"Google" OR "DeepMind"'),
+            ("Microsoft", '"Microsoft" OR "Azure"'),
+            ("Meta", '"Meta AI" OR "Meta Platforms"'),
+        ),
+        AI_PRODUCT_TRIGGER_TERMS,
+    ),
+    (
+        "AI Labs Releases & Funding",
+        (
+            ("OpenAI", '"OpenAI"'),
+            ("Anthropic", '"Anthropic"'),
+            ("Thinking Machines Lab", '"Thinking Machines Lab" OR "Mira Murati"'),
+            ("DeepSeek", '"DeepSeek"'),
+            ("Alibaba", '"Qwen"'),
+            ("Moonshot AI", '"Moonshot AI" OR "Kimi"'),
+            ("Zhipu AI", '"Zhipu AI" OR "Z.ai"'),
+        ),
+        AI_PRODUCT_TRIGGER_TERMS,
+    ),
+)
+CRAMER_TRIGGER_TERMS = 'buy OR sell OR short OR warns OR crash OR recession OR bubble OR Nvidia OR Amazon OR Google OR Microsoft OR Meta OR AMD OR Intel OR Micron OR OpenAI OR Anthropic OR Samsung'
+BURRY_TRIGGER_TERMS = '13F OR "Form 13F" OR short OR shorts OR shorting OR puts OR "put options" OR "new position" OR "new stake" OR discloses OR filing OR Scion'
+TRUMP_TRIGGER_TERMS = 'tariff OR tariffs OR sanctions OR "export controls" OR "chip ban" OR "trade deal" OR "trade war" OR semiconductor OR chips OR "Federal Reserve" OR Powell OR Fed'
+INFLATION_TRIGGER_TERMS = 'rises OR rose OR falls OR fell OR cools OR accelerates OR "comes in" OR percent OR YoY OR MoM OR BLS OR BEA OR report'
+FED_TRIGGER_TERMS = '"rate cut" OR "rate hike" OR "cuts rates" OR "raises rates" OR "holds rates" OR "keeps rates" OR "basis points" OR bps OR "FOMC statement" OR "FOMC decision" OR "FOMC minutes" OR "Powell says" OR "Powell warns" OR "dot plot"'
 MACRO_AND_VOICE_NEWS_GROUPS = (
     ("Jim Cramer", "Jim Cramer", '"Jim Cramer"', CRAMER_TRIGGER_TERMS),
     ("Michael Burry", "Michael Burry", '"Michael Burry" OR "Scion Asset Management"', BURRY_TRIGGER_TERMS),
@@ -758,6 +810,19 @@ def get_sources(settings: Settings) -> list[Source]:
             sources.append((
                 f"Google News: {group}",
                 partial(fetch_google_news, group=group, query=" OR ".join(fragments), timeout=timeout),
+            ))
+    for group, entries, trigger_terms in COMPANY_CATALYST_NEWS_GROUPS:
+        fragments = [fragment for entity, fragment in entries if entity in enabled]
+        if fragments:
+            sources.append((
+                f"Google News: {group}",
+                partial(
+                    fetch_google_news,
+                    group=group,
+                    query=" OR ".join(fragments),
+                    trigger_terms=trigger_terms,
+                    timeout=timeout,
+                ),
             ))
     for group, entity, query, trigger_terms in MACRO_AND_VOICE_NEWS_GROUPS:
         if entity in enabled:

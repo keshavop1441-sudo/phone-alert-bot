@@ -209,7 +209,7 @@ class RuleTests(unittest.TestCase):
     def test_macro_voices_and_export_accusation(self):
         examples = {
             "Jim Cramer says buy Nvidia shares after earnings pullback": ("Jim Cramer", "JIM CRAMER", "HIGH"),
-            "NVIDIA Tumbles 9% as Jensen Huang Rally Fades and Michael Burry Eyes a Fresh Short Near $200": ("Michael Burry", "MICHAEL BURRY", "CRITICAL"),
+            "Michael Burry's Scion Asset Management discloses new short position in Nvidia in 13F filing": ("Michael Burry", "MICHAEL BURRY", "CRITICAL"),
             "Donald Trump announces 25% tariffs on imported semiconductors": ("Donald Trump", "TRUMP NEWS", "CRITICAL"),
             "US CPI inflation cools to 2.4% YoY, below expectations": ("US Inflation", "US INFLATION", "CRITICAL"),
             "Federal Reserve cuts interest rates by 25 basis points as Powell signals pause": ("Fed Rate", "FED RATE", "CRITICAL"),
@@ -222,14 +222,25 @@ class RuleTests(unittest.TestCase):
                 self.assertEqual((alert.entity, alert.category, alert.urgency), expected)
         for noise_title in (
             "US CPI preview: What to expect from tomorrow's inflation report",
+            "Morning Call Sheet: What to watch in CPI inflation report",
+            "Economists expect US CPI inflation to cool to 2.5% YoY",
             "Seth Meyers responds to Trump's AI meme of Jensen Huang",
+            "Poll shows voters split on Trump tariff plans",
+            "Trump floats idea of tariffs on imported chips",
             "Jim Cramer vs. Robert Kiyosaki: Whose 5 picks made more money in 2026?",
             "Jim Cramer picks Best Buy, Abercrombie after retail earnings rally",
+            "Jim Cramer's Lightning Round: Nvidia is a hold",
+            "Jim Cramer reacts to Nvidia earnings on Mad Money recap",
             "Bitcoin Price Falls Below $60,000 Again – Will US Inflation Data Trigger Another Sell-off?",
             "Hassett says he never discussed his Nvidia stake with Trump",
             "Michael Burry Has a Urgent Message For Nvidia Stock Investors",
+            "Michael Burry says AI stocks are in a massive bubble",
+            "NVIDIA Tumbles 9% as Jensen Huang Rally Fades and Michael Burry Eyes a Fresh Short Near $200",
+            "'Big Short' Investor Michael Burry Just Closed His Bet Against the Nasdaq. Here's What Investors Should Do Now",
             "December Fed rate hike looks locked in as traders bet on tightening",
             "Fed likely to raise interest rates next month",
+            "Morning Call Sheet: Fed rate decision preview",
+            "Wall Street analysts predict 25 bps Fed rate cut",
             "Fed’s preferred inflation gauge accelerated to 3.8% in October, likely sealing rate hike",
             "Jim Cramer Says Tuesday's Stock Market Pullback Is Actually Good News",
         ):
@@ -249,7 +260,7 @@ class RuleTests(unittest.TestCase):
         self.assertIsNotNone(trump_b)
         self.assertTrue(any(k.startswith("event:") for k in set(trump_a.keys) & set(trump_b.keys)))
         burry_a = classify(candidate("Michael Burry reveals new short bets against Nvidia"))
-        burry_b = classify(candidate("Scion Asset Management warns of AI bubble as Michael Burry shorts chip stocks"))
+        burry_b = classify(candidate("Scion Asset Management 13F filing shows Michael Burry shorts chip stocks"))
         self.assertIsNotNone(burry_a)
         self.assertIsNotNone(burry_b)
         self.assertTrue(any(k.startswith("event:") for k in set(burry_a.keys) & set(burry_b.keys)))
@@ -261,6 +272,86 @@ class RuleTests(unittest.TestCase):
             classify(candidate("Consumer Price Index - October 2026", kind="news", entity="US Inflation", verified=True)).category,
             "US INFLATION",
         )
+
+    def test_deep_company_categories_and_anti_noise(self):
+        positive = {
+            "Nvidia acquires Run:ai to expand AI cluster orchestration": ("Nvidia", "DEAL / M&A"),
+            "SoftBank invests $40 billion in OpenAI": ("OpenAI", "DEAL / M&A"),
+            "Pentagon awards Amazon $10 billion cloud contract": ("Amazon", "DEAL / M&A"),
+            "Microsoft partners with AMD on next-generation AI data centers": ("Microsoft", "DEAL / M&A"),
+            "Anthropic raises $5 billion in Series E funding at $60 billion valuation": ("Anthropic", "FUNDING"),
+            "Thinking Machines Lab valued at $12 billion after seed round": ("Thinking Machines Lab", "FUNDING"),
+            "Moonshot AI raises $1 billion in new funding round": ("Moonshot AI", "FUNDING"),
+            "Zhipu AI prepares for IPO in Shanghai": ("Zhipu AI", "FUNDING"),
+            "Nvidia unveils Rubin AI chip architecture for next-generation data centers": ("Nvidia", "PRODUCT / CHIP"),
+            "SK Hynix begins mass production of HBM4 memory chips": ("SK Hynix", "PRODUCT / CHIP"),
+            "Micron starts mass production of HBM4 for AI accelerators": ("Micron", "PRODUCT / CHIP"),
+            "Samsung Foundry begins 2nm mass production for AI chips": ("Samsung", "PRODUCT / CHIP"),
+            "Intel starts 18A mass production at Arizona foundry": ("Intel", "PRODUCT / CHIP"),
+            "AMD launches Instinct MI350 AI accelerators": ("AMD", "PRODUCT / CHIP"),
+            "Amazon unveils Trainium3 AI chips at AWS event": ("Amazon", "PRODUCT / CHIP"),
+            "Google unveils Ironwood TPU for AI inference": ("Alphabet / Google", "PRODUCT / CHIP"),
+            "SanDisk launches enterprise NVMe SSD for AI data centers": ("SanDisk", "PRODUCT / CHIP"),
+            "AWS suffers major outage across US-East region": ("Amazon", "MAJOR NEWS"),
+            "Intel lays off 15,000 employees in sweeping restructuring plan": ("Intel", "MAJOR NEWS"),
+            "Meta boosts 2026 capex to $65 billion for AI data centers": ("Meta", "MAJOR NEWS"),
+            "Jury orders Samsung to pay $300 million in patent verdict": ("Samsung", "MAJOR NEWS"),
+        }
+        for title, expected in positive.items():
+            with self.subTest(title=title):
+                alert = classify(candidate(title))
+                self.assertIsNotNone(alert)
+                self.assertEqual((alert.entity, alert.category), expected)
+
+        noise = [
+            "Nvidia stock rises 4% after Blackwell demand optimism",
+            "3 reasons to buy Nvidia stock right now",
+            "Should you buy AMD stock after MI350 launch?",
+            "Analyst raises price target on Micron to $150",
+            "Morgan Stanley upgrades Intel to Overweight",
+            "OpenAI reportedly in talks to raise $40 billion",
+            "Nvidia rumored to unveil Rubin chip next year",
+            "Why Nvidia stock is surging today",
+            "SanDisk SSD review: Hands-on with the latest drive",
+            "AMD's 12-core Ryzen 9 7900X drops to $315 at Newegg for Black Friday, $234 below its launch price",
+        ]
+        for title in noise:
+            with self.subTest(noise=title):
+                self.assertIsNone(classify(candidate(title)))
+
+    def test_oneliner_title_cleaning_and_truncation(self):
+        cleaned_cases = [
+            ("Breaking: Nvidia unveils Rubin AI chip - Reuters", "Nvidia unveils Rubin AI chip"),
+            ("EXCLUSIVE: Anthropic raises $5 billion in Series E funding | Bloomberg", "Anthropic raises $5 billion in Series E funding"),
+            ("Watch: Intel starts 18A mass production - CNBC", "Intel starts 18A mass production"),
+            ("Update: AWS suffers major outage across US-East - The Verge", "AWS suffers major outage across US-East"),
+        ]
+        for raw, expected in cleaned_cases:
+            with self.subTest(raw=raw):
+                alert = classify(candidate(raw))
+                self.assertIsNotNone(alert)
+                self.assertEqual(alert.title, expected)
+
+        social = classify(candidate(
+            "We just shipped Claude Code MCP support! https://t.co/abc123XYZ - X",
+            kind="social", account="@bcherny", verified=True,
+        ))
+        self.assertIsNotNone(social)
+        self.assertEqual(social.title, "We just shipped Claude Code MCP support!")
+        self.assertNotIn("https://", social.title)
+
+        cpi = classify(candidate("Consumer Price Index - October 2026", kind="news", entity="US Inflation", verified=True))
+        self.assertEqual(cpi.title, "Consumer Price Index - October 2026")
+
+        long_headline = (
+            "Nvidia unveils Rubin AI chip architecture with massive HBM4 bandwidth improvements "
+            "for hyperscale cloud data centers worldwide, doubling training throughput across "
+            "enterprise clusters and introducing next-generation NVLink interconnects for trillion-parameter models."
+        )
+        long_alert = classify(candidate(long_headline))
+        self.assertIsNotNone(long_alert)
+        self.assertLessEqual(len(long_alert.title), 200)
+        self.assertTrue(long_alert.title.endswith("…"))
 
 
 class ScoreTests(unittest.TestCase):

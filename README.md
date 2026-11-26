@@ -25,7 +25,7 @@ This Python bot sends high-signal technology and market news to Telegram and, du
 
 1. Install the free **ntfy** app on Android or iOS. Generate a long random topic name in PowerShell with `'alerts-' + [guid]::NewGuid().ToString('N').Substring(0, 24)` and subscribe to that topic in the app. Treat this topic name like an unlisted link; anyone who knows it can read or publish to it. For ACL-protected self-hosted or supporter topics, also set `NTFY_TOKEN`. [ntfy configuration and access control](https://docs.ntfy.sh/config/#access-control)
 2. In `.env`, set `NOTIFICATION_CHANNELS=ntfy`, `NTFY_URL=https://ntfy.sh/<your-topic>`, and `NTFY_MIN_URGENCY=high` (receives both `HIGH` and `CRITICAL` alerts including earnings reminders and AI releases; set `critical` for `CRITICAL`-only).
-3. Lock your phone and run `.\.venv\Scripts\python.exe bot.py --test`. `CRITICAL` alerts use priority `5` and `HIGH` alerts use priority `4`. Confirm the alert rings on your phone. [ntfy message priority](https://docs.ntfy.sh/publish/#message-priority)
+3. Lock your phone and run `.\.venv\Scripts\python.exe bot.py --test`. `CRITICAL` alerts use priority `5` and `HIGH` alerts use priority `4`. Each push uses a compact entity-first title (`Entity · Category`) and a clean one-liner headline body with no source/timestamp/URL clutter; tapping the notification opens the article link via `X-Click`. Confirm the alert rings on your phone. [ntfy message priority](https://docs.ntfy.sh/publish/#message-priority)
 
 ### WhatsApp (optional)
 
@@ -205,6 +205,7 @@ The workflow stores its database under `${XDG_STATE_HOME:-$HOME/.local/state}/ph
 | --- | --- |
 | Freshness | Built-in news candidates need a publication timestamp. The default freshness window is six hours (`NEWS_MAX_AGE_MINUTES=360`). Actual speed depends on publisher and feed updates, polling and phone connectivity. |
 | Filtering | The rules select governance, regulatory actions, material filings, earnings and guidance, market-relevant Trump posts, and major AI releases, pricing, quotas and free-tier changes. They reject many previews, opinion pieces, stock recaps and rumors. Rule-based classification can miss unusual headlines. |
+| Feed balance | Per poll run, commentator and macro entities (`Jim Cramer`, `Michael Burry`, `Donald Trump`, `US Inflation`, `Fed Rate`) are capped at 1 alert each, while company-specific alerts are prioritized ahead of commentator chatter at equal urgency (up to 2 distinct alerts per company per run). |
 | Repeat prevention | SQLite keeps exact alert identity across runs. Event matching also groups common rewrite variants for 36 hours. When a connection ends without confirmation, the bot keeps the attempt in state to avoid a potentially duplicate push. This can suppress a message that never reached the phone. |
 | Reminder timing | A reminder is eligible at 24 hours and 1 hour before its published timestamp. A delayed run has 45 and 30 minutes respectively to catch up. Date-only entries are counted in the log. |
 | Phone verification | `--test` always makes a fresh test send. Use it after setting up the bot or changing phone notification settings. |

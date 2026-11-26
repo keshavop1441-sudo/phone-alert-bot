@@ -14,7 +14,7 @@ import requests
 from config import ConfigurationError, Settings
 from filters import ImportanceFilter, classify
 from models import Alert, Candidate, EarningsEvent
-from notifier import DeliveryDeferred, DeliveryError, Notifier
+from notifier import DeliveryDeferred, DeliveryError, Notifier, _ntfy_body, _ntfy_title
 from sources import get_sources
 from state import AlertState
 
@@ -22,6 +22,15 @@ from state import AlertState
 LOG = logging.getLogger("phone-alerts")
 REMINDER_WINDOWS = ((24, timedelta(minutes=45)), (1, timedelta(minutes=30)))
 SOURCE_RANK = {"regulator": 0, "filing": 1, "social": 2, "model": 3, "news": 4}
+COMMENTATOR_MACRO_ENTITIES = frozenset({
+    "Jim Cramer",
+    "Michael Burry",
+    "Donald Trump",
+    "US Inflation",
+    "Fed Rate",
+})
+MAX_ALERTS_PER_COMMENTATOR_RUN = 1
+MAX_ALERTS_PER_COMPANY_RUN = 2
 
 
 def utc_now() -> datetime:
@@ -126,15 +135,33 @@ def _valid_link(url: str) -> bool:
         return False
 
 
+def _alert_priority_key(alert: Alert) -> tuple[int, int]:
+    urgency_rank = 0 if alert.urgency.upper() == "CRITICAL" else 1
+    entity_rank = 1 if alert.entity in COMMENTATOR_MACRO_ENTITIES else 0
+    return (urgency_rank, entity_rank)
+
+
+def _entity_run_cap(entity: str) -> int:
+    if entity in COMMENTATOR_MACRO_ENTITIES:
+        return MAX_ALERTS_PER_COMMENTATOR_RUN
+    return MAX_ALERTS_PER_COMPANY_RUN
+
+
 def deliver(
     alerts: list[Alert], settings: Settings, notifier: Notifier, now: datetime, dry_run: bool
 ) -> tuple[int, int]:
+    prioritized = sorted(alerts, key=_alert_priority_key)
     if dry_run:
         local_keys = set()
-        for alert in alerts:
-            if local_keys.isdisjoint(alert.keys):
-                print(f"{alert.urgency} [{alert.category}] | {alert.entity} | {alert.title}")
-                local_keys.update(alert.keys)
+        entity_counts: dict[str, int] = {}
+        for alert in prioritized:
+            if not local_keys.isdisjoint(alert.keys):
+                continue
+            if entity_counts.get(alert.entity, 0) >= _entity_run_cap(alert.entity):
+                continue
+            print(f"{_ntfy_title(alert)} | {_ntfy_body(alert)}")
+            local_keys.update(alert.keys)
+            entity_counts[alert.entity] = entity_counts.get(alert.entity, 0) + 1
         return 0, 0
 
     importance = ImportanceFilter(settings) if settings.llm_filter_enabled else None
@@ -142,14 +169,18 @@ def deliver(
     # Keep one provider rejection from triggering more posts to that destination
     # during the same run. The next run may retry clearly rejected attempts.
     unavailable = set()
+    entity_counts: dict[str, int] = {}
     with AlertState(settings.state_path) as state:
-        for alert in alerts:
+        for alert in prioritized:
+            if entity_counts.get(alert.entity, 0) >= _entity_run_cap(alert.entity):
+                continue
             channels = tuple(channel for channel in notifier.channels(alert)
                              if channel not in unavailable and not state.seen(channel, alert.keys, now))
             if not channels:
                 continue
             if importance is not None and alert.category != "EARNINGS REMINDER" and not importance.allows(alert):
                 continue
+            alert_accepted = False
             for channel in channels:
                 claim = state.claim(channel, alert.keys, now)
                 if not claim:
@@ -171,7 +202,10 @@ def deliver(
                 else:
                     state.complete(claim)
                     delivered += 1
+                    alert_accepted = True
                     LOG.info("%s accepted %s for %s.", channel, alert.category, alert.entity)
+            if alert_accepted:
+                entity_counts[alert.entity] = entity_counts.get(alert.entity, 0) + 1
     return delivered, errors
 
 

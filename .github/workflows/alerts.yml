@@ -3,6 +3,7 @@ name: Phone alerts
 on:
   schedule:
     # Peak US market / AI release hours (12:00-23:59 UTC): every 20 minutes; overnight: hourly.
+    # Offset from :00 to avoid GitHub Actions top-of-hour schedule contention.
     # ~1,440 runs/month stays within GitHub Free's 2,000 Linux min/month ($0 hard cap).
     - cron: '7,27,47 12-23 * * *'
     - cron: '17 0-11 * * *'

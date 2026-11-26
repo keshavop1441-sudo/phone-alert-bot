@@ -1,9 +1,11 @@
 from contextlib import redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from email.header import decode_header, make_header
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
+import re
 import tempfile
 from threading import Thread
 import unittest
@@ -184,7 +186,13 @@ class BotTests(unittest.TestCase):
         class Sink(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
-                received.append((self.path, self.headers["X-Priority"], body))
+                received.append((
+                    self.path,
+                    self.headers["X-Priority"],
+                    self.headers["X-Title"],
+                    self.headers["X-Click"],
+                    body,
+                ))
                 payload = b'{"event":"message","id":"local-test"}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -213,12 +221,112 @@ class BotTests(unittest.TestCase):
                 server.shutdown()
                 thread.join()
         self.assertEqual(len(received), 1)
-        path, priority, body = received[0]
-        self.assertEqual((path, priority), ("/alerts", "5"))
-        self.assertIn(candidate.title, body)
-        self.assertIn("Source: SEC", body)
-        self.assertIn("2026-11-24 11:59 UTC", body)
-        self.assertIn(candidate.url, body)
+        path, priority, raw_title, click, body = received[0]
+        self.assertEqual((path, priority, click), ("/alerts", "5", candidate.url))
+        title = str(make_header(decode_header(raw_title)))
+        self.assertTrue(title.startswith("Nvidia · "))
+        self.assertEqual(body, candidate.title)
+        self.assertNotIn("Source:", body)
+        self.assertNotIn("2026-11-24", body)
+        self.assertNotIn("http", body)
+
+    def test_per_run_commentator_cap_limits_macro_and_prioritizes_critical(self):
+        burry_high_1 = Alert(
+            "Michael Burry flags semiconductor valuation risks",
+            "https://example.com/burry-1",
+            "Michael Burry",
+            "MARKET CALL",
+            "HIGH",
+            "News",
+            ("url:burry-1",),
+        )
+        burry_critical = Alert(
+            "Scion Asset Management 13F discloses new short position",
+            "https://example.com/burry-2",
+            "Michael Burry",
+            "SEC FILING",
+            "CRITICAL",
+            "SEC",
+            ("url:burry-2",),
+        )
+        burry_high_2 = Alert(
+            "Michael Burry warns of credit slowdown",
+            "https://example.com/burry-3",
+            "Michael Burry",
+            "MARKET CALL",
+            "HIGH",
+            "News",
+            ("url:burry-3",),
+        )
+        self.notifier.channels.return_value = ("ntfy",)
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(
+                deliver([burry_high_1, burry_critical, burry_high_2], self.settings, self.notifier, NOW, True),
+                (0, 0),
+            )
+        lines = output.getvalue().strip().splitlines()
+        self.assertEqual(lines, [f"Michael Burry · SEC FILING | {burry_critical.title}"])
+
+        self.assertEqual(
+            deliver([burry_high_1, burry_critical, burry_high_2], self.settings, self.notifier, NOW, False),
+            (1, 0),
+        )
+        self.notifier.send.assert_called_once_with("ntfy", burry_critical)
+
+    def test_company_alerts_prioritized_over_commentators_and_capped_at_two(self):
+        cramer = Alert(
+            "Jim Cramer warns on chip multiples",
+            "https://example.com/cramer-1",
+            "Jim Cramer",
+            "MARKET CALL",
+            "HIGH",
+            "News",
+            ("url:cramer-1",),
+        )
+        nvda_1 = Alert(
+            "Nvidia unveils Rubin Ultra GPU architecture",
+            "https://example.com/nvda-1",
+            "Nvidia",
+            "PRODUCT / CHIP",
+            "HIGH",
+            "Nvidia",
+            ("url:nvda-1",),
+        )
+        nvda_2 = Alert(
+            "Nvidia signs $5B sovereign AI cloud contract",
+            "https://example.com/nvda-2",
+            "Nvidia",
+            "DEAL / M&A",
+            "HIGH",
+            "Reuters",
+            ("url:nvda-2",),
+        )
+        nvda_3 = Alert(
+            "Nvidia expands HBM4 supplier qualification",
+            "https://example.com/nvda-3",
+            "Nvidia",
+            "PRODUCT / CHIP",
+            "HIGH",
+            "Reuters",
+            ("url:nvda-3",),
+        )
+        msft = Alert(
+            "Microsoft launches Azure Maia 300 accelerator",
+            "https://example.com/msft-1",
+            "Microsoft",
+            "PRODUCT / CHIP",
+            "HIGH",
+            "Microsoft",
+            ("url:msft-1",),
+        )
+        self.notifier.channels.return_value = ("ntfy",)
+        delivered, errors = deliver(
+            [cramer, nvda_1, nvda_2, nvda_3, msft], self.settings, self.notifier, NOW, False
+        )
+        self.assertEqual((delivered, errors), (4, 0))
+        sent = [call.args[1] for call in self.notifier.send.call_args_list]
+        self.assertEqual(sent, [nvda_1, nvda_2, msft, cramer])
 
     def test_per_alert_delivery_error_does_not_disable_channel(self):
         second = Alert("Nvidia appoints CEO", "https://example.com/nvidia/new-ceo", "Nvidia",
@@ -269,3 +377,195 @@ class BotTests(unittest.TestCase):
             with patch("bot.Notifier") as cls:
                 self.assertEqual(run_once(self.settings, now=NOW), 0)
                 cls.return_value.send.assert_not_called()
+
+    def test_alerts_workflow_schedule_does_not_require_event_repository(self):
+        workflow_path = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "alerts.yml"
+        text = workflow_path.read_text(encoding="utf-8")
+
+        self.assertIn("cron: '7,27,47 12-23 * * *'", text)
+        self.assertIn("cron: '17 0-11 * * *'", text)
+
+        def job_if_expr(job_name: str) -> str:
+            match = re.search(
+                rf"(?m)^  {re.escape(job_name)}:\n    if: >-\n((?:      .+\n)+)",
+                text,
+            )
+            self.assertIsNotNone(match, f"Missing if: block for job {job_name}")
+            return " ".join(line.strip() for line in match.group(1).splitlines())
+
+        class SafeNull:
+            def __getattr__(self, _name):
+                return self
+
+            def __bool__(self):
+                return False
+
+            def __eq__(self, other):
+                return other is None or isinstance(other, SafeNull)
+
+        def eval_gha_if(
+            expr: str,
+            *,
+            event_name: str,
+            dry_run: bool,
+            repo_private: bool | None,
+            ref_name: str,
+            default_branch: str | None,
+            hosted_enabled: str,
+            schedule_enabled: str,
+        ) -> bool:
+            py_expr = expr.replace("&&", " and ").replace("||", " or ")
+            py_expr = re.sub(r"!(?!=)", " not ", py_expr)
+            repo = (
+                SafeNull()
+                if repo_private is None
+                else type("Repo", (), {"private": repo_private, "default_branch": default_branch})()
+            )
+            env = {
+                "github": type(
+                    "GitHub",
+                    (),
+                    {
+                        "event_name": event_name,
+                        "ref_name": ref_name,
+                        "event": type("Event", (), {"repository": repo})(),
+                    },
+                )(),
+                "inputs": type("Inputs", (), {"dry_run": dry_run})(),
+                "vars": type(
+                    "Vars",
+                    (),
+                    {
+                        "HOSTED_POLL_ENABLED": hosted_enabled,
+                        "ALERTS_SCHEDULE_ENABLED": schedule_enabled,
+                    },
+                )(),
+            }
+            return bool(eval(py_expr, {"__builtins__": {}}, env))
+
+        hosted_if = job_if_expr("hosted_poll")
+        poll_if = job_if_expr("poll")
+
+        # On schedule events, github.event.repository is null; both jobs must still run when enabled.
+        self.assertTrue(
+            eval_gha_if(
+                hosted_if,
+                event_name="schedule",
+                dry_run=False,
+                repo_private=None,
+                ref_name="main",
+                default_branch=None,
+                hosted_enabled="true",
+                schedule_enabled="",
+            )
+        )
+        self.assertFalse(
+            eval_gha_if(
+                hosted_if,
+                event_name="schedule",
+                dry_run=False,
+                repo_private=None,
+                ref_name="main",
+                default_branch=None,
+                hosted_enabled="false",
+                schedule_enabled="",
+            )
+        )
+        self.assertTrue(
+            eval_gha_if(
+                poll_if,
+                event_name="schedule",
+                dry_run=False,
+                repo_private=None,
+                ref_name="main",
+                default_branch=None,
+                hosted_enabled="",
+                schedule_enabled="true",
+            )
+        )
+        self.assertFalse(
+            eval_gha_if(
+                poll_if,
+                event_name="schedule",
+                dry_run=False,
+                repo_private=None,
+                ref_name="main",
+                default_branch=None,
+                hosted_enabled="",
+                schedule_enabled="false",
+            )
+        )
+
+        # On workflow_dispatch, private repo and default branch checks remain enforced.
+        self.assertTrue(
+            eval_gha_if(
+                hosted_if,
+                event_name="workflow_dispatch",
+                dry_run=False,
+                repo_private=True,
+                ref_name="main",
+                default_branch="main",
+                hosted_enabled="true",
+                schedule_enabled="",
+            )
+        )
+        self.assertFalse(
+            eval_gha_if(
+                hosted_if,
+                event_name="workflow_dispatch",
+                dry_run=False,
+                repo_private=False,
+                ref_name="main",
+                default_branch="main",
+                hosted_enabled="true",
+                schedule_enabled="",
+            )
+        )
+        self.assertFalse(
+            eval_gha_if(
+                hosted_if,
+                event_name="workflow_dispatch",
+                dry_run=False,
+                repo_private=True,
+                ref_name="feature",
+                default_branch="main",
+                hosted_enabled="true",
+                schedule_enabled="",
+            )
+        )
+        self.assertFalse(
+            eval_gha_if(
+                hosted_if,
+                event_name="workflow_dispatch",
+                dry_run=True,
+                repo_private=True,
+                ref_name="main",
+                default_branch="main",
+                hosted_enabled="true",
+                schedule_enabled="",
+            )
+        )
+        self.assertTrue(
+            eval_gha_if(
+                poll_if,
+                event_name="workflow_dispatch",
+                dry_run=False,
+                repo_private=True,
+                ref_name="main",
+                default_branch="main",
+                hosted_enabled="",
+                schedule_enabled="true",
+            )
+        )
+        self.assertFalse(
+            eval_gha_if(
+                poll_if,
+                event_name="workflow_dispatch",
+                dry_run=False,
+                repo_private=False,
+                ref_name="main",
+                default_branch="main",
+                hosted_enabled="",
+                schedule_enabled="true",
+            )
+        )

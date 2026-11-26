@@ -84,26 +84,13 @@ def _heading(alert: Alert) -> str:
 
 
 def _ntfy_title(alert: Alert) -> str:
-    return _one_line(f"[{alert.category}] {alert.entity}", 180)
+    return _one_line(f"{alert.entity} · {alert.category}", 180)
 
 
-def _ntfy_body(alert: Alert, url: str) -> str:
-    lines = [_one_line(alert.title, 300)]
-    meta = []
-    if alert.source:
-        meta.append(f"Source: {_one_line(alert.source, 120)}")
-    if alert.published_at is not None:
-        stamp = (
-            alert.published_at.astimezone(timezone.utc)
-            if alert.published_at.utcoffset() is not None
-            else alert.published_at
-        )
-        meta.append(stamp.strftime("%Y-%m-%d %H:%M UTC"))
-    if meta:
-        lines.append(" · ".join(meta))
-    if url:
-        lines.append(url)
-    return "\n".join(lines)
+def _ntfy_body(alert: Alert) -> str:
+    cleaned = re.sub(r"(?i)\b(?:https?://|www\.)\S+", "", alert.title)
+    body = _one_line(cleaned, 300)
+    return body or _one_line(f"{alert.entity} {alert.category} update", 300)
 
 
 def _telegram_chunks(text: str, limit: int = 4096) -> list[str]:
@@ -318,7 +305,7 @@ class Notifier:
             if url:
                 url.encode("ascii")
                 headers["X-Click"] = url
-            body = _ntfy_body(alert, url).encode("utf-8")
+            body = _ntfy_body(alert).encode("utf-8")
         except (UnicodeEncodeError, ValueError):
             raise DeliveryError("ntfy alert could not be formatted.", uncertain=False, per_alert=True) from None
 

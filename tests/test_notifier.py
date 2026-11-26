@@ -98,21 +98,37 @@ class NotifierTests(unittest.TestCase):
         self.assertEqual(kwargs["headers"]["X-Click"], ALERT.url)
         self.assertEqual(kwargs["headers"]["Authorization"], "Bearer test-ntfy-token")
         title = str(make_header(decode_header(kwargs["headers"]["X-Title"])))
-        self.assertEqual(title, "[AI Release] Company & Labs")
+        self.assertEqual(title, "Company & Labs · AI Release")
         self.assertNotIn("🚨", title)
         self.assertNotIn("⚡", title)
         body = kwargs["data"].decode("utf-8")
-        self.assertIn(ALERT.title, body)
-        self.assertIn("Source: Official source", body)
-        self.assertIn("2026-11-24 15:30 UTC", body)
-        self.assertIn(ALERT.url, body)
+        self.assertEqual(body, ALERT.title)
+        self.assertNotIn("Source:", body)
+        self.assertNotIn("Time:", body)
+        self.assertNotIn("2026-11-24", body)
+        self.assertNotIn("http", body)
 
         self.notifier.send("ntfy", replace(ALERT, urgency="HIGH"))
         self.assertEqual(post.call_args.kwargs["headers"]["X-Priority"], "4")
         self.assertEqual(post.call_args.kwargs["headers"]["X-Tags"], "zap")
         high_title = str(make_header(decode_header(post.call_args.kwargs["headers"]["X-Title"])))
-        self.assertEqual(high_title, "[AI Release] Company & Labs")
+        self.assertEqual(high_title, "Company & Labs · AI Release")
         self.assertNotIn("⚡", high_title)
+
+    @patch("notifier.requests.post")
+    def test_ntfy_body_is_clean_single_line_without_embedded_urls(self, post):
+        post.return_value = Mock(status_code=200, json=lambda: {"event": "message", "id": "clean-1"})
+        noisy = replace(
+            ALERT,
+            title="Nvidia launches\nRubin GPU platform  https://t.co/abc123",
+            published_at=datetime(2026, 11, 24, 15, 30, tzinfo=timezone.utc),
+        )
+        self.notifier.send("ntfy", noisy)
+        body = post.call_args.kwargs["data"].decode("utf-8")
+        self.assertEqual(body, "Nvidia launches Rubin GPU platform")
+        self.assertNotIn("\n", body)
+        self.assertNotIn("http", body)
+        self.assertEqual(post.call_args.kwargs["headers"]["X-Click"], ALERT.url)
 
     @patch("notifier.requests.post")
     def test_ntfy_idn_click_url_is_punycoded_and_ascii_safe(self, post):
@@ -171,11 +187,43 @@ class NotifierTests(unittest.TestCase):
         Notifier(settings).send("ntfy", ALERT)
         current_time.return_value += 1
         Notifier(settings).send("ntfy", ALERT)
-        pause.assert_called_once_with(2.05)
+        pause.assert_called_once()
+        self.assertAlmostEqual(pause.call_args.args[0], 2.05, places=6)
         current_time.return_value += 3
         with self.assertRaises(DeliveryDeferred):
             Notifier(settings).send("ntfy", ALERT)
         self.assertEqual(post.call_count, 2)
+
+    @patch("notifier.time")
+    @patch("notifier.sleep")
+    @patch("notifier.requests.post")
+    def test_spacing_sleep_buffer_survives_early_wakeup_jitter(self, post, pause, current_time):
+        post.return_value = Mock(status_code=200, json=lambda: {"event": "message", "id": "jitter-1"})
+        settings = replace(self.settings, send_spacing_seconds=3, max_sends_per_24h=10)
+
+        def advance_early(seconds):
+            current_time.return_value += seconds - 0.01
+
+        pause.side_effect = advance_early
+        current_time.return_value = 300_000.0
+        notifier = Notifier(settings)
+        notifier.send("ntfy", ALERT)
+        current_time.return_value += 1.0
+        notifier.send("ntfy", ALERT)
+        self.assertEqual(post.call_count, 2)
+        pause.assert_called_once()
+        self.assertAlmostEqual(pause.call_args.args[0], 2.05, places=6)
+
+        pause.reset_mock()
+        post.reset_mock()
+        post.return_value = Mock(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 9}})
+        current_time.return_value = 400_000.0
+        notifier.send("telegram", ALERT)
+        current_time.return_value += 1.0
+        notifier.send("telegram", ALERT)
+        self.assertEqual(post.call_count, 2)
+        pause.assert_called_once()
+        self.assertAlmostEqual(pause.call_args.args[0], 2.05, places=6)
 
     @patch("notifier.Header", side_effect=UnicodeEncodeError("ascii", "x", 0, 1, "bad"))
     @patch("notifier.requests.post")
@@ -298,7 +346,8 @@ class NotifierTests(unittest.TestCase):
         Notifier(settings).send("telegram", ALERT)
         current_time.return_value += 1
         Notifier(settings).send("telegram", ALERT)
-        pause.assert_called_once_with(2.05)
+        pause.assert_called_once()
+        self.assertAlmostEqual(pause.call_args.args[0], 2.05, places=6)
         current_time.return_value += 3
         with self.assertRaisesRegex(DeliveryError, "cap"):
             Notifier(settings).send("telegram", ALERT)

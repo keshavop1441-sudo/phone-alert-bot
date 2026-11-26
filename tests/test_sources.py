@@ -18,7 +18,11 @@ from config import (
     Settings,
 )
 from sources import (
+    AI_PRODUCT_TRIGGER_TERMS,
+    CHIP_INFRA_TRIGGER_TERMS,
+    COMPANY_CATALYST_NEWS_GROUPS,
     NEWS_GROUP_QUERIES,
+    NEWS_TRIGGER_TERMS,
     OFFICIAL_FEEDS,
     OFFICIAL_MIRROR_FEEDS,
     SOCIAL_NEWS_GROUPS,
@@ -372,6 +376,40 @@ class SourceTests(unittest.TestCase):
         with patch("sources._get", side_effect=[feed, page, ical]):
             event, = fetch_issuer_calls(NOW, ticker="NVDA", feed_url=feed_url, timeout=2)
         self.assertEqual(event.ticker, "NVDA")
+
+    def test_deep_company_query_coverage_and_catalyst_groups(self):
+        names = {name for name, _ in get_sources(Settings())}
+        for expected in (
+            "Google News: Nvidia",
+            "Google News: Microsoft",
+            "Google News: Meta",
+            "Google News: AMD",
+            "Google News: Intel",
+            "Google News: SK Hynix",
+            "Google News: OpenAI",
+            "Google News: DeepSeek and Alibaba",
+            "Google News: Moonshot and Zhipu",
+            "Google News: Semiconductors & AI Chips",
+            "Google News: Memory & Foundry",
+            "Google News: Cloud & AI Products",
+            "Google News: AI Labs Releases & Funding",
+        ):
+            self.assertIn(expected, names)
+        for term in ("acquires", "partnership", "funding", "valuation", "IPO", "layoffs", "outage"):
+            self.assertIn(term, NEWS_TRIGGER_TERMS)
+        for term in ("Blackwell", "Rubin", "HBM4", "2nm", "Trainium", "MI350", "NAND", "DRAM", "capex"):
+            self.assertIn(term, CHIP_INFRA_TRIGGER_TERMS)
+        for term in ("launches", "unveils", "Claude", "Gemini", "GPT", "Codex", "Qwen", "DeepSeek", "Kimi", "GLM", "Inkling"):
+            self.assertIn(term, AI_PRODUCT_TRIGGER_TERMS)
+        covered_companies = {
+            entity
+            for entries in NEWS_GROUP_QUERIES.values()
+            for entity, _ in entries
+        }
+        for company in DEFAULT_ENABLED_ENTITIES:
+            if company not in {"Jim Cramer", "Michael Burry", "Donald Trump", "US Inflation", "Fed Rate"}:
+                self.assertIn(company, covered_companies)
+        self.assertEqual(len(COMPANY_CATALYST_NEWS_GROUPS), 4)
 
 
 if __name__ == "__main__":
