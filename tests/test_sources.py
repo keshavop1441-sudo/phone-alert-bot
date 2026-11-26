@@ -230,13 +230,16 @@ class SourceTests(unittest.TestCase):
             "Google News: Jim Cramer", "Google News: Michael Burry",
             "Google News: Donald Trump", "Google News: US Inflation", "Google News: Fed Rate",
             "X: Google DeepMind & AI Studio", "X: Google AI Leaders",
-            "X: OpenAI Official & Execs", "X: OpenAI Product & Research",
+            "X: OpenAI",
             "X: Thinking Machines Lab", "X: Anthropic & Claude Code",
             "X: Nvidia", "X: DeepSeek", "X: Alibaba / Qwen", "X: Moonshot AI",
             "X: Zhipu AI", "X: Meta AI", "X: Microsoft",
             "X: Jim Cramer", "X: Michael Burry", "Truth Social @realDonaldTrump",
         ):
             self.assertIn(name, names)
+        self.assertNotIn("X: OpenAI Official & Execs", names)
+        self.assertNotIn("X: OpenAI Product & Research", names)
+        self.assertNotIn("Qwen3 Releases", names)
         self.assertNotIn("SEC Submissions: WDC", names)
         self.assertNotIn("SEC Submissions: TSM", names)
         self.assertNotIn("SEC Submissions: AVGO", names)
@@ -257,7 +260,7 @@ class SourceTests(unittest.TestCase):
             ("miramurati", "Thinking Machines Lab"),
             ("johnschulman2", "Thinking Machines Lab"),
             ("bcherny", "Anthropic"),
-            ("trq212", "Anthropic"),
+            ("trq212", "OpenAI"),
             ("zai_org", "Zhipu AI"),
             ("michaeljburry", "Michael Burry"),
         ):
@@ -296,7 +299,8 @@ class SourceTests(unittest.TestCase):
         self.assertTrue(official.verified)
         self.assertFalse(mirror.verified)
         self.assertEqual(len(OFFICIAL_MIRROR_FEEDS), 3)
-        self.assertGreaterEqual(len(OFFICIAL_FEEDS), 23)
+        self.assertGreaterEqual(len(OFFICIAL_FEEDS), 22)
+        self.assertNotIn("Qwen3 Releases", {name for name, _, _ in OFFICIAL_FEEDS})
 
     def test_google_news_social_filters_replies_retweets_and_retries_429(self):
         xml = rss(f"""
@@ -315,6 +319,8 @@ class SourceTests(unittest.TestCase):
         http_429 = requests.HTTPError(response=rate_limited)
         with (
             patch("sources._pace_gnews"),
+            patch("sources._cooldown_gnews") as cooldown,
+            patch("sources.random.uniform", return_value=0.25),
             patch("sources.time.sleep") as sleep,
             patch("sources._get", side_effect=[http_429, response(xml)]) as get,
         ):
@@ -330,11 +336,106 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(items[0].account, "")
         self.assertTrue(items[0].verified)
         self.assertEqual(get.call_count, 2)
-        sleep.assert_called_once_with(1.5)
+        cooldown.assert_called_once_with()
+        sleep.assert_called_once_with(1.75)
         self.assertEqual(
             get.call_args.kwargs["params"]["q"],
             "(site:x.com/anthropicai/status OR site:x.com/bcherny/status) when:1d",
         )
+
+    def test_anthropic_release_notes_promotes_summary_sentence_to_title(self):
+        xml = rss(f"""
+            <item>
+                <title>Claude Platform release notes — November 25, 2026</title>
+                <link>https://platform.claude.com/docs/en/release-notes/2026-11-25</link>
+                <description>&lt;p&gt;November 25, 2026.&lt;/p&gt;&lt;p&gt;We've launched Claude Fable 5.2, our latest flagship model. See docs for details.&lt;/p&gt;</description>
+                <pubDate>{PUBDATE}</pubDate>
+            </item>
+            <item>
+                <title>Claude Platform release notes — November 24, 2026</title>
+                <link>https://platform.claude.com/docs/en/release-notes/2026-11-24</link>
+                <description>&lt;p&gt;Fast mode is now generally available for the Messages API at $16 USD per MTok.&lt;/p&gt;</description>
+                <pubDate>{PUBDATE}</pubDate>
+            </item>
+            <item>
+                <title>Claude Platform release notes — November 23, 2026</title>
+                <link>https://platform.claude.com/docs/en/release-notes/2026-11-23</link>
+                <description></description>
+                <pubDate>{PUBDATE}</pubDate>
+            </item>
+        """)
+        with patch("sources._get", return_value=response(xml)):
+            items = fetch_official_rss(
+                NOW, name="Anthropic Release Notes",
+                url="https://platform.claude.com/docs/en/release-notes/feed.xml",
+                entity="Anthropic", timeout=2,
+            )
+        self.assertEqual(len(items), 3)
+        self.assertEqual(items[0].title, "We've launched Claude Fable 5.2, our latest flagship model.")
+        self.assertEqual(
+            items[1].title,
+            "Claude Platform: Fast mode is now generally available for the Messages API at $16 USD per MTok.",
+        )
+        self.assertEqual(items[2].title, "Claude Platform release notes — November 23, 2026")
+
+    def test_gnews_retries_429_5xx_timeout_and_updates_adaptive_cooldown(self):
+        import sources as src
+
+        xml = rss(f"""<item><title>Nvidia unveils Rubin GPU - Reuters</title><guid>r1</guid>
+            <link>https://news.google.com/rss/articles/R1</link>
+            <source url="https://www.reuters.com/">Reuters</source><pubDate>{PUBDATE}</pubDate></item>""")
+
+        def http_err(code):
+            resp = Response()
+            resp.status_code = code
+            return requests.HTTPError(response=resp)
+
+        with (
+            patch("sources._pace_gnews"),
+            patch("sources.random.uniform", side_effect=[0.1, 0.2, 0.3]),
+            patch("sources.time.sleep") as sleep,
+            patch("sources.time.monotonic", return_value=100.0),
+            patch("sources._get", side_effect=[http_err(429), http_err(503), requests.Timeout(), response(xml)]) as get,
+        ):
+            src._gnews_next = 0.0
+            items = fetch_google_news(NOW, group="Nvidia", query='"Nvidia"', timeout=2)
+            self.assertEqual(src._gnews_next, 103.0)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(get.call_count, 4)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1.6, 3.2, 6.3])
+
+        with (
+            patch("sources._pace_gnews"),
+            patch("sources._cooldown_gnews"),
+            patch("sources.random.uniform", return_value=0.0),
+            patch("sources.time.sleep") as sleep,
+            patch("sources._get", side_effect=[http_err(429)] * 4) as get,
+        ):
+            with self.assertRaises(requests.HTTPError):
+                fetch_google_news(NOW, group="Nvidia", query='"Nvidia"', timeout=2)
+        self.assertEqual(get.call_count, 4)
+        self.assertEqual(sleep.call_count, 3)
+
+        with (
+            patch("sources._pace_gnews"),
+            patch("sources.time.sleep") as sleep,
+            patch("sources._get", side_effect=http_err(404)) as get,
+        ):
+            with self.assertRaises(requests.HTTPError):
+                fetch_google_news(NOW, group="Nvidia", query='"Nvidia"', timeout=2)
+        self.assertEqual(get.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_openai_social_group_consolidated_with_trq212(self):
+        openai_groups = [entry for entry in SOCIAL_NEWS_GROUPS if entry[1] == "OpenAI"]
+        self.assertEqual(len(openai_groups), 1)
+        self.assertEqual(
+            set(openai_groups[0][3]),
+            {"openai", "openaidevs", "sama", "gdb", "thsottiaux", "markchen90", "_catwu", "trq212"},
+        )
+        anthropic_groups = [entry for entry in SOCIAL_NEWS_GROUPS if entry[1] == "Anthropic"]
+        self.assertEqual(len(anthropic_groups), 1)
+        self.assertNotIn("trq212", anthropic_groups[0][3])
 
     def test_google_news_social_truth_social_formatting(self):
         xml = rss(f"""<item><title>New semiconductor tariffs start tomorrow - Truth Social</title><guid>t1</guid>

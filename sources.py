@@ -3,6 +3,7 @@
 import calendar
 import json
 import logging
+import random
 import re
 import threading
 import time
@@ -59,7 +60,6 @@ OFFICIAL_FEEDS = (
     ("BLS Consumer Price Index", "https://www.bls.gov/feed/cpi.rss", "US Inflation"),
     ("OpenAI gpt-oss Releases", "https://github.com/openai/gpt-oss/releases.atom", "OpenAI"),
     ("DeepSeek-V3 Releases", "https://github.com/deepseek-ai/DeepSeek-V3/releases.atom", "DeepSeek"),
-    ("Qwen3 Releases", "https://github.com/QwenLM/Qwen3/releases.atom", "Alibaba"),
 )
 OFFICIAL_MIRROR_FEEDS = (
     ("Anthropic News", "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_news.xml", "Anthropic"),
@@ -190,10 +190,9 @@ MACRO_AND_VOICE_NEWS_GROUPS = (
 SOCIAL_NEWS_GROUPS = (
     ("Google DeepMind & AI Studio", "Alphabet / Google", "x", ("googledeepmind", "googleaistudio", "geminiapp", "officiallogank", "_mohansolo")),
     ("Google AI Leaders", "Alphabet / Google", "x", ("demishassabis", "jeffdean", "joshwoodward", "tulseedoshi", "barret_zoph")),
-    ("OpenAI Official & Execs", "OpenAI", "x", ("openai", "openaidevs", "sama", "gdb")),
-    ("OpenAI Product & Research", "OpenAI", "x", ("thsottiaux", "markchen90", "_catwu")),
+    ("OpenAI", "OpenAI", "x", ("openai", "openaidevs", "sama", "gdb", "thsottiaux", "markchen90", "_catwu", "trq212")),
     ("Thinking Machines Lab", "Thinking Machines Lab", "x", ("thinkymachines", "miramurati", "johnschulman2")),
-    ("Anthropic & Claude Code", "Anthropic", "x", ("anthropicai", "claudeai", "bcherny", "alexalbert__", "trq212", "mikeyk")),
+    ("Anthropic & Claude Code", "Anthropic", "x", ("anthropicai", "claudeai", "bcherny", "alexalbert__", "mikeyk")),
     ("Nvidia", "Nvidia", "x", ("nvidia", "nvidiaai")),
     ("DeepSeek", "DeepSeek", "x", ("deepseek_ai",)),
     ("Alibaba / Qwen", "Alibaba", "x", ("alibaba_qwen",)),
@@ -229,8 +228,17 @@ SEC_GAP_SECONDS = 0.25
 _sec_lock = threading.Lock()
 _sec_next = 0.0
 GOOGLE_NEWS_GAP_SECONDS = 0.65
+GOOGLE_NEWS_RETRY_STATUSES = frozenset({429, 502, 503, 504})
+GOOGLE_NEWS_MAX_RETRIES = 3
+GOOGLE_NEWS_429_COOLDOWN_SECONDS = 3.0
 _gnews_lock = threading.Lock()
 _gnews_next = 0.0
+ANTHROPIC_RELEASE_NOTES_PREFIX = re.compile(r"^claude\s+platform\s+release\s+notes\b", re.I)
+RELEASE_NOTE_DATE_ONLY = re.compile(
+    r"^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+    r"aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2},?\s+20\d{2}\.?$",
+    re.I,
+)
 
 
 def _pace_sec() -> None:
@@ -245,6 +253,12 @@ def _pace_gnews() -> None:
     with _gnews_lock:
         time.sleep(max(0.0, _gnews_next - time.monotonic()))
         _gnews_next = time.monotonic() + GOOGLE_NEWS_GAP_SECONDS
+
+
+def _cooldown_gnews(seconds: float = GOOGLE_NEWS_429_COOLDOWN_SECONDS) -> None:
+    global _gnews_next
+    with _gnews_lock:
+        _gnews_next = max(_gnews_next, time.monotonic()) + seconds
 
 
 def _get(
@@ -330,6 +344,21 @@ def _iso_datetime(value: object) -> datetime | None:
     return stamp if stamp.tzinfo is not None else None
 
 
+def _promote_release_note_title(title: str, summary: str) -> str:
+    if not summary:
+        return title
+    for raw_sentence in re.split(r"(?<=[.!?])\s+", summary):
+        sentence = raw_sentence.strip(" •·-*—–")
+        if len(sentence) < 15:
+            continue
+        if RELEASE_NOTE_DATE_ONLY.fullmatch(sentence) or ANTHROPIC_RELEASE_NOTES_PREFIX.match(sentence):
+            continue
+        if not re.search(r"\b(?:claude|anthropic)\b", sentence, re.I):
+            return f"Claude Platform: {sentence}"
+        return sentence
+    return title
+
+
 def _rss_candidates(response: requests.Response, source: str, *, kind="news", entity="",
                     verified=False, limit=100) -> list[Candidate]:
     items = []
@@ -345,6 +374,8 @@ def _rss_candidates(response: requests.Response, source: str, *, kind="news", en
             # Google commonly repeats the headline in the description and supplies
             # the publication's home page, not a direct article URL.
             summary = "" if summary.startswith(title) else summary
+        elif source == "Anthropic Release Notes" and ANTHROPIC_RELEASE_NOTES_PREFIX.match(title):
+            title = _promote_release_note_title(title, summary)
         items.append(Candidate(
             title=title, url=url, source=provider or source, kind=kind,
             published_at=_entry_time(entry), summary=summary[:3000],
@@ -361,16 +392,22 @@ def fetch_official_rss(_now: datetime, *, name: str, url: str, entity: str,
 
 def _gnews_get(timeout: float, params: dict) -> requests.Response:
     url = "https://news.google.com/rss/search"
-    _pace_gnews()
-    try:
-        return _get(url, timeout, params=params)
-    except requests.HTTPError as error:
-        status = getattr(getattr(error, "response", None), "status_code", None)
-        if status != 429:
-            raise
-        time.sleep(1.5)
+    for attempt in range(GOOGLE_NEWS_MAX_RETRIES + 1):
         _pace_gnews()
-        return _get(url, timeout, params=params)
+        try:
+            return _get(url, timeout, params=params)
+        except requests.Timeout:
+            if attempt >= GOOGLE_NEWS_MAX_RETRIES:
+                raise
+            time.sleep((1.5 * (2 ** attempt)) + random.uniform(0.0, 0.5))
+        except requests.HTTPError as error:
+            status = getattr(getattr(error, "response", None), "status_code", None)
+            if status not in GOOGLE_NEWS_RETRY_STATUSES or attempt >= GOOGLE_NEWS_MAX_RETRIES:
+                raise
+            if status == 429:
+                _cooldown_gnews()
+            time.sleep((1.5 * (2 ** attempt)) + random.uniform(0.0, 0.5))
+    raise AssertionError("Unreachable Google News retry state")
 
 
 def fetch_google_news(

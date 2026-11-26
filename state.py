@@ -1,5 +1,7 @@
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 from hashlib import sha256
+import json
 from pathlib import Path
 import sqlite3
 from uuid import uuid4
@@ -8,6 +10,23 @@ from uuid import uuid4
 WHATSAPP_DAILY_LIMIT = 20
 WHATSAPP_MIN_INTERVAL_SECONDS = 60
 WHATSAPP_DAILY_WINDOW_SECONDS = 24 * 60 * 60
+RECENT_STORY_TTL_HOURS = 36
+SIMILAR_MIN_SHARED = 3
+SIMILAR_JACCARD_THRESHOLD = 0.45
+SIMILAR_OVERLAP_THRESHOLD = 0.65
+
+
+def tokens_similar(left: frozenset[str] | set[str], right: frozenset[str] | set[str]) -> bool:
+    smaller = min(len(left), len(right))
+    if smaller < SIMILAR_MIN_SHARED:
+        return False
+    shared = len(left & right)
+    if shared < SIMILAR_MIN_SHARED:
+        return False
+    union = len(left) + len(right) - shared
+    if shared / union >= SIMILAR_JACCARD_THRESHOLD:
+        return True
+    return shared / smaller >= SIMILAR_OVERLAP_THRESHOLD
 
 
 class WhatsAppLimitError(RuntimeError):
@@ -234,6 +253,66 @@ class AlertState:
                 )
             self.db.execute("INSERT INTO bot_settings VALUES ('telegram_baseline', ?)", (now.isoformat(),))
         return True
+
+    def _recent_stories_tables(self) -> None:
+        self.db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS recent_stories (
+                channel TEXT NOT NULL,
+                entity TEXT NOT NULL,
+                tokens TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                PRIMARY KEY (channel, entity, tokens)
+            )
+            """
+        )
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS recent_stories_lookup ON recent_stories(channel, entity, expires_at)"
+        )
+
+    def seen_similar(
+        self, channel: str, entity: str, tokens: Iterable[str], now: datetime
+    ) -> bool:
+        token_set = frozenset(tokens)
+        now_ts = int(now.timestamp())
+        with self.db:
+            self._recent_stories_tables()
+            self.db.execute("DELETE FROM recent_stories WHERE expires_at <= ?", (now_ts,))
+        if len(token_set) < SIMILAR_MIN_SHARED:
+            return False
+        rows = self.db.execute(
+            "SELECT tokens FROM recent_stories WHERE channel = ? AND entity = ? AND expires_at > ?",
+            (channel, entity, now_ts),
+        ).fetchall()
+        for (raw,) in rows:
+            try:
+                loaded = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(loaded, list):
+                continue
+            existing = frozenset(str(token) for token in loaded)
+            if tokens_similar(token_set, existing):
+                return True
+        return False
+
+    def record_story(
+        self, channel: str, entity: str, tokens: Iterable[str], now: datetime
+    ) -> None:
+        token_set = frozenset(tokens)
+        if len(token_set) < SIMILAR_MIN_SHARED:
+            return
+        now_ts = int(now.timestamp())
+        expires_at = int((now + timedelta(hours=RECENT_STORY_TTL_HOURS)).timestamp())
+        serialized = json.dumps(sorted(token_set))
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self._recent_stories_tables()
+            self.db.execute("DELETE FROM recent_stories WHERE expires_at <= ?", (now_ts,))
+            self.db.execute(
+                "INSERT OR REPLACE INTO recent_stories VALUES (?, ?, ?, ?)",
+                (channel, entity, serialized, expires_at),
+            )
 
 
 def _hash(key: str) -> str:

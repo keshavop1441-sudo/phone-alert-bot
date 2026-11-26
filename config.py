@@ -119,6 +119,7 @@ SOCIAL_ACCOUNTS = {
     "gdb": "OpenAI",
     "markchen90": "OpenAI",
     "_catwu": "OpenAI",
+    "trq212": "OpenAI",
     # Thinking Machines Lab
     "thinkymachines": "Thinking Machines Lab",
     "miramurati": "Thinking Machines Lab",
@@ -128,7 +129,6 @@ SOCIAL_ACCOUNTS = {
     "claudeai": "Anthropic",
     "bcherny": "Anthropic",
     "alexalbert__": "Anthropic",
-    "trq212": "Anthropic",
     "mikeyk": "Anthropic",
     # Other tracked entities & voices
     "nvidia": "Nvidia",

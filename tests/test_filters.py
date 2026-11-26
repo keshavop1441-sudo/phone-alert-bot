@@ -4,12 +4,12 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from filters import ImportanceFilter, classify
+from filters import LOW_QUALITY_PUBLISHERS, ImportanceFilter, classify
 from models import Candidate
 
 
-def candidate(title, *, url="https://example.org/news/1", kind="news", **fields):
-    return Candidate(title, url, "Fixture feed", kind, **fields)
+def candidate(title, *, url="https://example.org/news/1", kind="news", source="Fixture feed", **fields):
+    return Candidate(title, url, source, kind, **fields)
 
 
 class RuleTests(unittest.TestCase):
@@ -111,23 +111,23 @@ class RuleTests(unittest.TestCase):
 
     def test_social_ai_dev_team_releases_pricing_outages_research_and_noise(self):
         positive = [
-            ("We just shipped Claude Code MCP support and new tool use features.", dict(account="@bcherny"), ("Anthropic", "AI RELEASE")),
-            ("Today we're releasing Inkling 2 Mini with fine-tuning and FP8 support in Tinker.", dict(account="@miramurati"), ("Thinking Machines Lab", "AI RELEASE")),
-            ("Announcing Codex CLI updates with sandbox execution.", dict(account="@thsottiaux"), ("OpenAI", "AI RELEASE")),
-            ("Antigravity IDE is now available in Google AI Studio.", dict(account="@_mohansolo"), ("Alphabet / Google", "AI RELEASE")),
-            ("We are increasing API token pricing for high-context batch jobs.", dict(account="@OpenAIDevs"), ("OpenAI", "AI PRICING")),
-            ("Rate limits and free tier quotas have been doubled for DeepSeek API.", dict(account="@deepseek_ai"), ("DeepSeek", "AI ACCESS")),
-            ("Investigating elevated error rates and partial outage on the Claude API.", dict(entity="Anthropic"), ("Anthropic", "AI OUTAGE")),
-            ("Publishing our new technical report with SOTA SWE-bench results.", dict(account="@thinkymachines"), ("Thinking Machines Lab", "AI RESEARCH")),
-            ("Excited to share I am joining OpenAI as Head of Core Product.", dict(account="@_catwu"), ("OpenAI", "GOVERNANCE")),
-            ("Open-sourcing quantized MLX and ONNX weights for Qwen4.", dict(account="@alibaba_qwen"), ("Alibaba", "AI RELEASE")),
+            ("We just shipped Claude Code MCP support and new tool use features.", dict(account="@bcherny"), ("Anthropic", "AI RELEASE"), False),
+            ("Today we're releasing Inkling 2 Mini with fine-tuning and FP8 support in Tinker.", dict(account="@miramurati"), ("Thinking Machines Lab", "AI RELEASE"), True),
+            ("Announcing Codex CLI updates with sandbox execution.", dict(account="@thsottiaux"), ("OpenAI", "AI RELEASE"), False),
+            ("Antigravity IDE is now available in Google AI Studio.", dict(account="@_mohansolo"), ("Alphabet / Google", "AI RELEASE"), False),
+            ("We are increasing API token pricing for high-context batch jobs.", dict(account="@OpenAIDevs"), ("OpenAI", "AI PRICING"), True),
+            ("Rate limits and free tier quotas have been doubled for DeepSeek API.", dict(account="@deepseek_ai"), ("DeepSeek", "AI ACCESS"), False),
+            ("Investigating elevated error rates and partial outage on the Claude API.", dict(entity="Anthropic"), ("Anthropic", "AI OUTAGE"), False),
+            ("Publishing our new technical report with SOTA SWE-bench results.", dict(account="@thinkymachines"), ("Thinking Machines Lab", "AI RESEARCH"), False),
+            ("Excited to share I am joining OpenAI as Head of Core Product.", dict(account="@_catwu"), ("OpenAI", "GOVERNANCE"), False),
+            ("Open-sourcing quantized MLX and ONNX weights for Qwen4.", dict(account="@alibaba_qwen"), ("Alibaba", "AI RELEASE"), True),
         ]
-        for text, kwargs, expected in positive:
+        for text, kwargs, expected, expects_event_key in positive:
             with self.subTest(text=text):
                 alert = classify(candidate(text, kind="social", verified=True, **kwargs))
                 self.assertIsNotNone(alert)
                 self.assertEqual((alert.entity, alert.category), expected)
-                self.assertFalse(any(k.startswith("event:") for k in alert.keys))
+                self.assertEqual(any(k.startswith("event:") for k in alert.keys), expects_event_key)
 
         negative = [
             ("@jxnlco very tool of you", dict(account="@trq212")),
@@ -352,6 +352,298 @@ class RuleTests(unittest.TestCase):
         self.assertIsNotNone(long_alert)
         self.assertLessEqual(len(long_alert.title), 200)
         self.assertTrue(long_alert.title.endswith("…"))
+
+    def test_regex_word_boundary_fixes_inflation_and_currency(self):
+        cases = {
+            "US PCE inflation rises 3.8% YoY as real spending dips in October": ("US Inflation", "US INFLATION", "CRITICAL"),
+            "Breaking: US core PCE inflation rises to 3.3% YoY in October vs 3.2% expected": ("US Inflation", "US INFLATION", "CRITICAL"),
+            "US CPI inflation rises 2.9 percent YoY vs. expected 2.8%": ("US Inflation", "US INFLATION", "CRITICAL"),
+            "SoftBank invests $40B in OpenAI": ("OpenAI", "DEAL / M&A", "HIGH"),
+            "Nvidia invests $500M in AI startup": ("Nvidia", "DEAL / M&A", "HIGH"),
+            "Meta boosts 2026 capex to $65B for AI data centers": ("Meta", "MAJOR NEWS", "HIGH"),
+            "AWS expands five-year cloud deal with ClickHouse to USD $1.5bn": ("Amazon", "DEAL / M&A", "HIGH"),
+            "Alibaba sells US$482m of ZTO Express stake": ("Alibaba", "DEAL / M&A", "HIGH"),
+            "Anthropic raises €2.5bn in Series F funding": ("Anthropic", "FUNDING", "HIGH"),
+            "Nvidia commits £500m to UK AI data center partnership": ("Nvidia", "DEAL / M&A", "HIGH"),
+        }
+        for title, expected in cases.items():
+            with self.subTest(title=title):
+                alert = classify(candidate(title))
+                self.assertIsNotNone(alert)
+                self.assertEqual((alert.entity, alert.category, alert.urgency), expected)
+
+    def test_live_false_positives_rejected_and_billing_classified(self):
+        rejected_news = [
+            "Polymarket launches prediction markets for Nvidia GPU rental prices through 2028",
+            "Oracle secures funding for OpenAI data centers",
+            "Amazon reaches $27 billion in cumulative ecommerce exports from India",
+            "Amazon Business Reaches $60 Billion in Annualized Gross Sales",
+            "‘This Is Where I Will Short Nvidia Stock Again,’ Says ‘Big Short’ Michael Burry",
+            "Intel (INTC): Buy, Sell, or Hold Post Q2 Earnings?",
+            "Alibaba Lands Olympic Cloud Deal, Is The 56% Undervaluation Real?",
+            "Meta Launches New AI Glasses — Is META Stock a Buy Now?",
+            "AMD, Broadcom, CoreWeave stocks mixed on Nvidia Q3 earnings beat",
+            "Microsoft announces quarterly earnings release date",
+            "Nvidia and 3 AI Chip Stocks for Export Control Resilient Growth",
+            "Microsoft’s Voluntary Exit Is Not a Layoff",
+            "This Is a Huge Week for the Stock Market: PCE Inflation and Fed Minutes Ahead",
+            "SK hynix president's share purchase pays off overnight as Huang returns to Nvidia",
+        ]
+        for title in rejected_news:
+            with self.subTest(rejected_news=title):
+                self.assertIsNone(classify(candidate(title)))
+
+        self.assertIsNone(classify(candidate(
+            "Claude Platform release notes — November 23, 2026",
+            source="Anthropic Release Notes", entity="Anthropic", verified=True,
+        )))
+
+        qwen_audio = classify(candidate(
+            "🎙️ New multilingual capabilities are here for Qwen-Audio-3.1! Especially for Chinese dialects. "
+            "We previously released the Qwen-Audio-3.1 series of speech foundation models. "
+            "Today, we are bringing the enhanced multilingual capabilities, with a strong focus",
+            kind="social", account="@alibaba_qwen", verified=True,
+        ))
+        self.assertIsNotNone(qwen_audio)
+        self.assertEqual((qwen_audio.entity, qwen_audio.category), ("Alibaba", "AI RELEASE"))
+        self.assertTrue(qwen_audio.title.startswith("New multilingual capabilities are here for Qwen-Audio-3.1!"))
+        self.assertTrue(any(k.startswith("event:") for k in qwen_audio.keys))
+
+        deal = classify(candidate("Amazon reaches a deal with Anthropic on Trainium chips"))
+        self.assertIsNotNone(deal)
+        self.assertEqual((deal.entity, deal.category), ("Amazon", "DEAL / M&A"))
+
+        billing = classify(candidate(
+            "We made a billing mistake at launch of GPT-6.2 and counted requests against your plan's usage allowance.",
+            kind="social", account="@OpenAIDevs", verified=True,
+        ))
+        self.assertIsNotNone(billing)
+        self.assertEqual((billing.entity, billing.category), ("OpenAI", "AI PRICING"))
+
+        allowance = classify(candidate(
+            "We are doubling your plan's usage allowance for Claude Pro today.",
+            kind="social", account="@AnthropicAI", verified=True,
+        ))
+        self.assertIsNotNone(allowance)
+        self.assertEqual((allowance.entity, allowance.category), ("Anthropic", "AI ACCESS"))
+
+        rejected_social = [
+            ("People love running Inkling 2 Mini locally — we saw this before launch!", dict(account="@miramurati")),
+            ("PSA, you can now run tools via the Gemini API CLI we shipped a few weeks ago!", dict(account="@GoogleAIStudio")),
+            ("Here is a walkthrough of our previously released Claude Sonnet 5 model.", dict(account="@AnthropicAI")),
+            ("Several days ago we launched a new benchmark harness for Codex.", dict(account="@OpenAIDevs")),
+            ("New Portpourri portfolio review featured today on Substack.", dict(account="@michaeljburry")),
+            ("My portfolio review was discussed on CNBC this morning.", dict(account="@michaeljburry")),
+        ]
+        for text, kwargs in rejected_social:
+            with self.subTest(rejected_social=text):
+                self.assertIsNone(classify(candidate(text, kind="social", verified=True, **kwargs)))
+
+    def test_anthropic_aliases_broadened_models_and_release_notes(self):
+        mirror = classify(candidate(
+            "Introducing Claude Fable 5.2 and Claude Mythos 5.2",
+            url="https://www.anthropic.com/news/claude-fable-5-2",
+            source="Anthropic News", entity="Anthropic", verified=False,
+        ))
+        release_note = classify(candidate(
+            "We've launched Claude Fable 5.2, our latest flagship model.",
+            url="https://platform.claude.com/docs/en/release-notes/2026-11-25",
+            source="Anthropic Release Notes", entity="Anthropic", verified=True,
+        ))
+        self.assertIsNotNone(mirror)
+        self.assertIsNotNone(release_note)
+        self.assertEqual((mirror.entity, mirror.category), ("Anthropic", "AI RELEASE"))
+        self.assertEqual((release_note.entity, release_note.category), ("Anthropic", "AI RELEASE"))
+        self.assertTrue(any(k.startswith("event:") for k in set(mirror.keys) & set(release_note.keys)))
+
+        models = {
+            "OpenAI releases GPT-6.2 Astra": ("OpenAI", "AI RELEASE"),
+            "Google announces Gemini 4 flagship AI model after months of delays": ("Alphabet / Google", "AI RELEASE"),
+            "Google releases EmbeddingGemma 2 open-weight model": ("Alphabet / Google", "AI RELEASE"),
+            "Google unveils Gemini Neon 2.5": ("Alphabet / Google", "AI RELEASE"),
+            "Anthropic launches Claude 5": ("Anthropic", "AI RELEASE"),
+        }
+        for title, expected in models.items():
+            with self.subTest(model_title=title):
+                alert = classify(candidate(title))
+                self.assertIsNotNone(alert)
+                self.assertEqual((alert.entity, alert.category), expected)
+
+        self.assertIsNone(classify(candidate("Claude in 2026: what to watch")))
+
+    def test_high_signal_company_recall_and_wire_prefixes(self):
+        wire_cases = [
+            ("UPDATE 1-Nvidia unveils Rubin AI chip", ("Nvidia", "PRODUCT / CHIP"), "Nvidia unveils Rubin AI chip"),
+            ("BRIEF-Intel starts 18A mass production", ("Intel", "PRODUCT / CHIP"), "Intel starts 18A mass production"),
+            ("RPT-AMD acquires World Labs", ("AMD", "DEAL / M&A"), "AMD acquires World Labs"),
+            ("CORRECTED-Meta boosts 2026 capex to $65B for AI data centers", ("Meta", "MAJOR NEWS"), "Meta boosts 2026 capex to $65B for AI data centers"),
+            ("Watch AMD Acquires Fei-Fei Li’s World Labs for $8.2 Billion", ("AMD", "DEAL / M&A"), "AMD Acquires Fei-Fei Li’s World Labs for $8.2 Billion"),
+            ("Exclusive / OpenAI raises $40B in new funding round", ("OpenAI", "FUNDING"), "OpenAI raises $40B in new funding round"),
+        ]
+        for raw, expected, cleaned in wire_cases:
+            with self.subTest(wire=raw):
+                alert = classify(candidate(raw))
+                self.assertIsNotNone(alert)
+                self.assertEqual((alert.entity, alert.category), expected)
+                self.assertEqual(alert.title, cleaned)
+
+        corporate_cases = {
+            "NVIDIA Board Reinstates Jensen Huang as President, CEO and Board Director": ("Nvidia", "GOVERNANCE"),
+            "Samsung Electronics Announces New Leadership": ("Samsung", "GOVERNANCE"),
+            "SK Hynix Plans More Than $28 Billion Share Buyback": ("SK Hynix", "GOVERNANCE"),
+            "Amazon to purchase Decart's AI optimization technology": ("Amazon", "DEAL / M&A"),
+            "AMD to buy Fei-Fei Li's World Labs in $8.2 billion bet": ("AMD", "DEAL / M&A"),
+            "AMD acquiring Fei-Fei Li's World Labs": ("AMD", "DEAL / M&A"),
+            "AMD Closes $8.2 Billion World Labs Acquisition": ("AMD", "DEAL / M&A"),
+            "Intel announces $5.7 billion AI-driven capital investment in Ireland": ("Intel", "DEAL / M&A"),
+            "Alibaba AI chip unit T-Head files for Hong Kong IPO": ("Alibaba", "FUNDING"),
+            "SK Hynix Scraps Solidigm US IPO": ("SK Hynix", "FUNDING"),
+            "Alibaba launches $10.2 billion share placement": ("Alibaba", "FUNDING"),
+            "Z.AI launches $5 billion Hong Kong share, convertible bond sales": ("Zhipu AI", "FUNDING"),
+            "Moonshot AI has filed for Hong Kong IPO": ("Moonshot AI", "FUNDING"),
+            "Moonshot AI Plans Hong Kong IPO After Kimi K3 Model Debut": ("Moonshot AI", "FUNDING"),
+            "NVIDIA Pays $300 Million to Settle Eight-Year-Old Lawsuit Over Crypto Disclosures": ("Nvidia", "MAJOR NEWS"),
+            "AMD Forecast Exceeds Estimates After AI Chip Demand Soars": ("AMD", "EARNINGS"),
+        }
+        for title, expected in corporate_cases.items():
+            with self.subTest(corporate=title):
+                alert = classify(candidate(title))
+                self.assertIsNotNone(alert)
+                self.assertEqual((alert.entity, alert.category), expected)
+
+        official_blogs = [
+            ("Introducing Tool Retrieval in the Gemini API", "Alphabet / Google"),
+            ("Introducing Muse in the UK: A Personal AI Agent You Control", "Meta"),
+            ("OpenAI and Cisco introduce Shirudo", "OpenAI"),
+        ]
+        for title, entity in official_blogs:
+            with self.subTest(blog=title):
+                alert = classify(candidate(title, entity=entity, verified=True))
+                self.assertIsNotNone(alert)
+                self.assertEqual((alert.entity, alert.category), (entity, "AI RELEASE"))
+
+        social_recall = [
+            ("We’re now testing Private Inference, a new privacy offering for ChatGPT users.", dict(account="@OpenAI"), ("OpenAI", "AI RELEASE")),
+            ("Say hello to 60+ new expressive voices in Gemini Live.", dict(account="@GeminiApp"), ("Alphabet / Google", "AI RELEASE")),
+            ("We just added structured outputs to the Gemini API.", dict(account="@GoogleAIStudio"), ("Alphabet / Google", "AI RELEASE")),
+        ]
+        for text, kwargs, expected in social_recall:
+            with self.subTest(social=text):
+                alert = classify(candidate(text, kind="social", verified=True, **kwargs))
+                self.assertIsNotNone(alert)
+                self.assertEqual((alert.entity, alert.category), expected)
+
+    def test_low_quality_publishers_blocked_on_unverified_news(self):
+        headline = "Nvidia unveils Rubin AI chip architecture for data centers"
+        blocked_sources = [
+            "The Motley Fool", "Zacks", "Zacks Investment Research", "Insider Monkey",
+            "TipRanks", "Simply Wall St", "MarketBeat", "24/7 Wall St.", "InvestorPlace",
+            "GuruFocus", "Benzinga", "Seeking Alpha", "Barchart", "TradingView",
+            "Investing.com", "Investing.com India", "StockNews", "Defense World",
+            "Finbold", "BeInCrypto", "NewsCord", "TIKR.com", "BigGo Finance",
+            "Pluang", "tmgm.com", "equiti.com", "IndexBox",
+        ]
+        self.assertGreaterEqual(len(LOW_QUALITY_PUBLISHERS), 25)
+        for source in blocked_sources:
+            with self.subTest(source=source):
+                self.assertIsNone(classify(candidate(headline, source=source, verified=False)))
+        self.assertIsNotNone(classify(candidate(headline, source="Reuters", verified=False)))
+        self.assertIsNotNone(classify(candidate(headline, source="Benzinga", entity="Nvidia", verified=True)))
+
+    def test_event_dedup_families_across_categories_and_sources(self):
+        def event_keys(alert):
+            return {k for k in alert.keys if k.startswith("event:")}
+
+        # REGULATORY
+        reg_a = classify(candidate("EU fines Google in antitrust ruling", url="https://example.org/r1"))
+        reg_b = classify(candidate("European Commission files antitrust complaint against Google", url="https://example.org/r2"))
+        reg_c = classify(candidate("US restricts Google chip exports to China", url="https://example.org/r3"))
+        self.assertTrue(event_keys(reg_a))
+        self.assertEqual(event_keys(reg_a), event_keys(reg_b))
+        self.assertNotEqual(event_keys(reg_a), event_keys(reg_c))
+
+        # FUNDING (ipo vs funding-round)
+        ipo_a = classify(candidate("Moonshot AI has filed for Hong Kong IPO", url="https://example.org/f1"))
+        ipo_b = classify(candidate("Moonshot AI Plans Hong Kong IPO After Kimi K3 Model Debut", url="https://example.org/f2"))
+        round_a = classify(candidate("Moonshot AI raises $1 billion in new funding round", url="https://example.org/f3"))
+        self.assertTrue(event_keys(ipo_a))
+        self.assertEqual(event_keys(ipo_a), event_keys(ipo_b))
+        self.assertTrue(event_keys(round_a))
+        self.assertNotEqual(event_keys(ipo_a), event_keys(round_a))
+
+        # AI PRICING (X + news)
+        price_x = classify(candidate("We are lowering API token pricing for GPT-5.", url="https://x.com/openaidevs/status/1", kind="social", account="@OpenAIDevs", verified=True))
+        price_news = classify(candidate("OpenAI lowers API prices for GPT-5", url="https://example.org/p1"))
+        self.assertTrue(event_keys(price_x))
+        self.assertEqual(event_keys(price_x), event_keys(price_news))
+
+        # MAJOR NEWS (outage / layoffs / lawsuit / capex)
+        outage_a = classify(candidate("AWS suffers major outage across US-East region", url="https://example.org/m1"))
+        outage_b = classify(candidate("Amazon hit by widespread cloud outage", url="https://example.org/m2"))
+        layoffs_a = classify(candidate("Amazon lays off 5,000 workers in restructuring plan", url="https://example.org/m3"))
+        lawsuit_a = classify(candidate("Amazon pays $300 million to settle privacy lawsuit", url="https://example.org/m4"))
+        capex_a = classify(candidate("Amazon boosts 2026 capex to $75B for AI data centers", url="https://example.org/m5"))
+        self.assertEqual(event_keys(outage_a), event_keys(outage_b))
+        distinct_major = [event_keys(x) for x in (outage_a, layoffs_a, lawsuit_a, capex_a)]
+        self.assertTrue(all(distinct_major))
+        self.assertEqual(len({next(iter(k)) for k in distinct_major}), 4)
+
+        # DEAL / M&A target extraction
+        world_labs_titles = [
+            "AMD acquires World Labs",
+            "Watch AMD Acquires Fei-Fei Li’s World Labs for $8.2 Billion",
+            "AMD to buy Fei-Fei Li's World Labs in $8.2 billion bet",
+            "AMD acquiring Fei-Fei Li's World Labs",
+            "AMD Closes $8.2 Billion World Labs Acquisition",
+        ]
+        wl_keys = [event_keys(classify(candidate(t, url=f"https://example.org/wl/{i}"))) for i, t in enumerate(world_labs_titles)]
+        self.assertTrue(wl_keys[0])
+        for keys in wl_keys[1:]:
+            self.assertEqual(keys, wl_keys[0])
+
+        orch_blog = classify(candidate("OpenAI acquires Orchestra Bio", url="https://openai.com/index/orchestra", entity="OpenAI", verified=True))
+        orch_tc = classify(candidate("OpenAI acquires biotech startup Orchestra Bio in AI push", url="https://techcrunch.com/orchestra"))
+        self.assertEqual(event_keys(orch_blog), event_keys(orch_tc))
+
+        decart_a = classify(candidate("Amazon to purchase Decart's AI optimization technology", url="https://aboutamazon.com/decart", entity="Amazon", verified=True))
+        decart_b = classify(candidate("Amazon acquires Decart in AI video deal", url="https://reuters.com/decart"))
+        self.assertEqual(event_keys(decart_a), event_keys(decart_b))
+
+        nvda_runai = classify(candidate("Nvidia acquires Run:ai to expand AI cluster orchestration", url="https://example.org/d1"))
+        nvda_other = classify(candidate("Nvidia acquires BrightMachines in robotics expansion", url="https://example.org/d2"))
+        self.assertNotEqual(event_keys(nvda_runai), event_keys(nvda_other))
+
+        # social AI RELEASE shares event: key with news & HF model
+        social_inkling = classify(candidate(
+            "Today we're releasing Inkling 2 Mini with fine-tuning and FP8 support in Tinker.",
+            url="https://x.com/miramurati/status/1", kind="social", account="@miramurati", verified=True,
+        ))
+        news_inkling = classify(candidate("Thinking Machines Lab launches Inkling 2 Mini", url="https://example.org/inkling"))
+        self.assertTrue(event_keys(social_inkling))
+        self.assertEqual(event_keys(social_inkling), event_keys(news_inkling))
+
+        social_qwen = classify(candidate(
+            "Open-sourcing quantized MLX and ONNX weights for Qwen4.",
+            url="https://x.com/alibaba_qwen/status/1", kind="social", account="@alibaba_qwen", verified=True,
+        ))
+        hf_qwen = classify(candidate(
+            "Alibaba publishes Qwen4-32B", url="https://huggingface.co/Qwen/Qwen4-32B", kind="model",
+            entity="Alibaba", verified=True, external_id="hf:qwen/qwen4-32b",
+        ))
+        self.assertEqual(event_keys(social_qwen), event_keys(hf_qwen))
+
+    def test_social_oneliner_cleanup(self):
+        cases = [
+            ("1/ We just shipped Claude Code MCP support! #AI #ClaudeCode", dict(account="@bcherny"), "We just shipped Claude Code MCP support!"),
+            ("1/5 PSA: Announcing Codex CLI updates with sandbox execution #OpenAI #DevTools - X", dict(account="@thsottiaux"), "Announcing Codex CLI updates with sandbox execution"),
+            ("🎙️ Quick update: Say hello to 60+ new expressive voices in Gemini Live #Gemini", dict(account="@GeminiApp"), "Say hello to 60+ new expressive voices in Gemini Live"),
+            ("🧵 Thread: We’re now testing Private Inference for ChatGPT users. #Privacy #AI", dict(account="@OpenAI"), "We’re now testing Private Inference for ChatGPT users."),
+        ]
+        for raw, kwargs, expected in cases:
+            with self.subTest(raw=raw):
+                alert = classify(candidate(raw, kind="social", verified=True, **kwargs))
+                self.assertIsNotNone(alert)
+                self.assertEqual(alert.title, expected)
 
 
 class ScoreTests(unittest.TestCase):

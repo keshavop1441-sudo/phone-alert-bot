@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 import logging
 import os
+import re
 import sqlite3
 import sys
 from time import monotonic, sleep
@@ -16,7 +17,7 @@ from filters import ImportanceFilter, classify
 from models import Alert, Candidate, EarningsEvent
 from notifier import DeliveryDeferred, DeliveryError, Notifier, _ntfy_body, _ntfy_title
 from sources import get_sources
-from state import AlertState
+from state import AlertState, SIMILAR_MIN_SHARED, tokens_similar
 
 
 LOG = logging.getLogger("phone-alerts")
@@ -31,6 +32,303 @@ COMMENTATOR_MACRO_ENTITIES = frozenset({
 })
 MAX_ALERTS_PER_COMMENTATOR_RUN = 1
 MAX_ALERTS_PER_COMPANY_RUN = 2
+
+TIER1_PUBLISHERS = frozenset({
+    "reuters",
+    "bloomberg",
+    "bloomberg news",
+    "bloomberg law",
+    "bloomberg businessweek",
+    "wall street journal",
+    "wsj",
+    "financial times",
+    "ft",
+    "cnbc",
+    "new york times",
+    "nyt",
+    "nytimes",
+    "information",
+    "theinformation",
+    "techcrunch",
+    "verge",
+    "theverge",
+    "ars technica",
+    "arstechnica",
+    "nikkei",
+    "nikkei asia",
+    "asia.nikkei",
+    "south china morning post",
+    "scmp",
+    "associated press",
+    "ap",
+    "ap news",
+    "apnews",
+    "washington post",
+    "washingtonpost",
+    "barron's",
+    "barrons",
+    "wired",
+    "semianalysis",
+    "economist",
+    "dow jones",
+    "dow jones newswires",
+    "bbc",
+    "bbc news",
+    "axios",
+    "semafor",
+    "politico",
+})
+TIER1_PUBLISHER_PREFIXES = (
+    "reuters ",
+    "bloomberg ",
+    "cnbc ",
+    "financial times ",
+    "wall street journal ",
+    "new york times ",
+    "nikkei ",
+    "associated press ",
+)
+AGGREGATOR_PUBLISHERS = frozenset({
+    "yahoo",
+    "yahoo finance",
+    "yahoo! finance",
+    "yahoo news",
+    "yahoo tech",
+    "yahoo entertainment",
+    "finance.yahoo",
+    "news.yahoo",
+    "msn",
+    "msn money",
+    "aol",
+    "aol finance",
+    "marketwatch",
+    "google news",
+    "newsbreak",
+    "flipboard",
+    "smartnews",
+    "apple news",
+    "biztoc",
+    "headtopics",
+    "pressbee",
+    "stocktwits",
+    "benzinga",
+    "investing",
+    "tradingview",
+    "seeking alpha",
+    "motley fool",
+    "tipranks",
+    "zacks",
+    "simply wall st",
+    "marketbeat",
+    "24/7 wall st.",
+    "24/7 wall st",
+    "investorplace",
+    "gurufocus",
+    "barchart",
+    "insider monkey",
+    "stocknews",
+})
+AGGREGATOR_PUBLISHER_PREFIXES = (
+    "yahoo ",
+    "yahoo!",
+    "msn ",
+    "aol ",
+    "google news",
+    "marketwatch ",
+)
+
+_STORY_TOKEN_RE = re.compile(r"\d+\.\d+|[a-z0-9]{2,}")
+_STORY_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "into", "over", "under",
+    "after", "before", "about", "amid", "says", "said", "will", "would", "could",
+    "should", "has", "have", "had", "was", "were", "are", "been", "being", "its",
+    "their", "his", "her", "our", "your", "they", "them", "who", "what", "when",
+    "where", "why", "how", "more", "most", "new", "now", "out", "off", "all",
+    "but", "not", "can", "may", "than", "then", "also", "just", "only", "still",
+    "here", "there", "some", "any", "each", "both", "few", "via", "per", "inc",
+    "corp", "ltd", "llc", "co", "plc",
+    "to", "of", "in", "on", "at", "by", "as", "an", "be", "is", "it", "or",
+    "up", "if", "no", "so", "do", "we", "he", "my", "us", "vs",
+})
+_TOKEN_CANONICAL = {
+    "acquires": "acquire",
+    "acquired": "acquire",
+    "acquiring": "acquire",
+    "acquisition": "acquire",
+    "acquisitions": "acquire",
+    "buyout": "acquire",
+    "takeover": "acquire",
+    "buys": "buy",
+    "buying": "buy",
+    "bought": "buy",
+    "purchases": "purchase",
+    "purchased": "purchase",
+    "purchasing": "purchase",
+    "merges": "merge",
+    "merged": "merge",
+    "merging": "merge",
+    "merger": "merge",
+    "launches": "launch",
+    "launched": "launch",
+    "launching": "launch",
+    "announces": "announce",
+    "announced": "announce",
+    "announcing": "announce",
+    "announcement": "announce",
+    "unveils": "unveil",
+    "unveiled": "unveil",
+    "unveiling": "unveil",
+    "introduces": "introduce",
+    "introduced": "introduce",
+    "introducing": "introduce",
+    "releases": "release",
+    "released": "release",
+    "releasing": "release",
+    "invests": "invest",
+    "invested": "invest",
+    "investing": "invest",
+    "investment": "invest",
+    "investments": "invest",
+    "partners": "partner",
+    "partnered": "partner",
+    "partnering": "partner",
+    "partnership": "partner",
+    "partnerships": "partner",
+    "raises": "raise",
+    "raised": "raise",
+    "raising": "raise",
+    "closes": "close",
+    "closed": "close",
+    "closing": "close",
+    "completes": "complete",
+    "completed": "complete",
+    "completing": "complete",
+    "files": "file",
+    "filed": "file",
+    "filing": "file",
+    "filings": "file",
+    "plans": "plan",
+    "planned": "plan",
+    "planning": "plan",
+    "expands": "expand",
+    "expanded": "expand",
+    "expanding": "expand",
+    "expansion": "expand",
+    "settles": "settle",
+    "settled": "settle",
+    "settling": "settle",
+    "settlement": "settle",
+    "sues": "sue",
+    "sued": "sue",
+    "suing": "sue",
+    "lawsuits": "lawsuit",
+    "tariffs": "tariff",
+    "chips": "chip",
+    "models": "model",
+    "labs": "lab",
+    "layoffs": "layoff",
+    "cuts": "cut",
+    "cutting": "cut",
+    "rises": "rise",
+    "rising": "rise",
+    "falls": "fall",
+    "falling": "fall",
+    "dips": "dip",
+    "dipped": "dip",
+    "pays": "pay",
+    "paid": "pay",
+    "wins": "win",
+    "bans": "ban",
+    "banned": "ban",
+    "gpus": "gpu",
+    "cpus": "cpu",
+    "ipos": "ipo",
+    "bn": "billion",
+    "mn": "million",
+    "tn": "trillion",
+}
+_ENTITY_EXTRA_TOKENS: dict[str, frozenset[str]] = {
+    "Nvidia": frozenset({"nvda"}),
+    "Amazon": frozenset({"amzn", "aws"}),
+    "Alphabet / Google": frozenset({"googl", "goog", "deepmind"}),
+    "Microsoft": frozenset({"msft"}),
+    "AMD": frozenset({"advanced", "micro", "device"}),
+    "Intel": frozenset({"intc"}),
+    "Micron": frozenset({"mu"}),
+    "SK Hynix": frozenset({"hynix"}),
+    "SanDisk": frozenset({"sndk"}),
+    "Western Digital": frozenset({"wdc"}),
+    "TSMC": frozenset({"tsm", "taiwan", "semiconductor"}),
+    "Broadcom": frozenset({"avgo"}),
+    "Alibaba": frozenset({"baba"}),
+    "Michael Burry": frozenset({"scion"}),
+    "Fed Rate": frozenset({"federal", "reserve", "fomc"}),
+}
+
+
+def _normalize_publisher(source: str) -> str:
+    cleaned = " ".join((source or "").replace("’", "'").replace("‘", "'").strip().casefold().split())
+    if cleaned.startswith("www."):
+        cleaned = cleaned[4:]
+    for suffix in (".com", ".co.uk", ".org", ".net"):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)]
+            break
+    if cleaned.startswith("the "):
+        cleaned = cleaned[4:]
+    return cleaned.strip()
+
+
+def _publisher_tier(source: str) -> int:
+    name = _normalize_publisher(source)
+    if not name:
+        return 1
+    if (
+        name in AGGREGATOR_PUBLISHERS
+        or name.startswith(AGGREGATOR_PUBLISHER_PREFIXES)
+        or name.endswith(".yahoo")
+        or " via yahoo" in name
+        or " via msn" in name
+    ):
+        return 2
+    if name in TIER1_PUBLISHERS or name.startswith(TIER1_PUBLISHER_PREFIXES):
+        return 0
+    return 1
+
+
+def _normalize_story_token(token: str) -> str:
+    canonical = _TOKEN_CANONICAL.get(token)
+    if canonical is not None:
+        return canonical
+    if len(token) > 5 and token.endswith("ies") and token != "series":
+        return token[:-3] + "y"
+    if len(token) > 4 and token.endswith("s") and not token.endswith(("ss", "us", "is", "ies")):
+        return token[:-1]
+    return token
+
+
+def _story_tokens(entity: str, title: str) -> frozenset[str]:
+    entity_text = (entity or "").replace("’", "'").replace("‘", "'").casefold()
+    excluded = set(_STORY_STOPWORDS)
+    for raw in _STORY_TOKEN_RE.findall(entity_text):
+        excluded.add(raw)
+        excluded.add(_normalize_story_token(raw))
+    for extra in _ENTITY_EXTRA_TOKENS.get(entity, ()):
+        excluded.add(extra)
+        excluded.add(_normalize_story_token(extra))
+    title_text = (title or "").replace("’", "'").replace("‘", "'").casefold()
+    tokens = set()
+    for raw in _STORY_TOKEN_RE.findall(title_text):
+        if raw in excluded:
+            continue
+        normalized = _normalize_story_token(raw)
+        if len(normalized) >= 2 and normalized not in excluded:
+            tokens.add(normalized)
+    return frozenset(tokens)
+
+
+def _uses_story_dedup(alert: Alert) -> bool:
+    return alert.category not in {"EARNINGS REMINDER", "TEST"}
 
 
 def utc_now() -> datetime:
@@ -111,6 +409,7 @@ def _candidate_alerts(candidates: list[Candidate], settings: Settings, now: date
     ordered = sorted(eligible, key=lambda item: (
         not item.verified,
         SOURCE_RANK.get(item.kind, 5),
+        _publisher_tier(item.source),
         -item.published_at.timestamp(),
         item.source,
         item.url,
@@ -153,14 +452,20 @@ def deliver(
     prioritized = sorted(alerts, key=_alert_priority_key)
     if dry_run:
         local_keys = set()
+        local_stories: dict[str, list[frozenset[str]]] = {}
         entity_counts: dict[str, int] = {}
         for alert in prioritized:
             if not local_keys.isdisjoint(alert.keys):
                 continue
             if entity_counts.get(alert.entity, 0) >= _entity_run_cap(alert.entity):
                 continue
+            tokens = _story_tokens(alert.entity, alert.title) if _uses_story_dedup(alert) else frozenset()
+            if tokens and any(tokens_similar(tokens, prior) for prior in local_stories.get(alert.entity, ())):
+                continue
             print(f"{_ntfy_title(alert)} | {_ntfy_body(alert)}")
             local_keys.update(alert.keys)
+            if len(tokens) >= SIMILAR_MIN_SHARED:
+                local_stories.setdefault(alert.entity, []).append(tokens)
             entity_counts[alert.entity] = entity_counts.get(alert.entity, 0) + 1
         return 0, 0
 
@@ -170,12 +475,23 @@ def deliver(
     # during the same run. The next run may retry clearly rejected attempts.
     unavailable = set()
     entity_counts: dict[str, int] = {}
+    sent_stories: dict[tuple[str, str], list[frozenset[str]]] = {}
     with AlertState(settings.state_path) as state:
         for alert in prioritized:
             if entity_counts.get(alert.entity, 0) >= _entity_run_cap(alert.entity):
                 continue
-            channels = tuple(channel for channel in notifier.channels(alert)
-                             if channel not in unavailable and not state.seen(channel, alert.keys, now))
+            tokens = _story_tokens(alert.entity, alert.title) if _uses_story_dedup(alert) else frozenset()
+            channels = tuple(
+                channel for channel in notifier.channels(alert)
+                if channel not in unavailable
+                and not state.seen(channel, alert.keys, now)
+                and not (
+                    tokens and (
+                        any(tokens_similar(tokens, prior) for prior in sent_stories.get((channel, alert.entity), ()))
+                        or state.seen_similar(channel, alert.entity, tokens, now)
+                    )
+                )
+            )
             if not channels:
                 continue
             if importance is not None and alert.category != "EARNINGS REMINDER" and not importance.allows(alert):
@@ -201,6 +517,9 @@ def deliver(
                         LOG.error("%s delivery failed: %s", channel, error)
                 else:
                     state.complete(claim)
+                    if len(tokens) >= SIMILAR_MIN_SHARED:
+                        state.record_story(channel, alert.entity, tokens, now)
+                        sent_stories.setdefault((channel, alert.entity), []).append(tokens)
                     delivered += 1
                     alert_accepted = True
                     LOG.info("%s accepted %s for %s.", channel, alert.category, alert.entity)

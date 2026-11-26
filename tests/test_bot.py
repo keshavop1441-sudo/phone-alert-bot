@@ -6,16 +6,26 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
 import re
+import sqlite3
 import tempfile
 from threading import Thread
 import unittest
 from unittest.mock import Mock, patch
 
-from bot import check_telegram, deliver, find_chat_ids, reminder_alerts, run_once
+from bot import (
+    _candidate_alerts,
+    _publisher_tier,
+    _story_tokens,
+    check_telegram,
+    deliver,
+    find_chat_ids,
+    reminder_alerts,
+    run_once,
+)
 from config import Settings
 from models import Alert, Candidate, EarningsEvent
 from notifier import DeliveryDeferred, DeliveryError
-from state import AlertState
+from state import AlertState, tokens_similar
 
 
 NOW = datetime(2026, 11, 24, 12, tzinfo=timezone.utc)
@@ -383,7 +393,23 @@ class BotTests(unittest.TestCase):
         text = workflow_path.read_text(encoding="utf-8")
 
         self.assertIn("cron: '7,27,47 12-23 * * *'", text)
-        self.assertIn("cron: '17 0-11 * * *'", text)
+        self.assertIn("cron: '13,43 0-11 * * *'", text)
+        self.assertNotIn("cron: '17 0-11 * * *'", text)
+
+        for job_name in ("check", "hosted_dry_run", "hosted_poll"):
+            job_match = re.search(
+                rf"(?ms)^  {re.escape(job_name)}:\n(.*?)(?=^  [a-z_]+:\n|\Z)",
+                text,
+            )
+            self.assertIsNotNone(job_match, f"Missing job {job_name}")
+            job_block = job_match.group(1)
+            self.assertIn("uses: actions/setup-python@", job_block, f"Missing setup-python in {job_name}")
+            self.assertIn("cache: 'pip'", job_block, f"Missing pip cache in {job_name}")
+            self.assertIn(
+                "cache-dependency-path: requirements.txt",
+                job_block,
+                f"Missing cache-dependency-path in {job_name}",
+            )
 
         def job_if_expr(job_name: str) -> str:
             match = re.search(
@@ -569,3 +595,275 @@ class BotTests(unittest.TestCase):
                 schedule_enabled="true",
             )
         )
+
+    def test_publisher_tier_ranking_tiers(self):
+        for source in (
+            "Reuters",
+            "Reuters.com",
+            "Bloomberg",
+            "Bloomberg.com",
+            "The Wall Street Journal",
+            "WSJ",
+            "Financial Times",
+            "FT",
+            "CNBC",
+            "The New York Times",
+            "NYT",
+            "The Information",
+            "TechCrunch",
+            "The Verge",
+            "Ars Technica",
+            "Nikkei Asia",
+            "South China Morning Post",
+            "SCMP",
+            "Associated Press",
+            "AP News",
+            "The Washington Post",
+            "Barron's",
+            "Barron\u2019s",
+            "WIRED",
+            "SemiAnalysis",
+        ):
+            with self.subTest(tier0=source):
+                self.assertEqual(_publisher_tier(source), 0)
+
+        for source in ("Fruitnet", "Local Silicon Daily", ""):
+            with self.subTest(tier1=source):
+                self.assertEqual(_publisher_tier(source), 1)
+
+        for source in (
+            "Yahoo Finance",
+            "Yahoo! Finance",
+            "MSN",
+            "AOL",
+            "MarketWatch",
+            "Google News: AI",
+            "Reuters via Yahoo Finance",
+        ):
+            with self.subTest(tier2=source):
+                self.assertEqual(_publisher_tier(source), 2)
+
+    def test_tier1_publisher_beats_obscure_blog_and_aggregator_even_when_older(self):
+        fruitnet = Candidate(
+            title="Trump announces new tariffs on semiconductor imports",
+            url="https://fruitnet.example/trump-tariffs",
+            source="Fruitnet",
+            kind="news",
+            published_at=NOW - timedelta(minutes=1),
+            verified=False,
+        )
+        yahoo = Candidate(
+            title="Trump announces sweeping new tariffs on chip imports",
+            url="https://yahoo.example/trump-tariffs",
+            source="Yahoo Finance",
+            kind="news",
+            published_at=NOW - timedelta(seconds=30),
+            verified=False,
+        )
+        reuters = Candidate(
+            title="Trump announces new tariffs on foreign chipmakers",
+            url="https://reuters.example/trump-tariffs",
+            source="Reuters",
+            kind="news",
+            published_at=NOW - timedelta(minutes=3),
+            verified=False,
+        )
+        alerts = _candidate_alerts([fruitnet, yahoo, reuters], self.settings, NOW)
+        self.assertEqual([alert.source for alert in alerts], ["Reuters", "Fruitnet", "Yahoo Finance"])
+
+        # End-to-end delivery picks Reuters and deduplicates Fruitnet and Yahoo Finance.
+        output = StringIO()
+        with patch("bot.get_sources", return_value=[("gnews", lambda _now: [fruitnet, yahoo, reuters])]), redirect_stdout(output):
+            self.assertEqual(run_once(self.settings, dry_run=True, now=NOW), 0)
+        lines = output.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn(reuters.title, lines[0])
+
+        # Verified official feed still takes precedence over unverified Tier-1 news.
+        official = Candidate(
+            title="AMD acquires World Labs to expand spatial AI compute",
+            url="https://ir.amd.example/world-labs",
+            source="AMD Newsroom",
+            kind="news",
+            published_at=NOW - timedelta(minutes=8),
+            entity="AMD",
+            verified=True,
+        )
+        bloomberg = Candidate(
+            title="AMD acquires World Labs in $8.2 billion spatial AI deal",
+            url="https://bloomberg.example/amd-world-labs",
+            source="Bloomberg",
+            kind="news",
+            published_at=NOW - timedelta(minutes=1),
+            verified=False,
+        )
+        ranked = _candidate_alerts([bloomberg, official], self.settings, NOW)
+        self.assertEqual([alert.source for alert in ranked], ["AMD Newsroom", "Bloomberg"])
+
+    def test_cross_source_semantic_dedup_dry_run_and_persisted_across_runs(self):
+        a1 = Alert(
+            "AMD acquires World Labs",
+            "https://reuters.example/amd-world-labs",
+            "AMD",
+            "DEAL / M&A",
+            "HIGH",
+            "Reuters",
+            ("url:amd-1",),
+        )
+        a2 = Alert(
+            "AMD closes $8.2 billion acquisition of Fei-Fei Li's World Labs",
+            "https://bloomberg.example/amd-world-labs",
+            "AMD",
+            "DEAL / M&A",
+            "HIGH",
+            "Bloomberg",
+            ("url:amd-2",),
+        )
+        a3 = Alert(
+            "AMD completes World Labs acquisition in $8.2B deal",
+            "https://cnbc.example/amd-world-labs",
+            "AMD",
+            "DEAL / M&A",
+            "HIGH",
+            "CNBC",
+            ("url:amd-3",),
+        )
+        different = Alert(
+            "AMD unveils MI400 AI accelerator",
+            "https://reuters.example/amd-mi400",
+            "AMD",
+            "PRODUCT / CHIP",
+            "HIGH",
+            "Reuters",
+            ("url:amd-4",),
+        )
+        self.assertTrue(tokens_similar(_story_tokens("AMD", a1.title), _story_tokens("AMD", a2.title)))
+        self.assertFalse(tokens_similar(_story_tokens("AMD", a1.title), _story_tokens("AMD", different.title)))
+
+        # In-run dry_run deduplicates paraphrased outlets while preserving distinct company stories.
+        self.notifier.channels.return_value = ("ntfy",)
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(deliver([a1, a2, a3, different], self.settings, self.notifier, NOW, True), (0, 0))
+        lines = output.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn(a1.title, lines[0])
+        self.assertIn(different.title, lines[1])
+
+        # Persisted delivery: Run 1 sends a1 and suppresses in-run paraphrase a2.
+        self.assertEqual(deliver([a1, a2], self.settings, self.notifier, NOW, False), (1, 0))
+        self.notifier.send.assert_called_once_with("ntfy", a1)
+
+        # Run 2 (20 minutes later): a3 is suppressed via SQLite recent_stories, but different story delivers.
+        self.notifier.send.reset_mock()
+        later = NOW + timedelta(minutes=20)
+        self.assertEqual(deliver([a3, different], self.settings, self.notifier, later, False), (1, 0))
+        self.notifier.send.assert_called_once_with("ntfy", different)
+
+        # Channel isolation: telegram has not seen a3 yet so it still delivers.
+        self.notifier.send.reset_mock()
+        self.notifier.channels.return_value = ("telegram",)
+        self.assertEqual(deliver([a3], self.settings, self.notifier, later, False), (1, 0))
+        self.notifier.send.assert_called_once_with("telegram", a3)
+
+        # TTL expiration: after 36h, ntfy prunes expired story and allows a fresh story with overlapping tokens.
+        self.notifier.send.reset_mock()
+        self.notifier.channels.return_value = ("ntfy",)
+        after_ttl = NOW + timedelta(hours=36, minutes=1)
+        followup = Alert(
+            "AMD acquires World Labs robotics division",
+            "https://reuters.example/amd-world-labs-followup",
+            "AMD",
+            "DEAL / M&A",
+            "HIGH",
+            "Reuters",
+            ("url:amd-5",),
+        )
+        self.assertEqual(deliver([followup], self.settings, self.notifier, after_ttl, False), (1, 0))
+        self.notifier.send.assert_called_once_with("ntfy", followup)
+
+    def test_semantic_dedup_does_not_record_failed_delivery_or_suppress_earnings_reminders(self):
+        first = Alert(
+            "OpenAI acquires Orchestra Bio",
+            "https://openai.example/orchestra-bio",
+            "OpenAI",
+            "DEAL / M&A",
+            "HIGH",
+            "OpenAI News",
+            ("url:oa-1",),
+        )
+        paraphrase = Alert(
+            "OpenAI closes acquisition of biotech startup Orchestra Bio",
+            "https://techcrunch.example/orchestra-bio",
+            "OpenAI",
+            "DEAL / M&A",
+            "HIGH",
+            "TechCrunch",
+            ("url:oa-2",),
+        )
+        self.notifier.channels.return_value = ("ntfy",)
+        self.notifier.send.side_effect = [
+            DeliveryError("bad header", uncertain=False, per_alert=True),
+            None,
+        ]
+        with self.assertLogs("phone-alerts", level="ERROR"):
+            self.assertEqual(deliver([first, paraphrase], self.settings, self.notifier, NOW, False), (1, 1))
+        self.assertEqual(self.notifier.send.call_args_list[-1].args, ("ntfy", paraphrase))
+
+        # 24h earnings reminder must never suppress the 1h earnings reminder 23h later.
+        self.notifier.send.reset_mock()
+        self.notifier.send.side_effect = None
+        reminder_24h = Alert(
+            "Earnings release (FY27 Q3) in about 24h · 2026-11-25 21:00+00:00",
+            "https://ir.nvidia.example/earnings",
+            "Nvidia",
+            "EARNINGS REMINDER",
+            "HIGH",
+            "Issuer schedule",
+            ("reminder:NVDA:2026-11-25:24h",),
+        )
+        reminder_1h = Alert(
+            "Earnings release (FY27 Q3) in about 1h · 2026-11-25 21:00+00:00",
+            "https://ir.nvidia.example/earnings",
+            "Nvidia",
+            "EARNINGS REMINDER",
+            "HIGH",
+            "Issuer schedule",
+            ("reminder:NVDA:2026-11-25:1h",),
+        )
+        self.assertEqual(deliver([reminder_24h], self.settings, self.notifier, NOW, False), (1, 0))
+        self.assertEqual(
+            deliver([reminder_1h], self.settings, self.notifier, NOW + timedelta(hours=23), False),
+            (1, 0),
+        )
+
+    def test_recent_stories_backward_compatible_with_legacy_sqlite_db(self):
+        # Simulate a legacy DB that only has the original deliveries table.
+        legacy_db = sqlite3.connect(self.path)
+        legacy_db.execute("PRAGMA journal_mode=DELETE")
+        legacy_db.execute(
+            """
+            CREATE TABLE deliveries (
+                channel TEXT NOT NULL,
+                key_hash TEXT NOT NULL,
+                claim_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                PRIMARY KEY (channel, key_hash)
+            )
+            """
+        )
+        legacy_db.commit()
+        legacy_db.close()
+
+        tokens_a = _story_tokens("AMD", "AMD acquires World Labs")
+        tokens_b = _story_tokens("AMD", "AMD closes $8.2 billion acquisition of Fei-Fei Li's World Labs")
+        with AlertState(self.path) as state:
+            self.assertFalse(state.seen_similar("ntfy", "AMD", tokens_a, NOW))
+            state.record_story("ntfy", "AMD", tokens_a, NOW)
+            self.assertTrue(state.seen_similar("ntfy", "AMD", tokens_b, NOW + timedelta(hours=1)))
+            self.assertFalse(state.seen_similar("ntfy", "AMD", tokens_b, NOW + timedelta(hours=37)))
+            mode = state.db.execute("PRAGMA journal_mode").fetchone()[0]
+            integrity = state.db.execute("PRAGMA integrity_check").fetchone()
+        self.assertEqual(mode.lower(), "delete")
+        self.assertEqual(integrity, ("ok",))

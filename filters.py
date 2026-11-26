@@ -22,7 +22,10 @@ ENTITY_ALIASES = {
     "Alphabet / Google": (r"Alphabet", r"Google(?:\s+(?:DeepMind|AI Studio))?", r"DeepMind", r"(?-i:GOOGL?)"),
     "Microsoft": (r"Microsoft", r"(?-i:MSFT)"),
     "OpenAI": (r"OpenAI",),
-    "Anthropic": (r"Anthropic",),
+    "Anthropic": (
+        r"Anthropic",
+        r"Claude(?:\s+(?:Code|AI|Platform|Opus|Sonnet|Haiku|Fable|Mythos|\d+(?:\.\d+)*))",
+    ),
     "Thinking Machines Lab": (r"Thinking Machines(?:\s+Lab)?", r"Mira Murati"),
     "Meta": (r"Meta(?:\s+(?:AI|Platforms|Superintelligence Labs))?", r"(?-i:META)"),
     "xAI": (r"xAI",),
@@ -61,21 +64,60 @@ NOISE = re.compile(
     r"hands[- ]on|review:|benchmarks? leaked|"
     r"black friday|cyber monday|prime day|newegg|best buy|micro center|"
     r"below (?:its )?(?:launch|msrp|list) price|drops? to \$\d+|all[- ]time low|\d+%\s+off|on sale|"
+    r"\d+\s+[\w\s-]{0,20}stocks?\s+for|not\s+a\s+layoffs?|"
     r"what investors should (?:do|know)|here['’]?s what (?:investors|you need))\b",
     re.I,
 )
 LEADING_MARKET_MOVE = re.compile(
-    r"\b(?:stock|shares?)\s+(?:rise|fall|surge|jump|slip|plunge|gain|drop|climb|soar|"
-    r"sink|rall(?:y|ies)|recover|rebound|are up|trade)s?\b",
+    r"\b(?:stocks?|shares?)\s+(?:(?:rise|fall|surge|jump|slip|plunge|gain|drop|climb|soar|"
+    r"sink|tumble|slide|dip|rall(?:y|ies)|recover|rebound|trade)s?|are\s+(?:up|down)|mixed)\b",
     re.I,
 )
-LEADING_ISSUER = re.compile(r"^(?:(?:breaking(?:\s+news)?|exclusive|press release|update|updated|watch|video|live|just in|alert|news release)\s*[–—:\-|]\s*|\$)*", re.I)
+_WIRE_PREFIX_CORE = (
+    r"(?:(?:breaking(?:\s+news)?|exclusive|press release|news release|"
+    r"update(?:\s+\d+)?|updated|brief|rpt|corrected|watch|video|live|just in|alert)\s*[:–—\-|/]\s*|"
+    r"watch\s+(?=(?-i:[A-Z])))"
+)
+LEADING_ISSUER = re.compile(rf"^(?:{_WIRE_PREFIX_CORE}|\$)*", re.I)
 LEADING_ACTION = re.compile(
     r"\b(?:against|into|targets?|subpoenas?|charges?|accuses?|sues?|fines?|orders?|bans?|blocks?|restricts?|"
-    r"clears?|approves?|allows?|permits?|finds?|licenses?|awards?|backs?|invests?\s+(?:[^.]{0,35}\s+)?in|partners?\s+with)\s+(?:(?:the|both)\s+)?\$?$|"
-    r"\b(?:at|on|for|in the matter of)\s+\$?$",
+    r"clears?|approves?|allows?|permits?|finds?|licenses?|awards?|backs?|invests?\s+(?:[^.]{0,35}\s+)?in|partners?\s+with)\s+(?:(?:the|both)\s+)?\$?$",
     re.I,
 )
+LEADING_REGULATORY_ACTION = re.compile(r"\b(?:at|on|for|in the matter of)\s+\$?$", re.I)
+LOW_QUALITY_PUBLISHERS = frozenset({
+    "the motley fool",
+    "motley fool",
+    "zacks",
+    "zacks investment research",
+    "insider monkey",
+    "tipranks",
+    "simply wall st",
+    "marketbeat",
+    "24/7 wall st",
+    "investorplace",
+    "gurufocus",
+    "benzinga",
+    "seeking alpha",
+    "seekingalpha",
+    "barchart",
+    "tradingview",
+    "investing.com",
+    "stocknews",
+    "defense world",
+    "finbold",
+    "beincrypto",
+    "newscord",
+    "tikr.com",
+    "tikr",
+    "biggo finance",
+    "pluang",
+    "tmgm.com",
+    "tmgm",
+    "equiti.com",
+    "equiti",
+    "indexbox",
+})
 SPECULATIVE_EVENT = re.compile(
     r"\b(?:in talks(?: to)?|exploring|considering|weighing|mulls?|eyes?|eyeing|"
     r"reportedly|rumou?r(?:s|ed)?|could|may|might|leak(?:s|ed)?|set to\s+(?:unveil|launch|announce)\s+next\s+year)\b",
@@ -110,13 +152,13 @@ EARNINGS_REPORT = re.compile(
 EARNINGS_GUIDANCE = re.compile(
     r"\b(?:raises?|lifts?|boosts?|cuts?|lowers?|slashes?|withdraws?|issues?|updates?|"
     r"revises?|narrows?|widens?|reaffirms?|gives?)\b.{0,40}\b(?:guidance|outlook|forecast)\b|"
-    r"\b(?:guidance|outlook|forecast)\b.{0,32}\b(?:above|below|raised|cut|withdrawn)\b",
+    r"\b(?:guidance|outlook|forecast)\b.{0,32}\b(?:above|below|raised|cut|withdrawn|exceeds?|beats?|tops?|miss(?:es)?)\b",
     re.I,
 )
 EARNINGS_DATE_ONLY = re.compile(
     r"\b(?:(?:will|plans? to|set to|to) (?:report|announce|release|post|publish)|"
-    r"(?:sets?|announces?|confirms?) (?:the |its )?(?:earnings|reporting) date|"
-    r"conference call|earnings preview)\b",
+    r"(?:sets?|announces?|confirms?) (?:the |its )?(?:(?:quarterly|annual|fiscal|q[1-4])\s+)?(?:earnings(?:\s+release)?|reporting) date|"
+    r"earnings\s+release\s+date|conference call|earnings preview)\b",
     re.I,
 )
 NON_FINANCIAL_GUIDANCE = re.compile(r"\b(?:guidance|forecast)\s+(?:on|for)\s+(?:how|when|using|developers?|users?|policy|compliance|cybersecurity)\b", re.I)
@@ -124,32 +166,58 @@ PUBLIC_ISSUERS = frozenset(WATCHLIST.values())
 
 GOVERNANCE = (
     ("stock-split", r"\b(?:approv\w+|announc\w+|declare\w+|plan\w+|effect\w+|complet\w+)\b.{0,50}\b(?:stock|share) split\b|\b(?:stock|share) split\b.{0,30}\b(?:approv\w+|announc\w+|declare\w+)\b"),
-    ("buyback", r"\b(?:approv\w+|announc\w+|authoriz\w+|expand\w+|launch\w+|increase\w+|suspend\w+)\b.{0,85}\b(?:buyback|(?:share|stock) repurchase)(?:s| program| plan)?\b|\b(?:buyback|(?:share|stock) repurchase)\b.{0,28}\b(?:approved|authorized|announced|expanded)\b"),
+    ("buyback", r"\b(?:approv\w+|announc\w+|authoriz\w+|expand\w+|launch\w+|increase\w+|suspend\w+|plan\w*)\b.{0,85}\b(?:buyback|(?:share|stock) repurchase)(?:s| program| plan)?\b|\b(?:buyback|(?:share|stock) repurchase)\b.{0,28}\b(?:approved|authorized|announced|expanded|planned)\b"),
     ("dividend", r"\b(?:declares?|announces?|approves?|raises?|increases?|boosts?|cuts?|reduces?|suspends?|reinstates?|initiates?)\b.{0,55}\bdividends?\b|\bdividends?\b.{0,30}\b(?:declared|raised|cut|suspended|increased|reinstated)\b"),
-    ("executive-change", r"\b(?:appoints?|names?|elects?|promotes?|replaces?|ousts?|fires?|hires?|removes?|taps?|loses?)\b.{0,75}\b(?:ceo|cfo|coo|cto|president|executive|board member|director|chair(?:man|woman|person)?|chief [a-z ]{1,35} officer)\b|\b(?:ceo|cfo|coo|cto|president|executive|board member|director|chair(?:man|woman|person)?|chief [a-z ]{1,35} officer)\b.{0,55}\b(?:resigns?|retires?|steps? down|departs?|leaves?|is replaced|to leave|will leave)\b"),
+    ("executive-change", r"\b(?:appoints?|names?|elects?|promotes?|replaces?|ousts?|fires?|hires?|removes?|taps?|loses?|reinstates?|reinstated|rehires?|rehired)\b.{0,75}\b(?:ceo|cfo|coo|cto|president|executive|board member|director|chair(?:man|woman|person)?|chief [a-z ]{1,35} officer)\b|\b(?:ceo|cfo|coo|cto|president|executive|board member|director|chair(?:man|woman|person)?|chief [a-z ]{1,35} officer)\b.{0,55}\b(?:resigns?|retires?|steps? down|departs?|leaves?|is replaced|to leave|will leave)\b|\b(?:announc\w+|unveil\w+|nam\w+|appoint\w+)\b.{0,40}\bnew\s+leadership\b"),
     ("board", r"\bboard\b.{0,55}\b(?:appoints?|elects?|resigns?|votes? to|approves?|rejects?|expands?|forms? a (?:special|independent) committee)\b|\b(?:nominates?|adds?|appoints?|elects?)\b.{0,50}\b(?:to (?:its |the )?board|(?:new|independent) director)\b"),
 )
 
+_CURRENCY = r"(?<![A-Za-z])(?:(?:US|AU|CA|HK|S)?\$|€|£|(?:USD|EUR|GBP)\s+\$?)"
+_MONEY_AMOUNT = (
+    rf"(?:{_CURRENCY}\s*\d+(?:\.\d+)?\s*(?:billion|bn|b|million|mn|m|trillion|tn|t)\b|"
+    r"\b\d+(?:\.\d+)?\s*(?:billion|bn|million|mn|trillion|tn)\b)"
+)
+_MONEY_BILLION = (
+    rf"(?:{_CURRENCY}\s*\d+(?:\.\d+)?\s*(?:billion|bn|b|trillion|tn|t)\b|"
+    r"\b\d+(?:\.\d+)?\s*(?:billion|bn|trillion|tn)\b)"
+)
+
+FUNDING_IPO = re.compile(
+    r"\b(?:(?:has\s+)?fil(?:e|es|ed)\s+for\b.{0,25}\b(?:ipo|listing)|"
+    r"confidentially\s+fil(?:e|es|ed)\s+for\s+ipo|"
+    r"plans?\b.{0,25}\bipo|prepares?\s+for\b.{0,25}\bipo|"
+    r"launches?\b.{0,25}\bipo|scraps?\b.{0,25}\bipo|"
+    r"ipo\s+filing|goes?\s+public|initial\s+public\s+offering)\b",
+    re.I,
+)
 FUNDING = re.compile(
-    r"\b(?:raises?|raised|closes?|secures?|completes?|bags?|lands?)\b.{0,60}"
-    r"\b(?:\$\d+(?:\.\d+)?\s*(?:billion|b|million|m)\b|\d+(?:\.\d+)?\s*(?:billion|million)|"
-    r"series\s+[a-h]\b|seed round|funding round|funding)\b|"
-    r"\b(?:valued at|valuation (?:hits?|reaches?|tops?|jumps? to|rises? to|soars? to|of))\b.{0,35}"
-    r"\b(?:\$\d+(?:\.\d+)?\s*(?:billion|b|trillion|t)\b|\d+(?:\.\d+)?\s*(?:billion|trillion))\b|"
-    r"\b(?:files? for (?:an? )?ipo|confidentially files? for ipo|plans? (?:an? )?ipo|"
-    r"prepares? for (?:an? )?ipo|launches? (?:its )?ipo|ipo filing|goes? public|initial public offering)\b",
+    rf"\b(?:raises?|raised|closes?|secures?|completes?|bags?|lands?)\b.{{0,60}}"
+    rf"(?:{_MONEY_AMOUNT}|\b(?:series\s+[a-h]\b|seed round|funding round|funding)\b)|"
+    rf"\b(?:valued at|valuation (?:hits?|reaches?|tops?|jumps? to|rises? to|soars? to|of))\b.{{0,35}}"
+    rf"{_MONEY_BILLION}|"
+    r"\b(?:share\s+(?:sale|sales|placement)|convertible\s+bonds?)\b",
+    re.I,
+)
+DEAL_MA_ACQUISITION = re.compile(
+    r"\b(?:acquires?|acquired|acquiring|to\s+acquire|agrees?\s+to\s+(?:buy|acquire|purchase)|"
+    r"to\s+buy(?!\s+back\b)|to\s+purchase|purchases\b|purchased\b|"
+    r"merges?\s+with|merger\s+with|(?:completes?|closes?)\b.{0,45}\bacquisition\b|takeover\s+of)\b|"
+    r"(?<!best\s)\b(?:buys?|bought)\s+(?:[A-Z][\w&.-]+(?:\s+[A-Z][\w&.-]+){0,3})\s+"
+    rf"(?:for\s+{_CURRENCY}\s*\d|in\s+(?:a\s+)?{_CURRENCY}?\s*\d|startup|chipmaker|ai\s+firm)\b",
     re.I,
 )
 DEAL_MA = re.compile(
-    r"\b(?:acquires?|acquired|to acquire|agrees? to (?:buy|acquire)|"
-    r"merges? with|merger with|completes? acquisition of|closes? acquisition of|takeover of)\b|"
-    r"(?<!best\s)\b(?:buys?|bought)\s+(?:[A-Z][\w&.-]+(?:\s+[A-Z][\w&.-]+){0,3})\s+(?:for\s+\$|in\s+(?:a\s+)?\$?\d|startup|chipmaker|ai\s+firm)\b|"
-    r"\b(?:invests?|investing|to invest|commits?|inks?|signs?|wins?|secures?|strikes?|lands?|awards?|awarded|reaches?)\b.{0,70}"
-    r"\b(?:\$\d+(?:\.\d+)?\s*(?:billion|b|million|m)\b|\d+(?:\.\d+)?\s*billion|multi-?(?:year|billion)|"
-    r"(?:cloud|ai|chip|supply|foundry|defense|pentagon|government)\s+(?:deal|contract|agreement)|strategic partnership)\b|"
-    r"\b(?:partners? with|forms? (?:a )?(?:joint venture|partnership)|"
-    r"enters? (?:into )?(?:a )?(?:strategic )?(?:partnership|supply agreement|licensing deal)|"
-    r"signs? (?:a )?(?:multi-?year |multi-?billion )?(?:deal|contract|agreement|partnership))\b",
+    rf"{DEAL_MA_ACQUISITION.pattern}|"
+    rf"\b(?:invests?|investing|to\s+invest|commits?|inks?|signs?|wins?|secures?|strikes?|lands?|awards?|awarded)\b.{{0,70}}"
+    rf"(?:{_MONEY_AMOUNT}|\b(?:multi-?(?:year|billion)|"
+    r"(?:cloud|ai|chip|supply|foundry|defense|pentagon|government)\s+(?:deal|contract|agreement)|strategic\s+partnership)\b)|"
+    r"\breaches?\s+(?:a\s+|an\s+)?(?:(?:multi-?(?:year|billion)|strategic|licensing|supply|cloud|ai|chip)\s+)*(?:deal|agreement|settlement)\b|"
+    rf"\bexpands?\b.{{0,35}}\b(?:deal|contract|agreement|partnership)\b.{{0,35}}{_MONEY_AMOUNT}|"
+    r"\bsells?\b.{0,35}\bstake\b|"
+    r"\bcapital\s+investment\b|"
+    r"\b(?:partners?\s+with|forms?\s+(?:a\s+)?(?:joint\s+venture|partnership)|"
+    r"enters?\s+(?:into\s+)?(?:a\s+)?(?:strategic\s+)?(?:partnership|supply\s+agreement|licensing\s+deal)|"
+    r"signs?\s+(?:a\s+)?(?:multi-?year\s+|multi-?billion\s+)?(?:deal|contract|agreement|partnership))\b",
     re.I,
 )
 PRODUCT_CHIP_VERB = re.compile(
@@ -167,10 +235,9 @@ PRODUCT_CHIP_TERM = re.compile(
     re.I,
 )
 MAJOR_NEWS_CAPEX = re.compile(
-    r"\b(?:capex|capital expenditure|capital spending|data center investment)\b.{0,65}"
-    r"\b(?:\$\d+(?:\.\d+)?\s*(?:billion|b)\b|\d+(?:\.\d+)?\s*billion)\b|"
-    r"\b(?:to spend|commits?|invests?|plans? to invest|spending|boosts?|raises?)\b.{0,50}"
-    r"\b(?:\$\d+(?:\.\d+)?\s*(?:billion|b)\b|\d+(?:\.\d+)?\s*billion)\b.{0,50}"
+    rf"\b(?:capex|capital expenditure|capital spending|data center investment)\b.{{0,65}}{_MONEY_BILLION}|"
+    rf"\b(?:to spend|commits?|invests?|plans? to invest|spending|boosts?|raises?)\b.{{0,50}}"
+    rf"{_MONEY_BILLION}.{{0,50}}"
     r"\b(?:data centers?|ai infrastructure|capex|fabs?|chip plants?|factories|semiconductor plants?)\b",
     re.I,
 )
@@ -181,7 +248,9 @@ MAJOR_NEWS = re.compile(
     r"eliminat(?:es?|ing)\s+(?:\d[\d,]*|thousands of|hundreds of)\s+(?:jobs?|roles?)|job cuts?|workforce reduction|"
     r"restructuring plan|sued (?:by|for|over)|faces? (?:a )?(?:class[- ]action |major |patent )?lawsuit|"
     r"files? (?:a )?(?:patent |copyright |trade secret )?lawsuit against|ordered to pay|"
-    r"jury (?:orders?|awards?|finds?)|patent verdict|settles? (?:lawsuit|class action) for \$\d+)\b",
+    r"jury (?:orders?|awards?|finds?)|patent verdict|"
+    rf"settles?\b.{{0,25}}\b(?:lawsuit|class action)\s+for\s+{_CURRENCY}\s*\d+|"
+    r"pays?\b.{0,25}\bto\s+settle\b.{0,35}\blawsuits?)\b",
     re.I,
 )
 
@@ -190,13 +259,18 @@ AI_ENTITIES = frozenset({
     "DeepSeek", "Alibaba", "Moonshot AI", "Zhipu AI", "ByteDance",
     "Meta", "Microsoft", "Amazon", "Nvidia",
 })
+PURE_AI_LABS = frozenset({
+    "OpenAI", "Anthropic", "Thinking Machines Lab", "xAI",
+    "DeepSeek", "Moonshot AI", "Zhipu AI",
+})
 AI_EXPLICIT = re.compile(
-    r"\b(?:(?:reset(?:s|ting)?|refresh(?:es|ed)?|lift(?:s|ed)?|rais(?:es|ed)|increas(?:es|ed)|"
-    r"expand(?:s|ed)?|doubl(?:es|ed)|restor(?:es|ed)|replenish(?:es|ed)?|lower(?:s|ed)?|cut(?:s)?|chang(?:es|ed)|updat(?:es|ed))\b.{0,60}\b"
-    r"(?:quotas?|usage (?:limits?|caps?)|rate limits?|free[- ]tiers?)|"
-    r"(?:quotas?|usage (?:limits?|caps?)|rate limits?|free[- ]tiers?)\b.{0,50}\b"
-    r"(?:reset(?:s|ting)?|refresh(?:es|ed)?|replenish(?:es|ed)?|doubled|changes?|increase[ds]?|"
-    r"updat(?:es?|ed)|has expanded|will expand|now (?:free|available|higher|lower|includes)|"
+    r"\b(?:(?:reset(?:s|ting)?|refresh(?:es|ed|ing)?|lift(?:s|ed|ing)?|rais(?:es|ed|ing)|increas(?:es|ed|ing)|"
+    r"expand(?:s|ed|ing)?|doubl(?:es|ed|ing)|restor(?:es|ed|ing)|replenish(?:es|ed|ing)?|lower(?:s|ed|ing)?|"
+    r"cut(?:s|ting)?|chang(?:es|ed|ing)|updat(?:es|ed|ing))\b.{0,60}\b"
+    r"(?:quotas?|usage (?:limits?|caps?|allowances?)|plan['’]?s usage|rate limits?|free[- ]tiers?)|"
+    r"(?:quotas?|usage (?:limits?|caps?|allowances?)|plan['’]?s usage|rate limits?|free[- ]tiers?)\b.{0,50}\b"
+    r"(?:reset(?:s|ting)?|refresh(?:es|ed|ing)?|replenish(?:es|ed|ing)?|doubled|changes?|increase[ds]?|"
+    r"updat(?:es?|ed|ing)|has expanded|will expand|now (?:free|available|higher|lower|includes)|"
     r"raised|lowered|cut|rolling out))\b",
     re.I,
 )
@@ -204,16 +278,22 @@ AI_API_PRICE = re.compile(
     r"\b(?:api|inference|(?:input|output) token(?:s)?|billing|pricing)\b.{0,50}"
     r"\b(?:price|pricing|cost|cheaper|billing)\b.{0,45}"
     r"\b(?:cut|drop|lower|reduc|cheaper|increas|rais|hike|chang|updat|new|tier|introduc)\w*\b|"
-    r"\b(?:cuts?|lowers?|reduc\w+|drops?|cheaper|increas(?:es?|ed|ing)|rais(?:es?|ed|ing)|"
-    r"hikes?|chang(?:es?|ed|ing)|updat(?:es?|ed|ing))\b.{0,70}"
+    r"\b(?:cut(?:s|ting)?|lower(?:s|ed|ing)?|reduc\w+|drop(?:s|ped|ping)?|cheaper|increas(?:es?|ed|ing)|rais(?:es?|ed|ing)|"
+    r"hik(?:es?|ed|ing)|chang(?:es?|ed|ing)|updat(?:es?|ed|ing))\b.{0,70}"
     r"\b(?:api|inference|token|context|cache|batch)\s+(?:price|pricing|cost|billing)\w*\b|"
-    r"\b(?:api|token|billing)\s+(?:price|pricing|cost|billing)?\s*(?:update|change|cut|increase|reduction|hike)\b",
+    r"\b(?:api|token|billing)\s+(?:price|pricing|cost|billing)?\s*(?:update|change|cut|increase|reduction|hike)\b|"
+    r"\bbilling\s+(?:mistake|error|bug|issue|overcharge|refund)\b",
     re.I,
 )
+_GUARDED_LAUNCH = (
+    r"(?<!\bat )(?<!\bbefore )(?<!\bafter )(?<!\bsince )"
+    r"(?<!\bat the )(?<!\bbefore the )(?<!\bafter the )(?<!\bsince the )(?<!\bpreviously )launch"
+)
 AI_RELEASE = re.compile(
-    r"\b(?:launch(?:es|ed)?|releas(?:e|es|ed)|unveil(?:s|ed)?|introduc(?:e|es|ed|ing)|"
-    r"debut(?:s|ed)?|open[- ]sourc(?:e|es|ed)|drop(?:s|ped)?|now available|generally available|"
-    r"rolling out|shipping)\b",
+    rf"\b(?:{_GUARDED_LAUNCH}(?:es|ed)?|(?<!\bpreviously )releas(?:e(?!\s+notes\b)|es|ed)|"
+    r"(?<!\bpreviously )unveil(?:s|ed)?|(?<!\bpreviously )introduc(?:e|es|ed|ing)|"
+    r"debut(?:s|ed)?|(?<!\bpreviously )announc(?:e|es|ed)|(?<!\bpreviously )open[- ]sourc(?:e|es|ed)|"
+    r"drop(?:s|ped)?|now available|generally available|rolling out|shipping)\b",
     re.I,
 )
 AI_MODEL_TERMS = re.compile(
@@ -223,11 +303,17 @@ AI_MODEL_TERMS = re.compile(
     re.I,
 )
 MODEL_NAME = re.compile(
-    r"(?<!\w)(?:(?:gpt[- ](?:oss(?:[- ]\d+b)?|image[- ]?\d+(?:\.\d+)*|\d+(?:\.\d+)*)(?:[- ](?:mini|nano|pro|turbo))?)|"
-    r"(?:gemini|gemma|grok|llama|qwen|mistral|kimi|doubao|seedance|seedream|glm|deepseek|nemotron|inkling)[- ]?(?:v|r|k)?\d+(?:\.\d+)*(?:[- ](?:pro|flash|lite|turbo|thinking|preview|max|coder|mini))?|"
+    r"(?<!\w)(?:"
+    r"(?:gpt[- ](?:oss(?:[- ]\d+b)?|image[- ]?\d+(?:\.\d+)*|\d+(?:\.\d+)*)(?:[- ](?:mini|nano|pro|turbo|astra|sol|luna))?)|"
+    r"(?:(?:openai|gpt)[- ](?:astra|sol|luna)(?:[- ]\d+(?:\.\d+)*)?)|"
+    r"(?:gemini[- ]?(?:(?!(?:in|at|by|for|on|to|of|with|from|gets?|has|is|was|will|can|may|and|or|vs|api|cli|app)\b)[a-z]+[- ]?)?(?!20\d{2}\b)\d+(?:\.\d+)*(?:[- ](?:pro|flash|lite|ultra|nano|turbo|thinking|preview|max|coder|mini))?)|"
+    r"(?:gemini[- ](?:neon|hydrogen|carbon|argon)(?:[- ]?\d+(?:\.\d+)*)?)|"
+    r"(?:qwen(?:[- ](?:audio|vl|coder|omni|math|image))?[- ]?(?:v|r|k)?\d+(?:\.\d+)*(?:[- ](?:pro|flash|lite|turbo|thinking|preview|max|coder|mini))?)|"
+    r"(?:embeddinggemma|gemma|grok|llama|mistral|kimi|doubao|seedance|seedream|glm|deepseek|nemotron|inkling)[- ]?(?:v|r|k)?\d+(?:\.\d+)*(?:[- ](?:pro|flash|lite|turbo|thinking|preview|max|coder|mini))?|"
     r"(?:amazon[- ])?nova[- ]?(?:\d+(?:\.\d+)*|pro|lite|micro|premier|sonic|reel|omni)|"
-    r"(?:claude[- ](?:opus|sonnet|haiku)[- ]\d+(?:\.\d+)*|claude[- ]\d+(?:\.\d+)*[- ](?:opus|sonnet|haiku))|"
-    r"(?:openai[- ])?o[1-9](?:[- ](?:pro|mini))?)(?!\w|\.\d)",
+    r"(?:claude[- ](?:(?!(?:in|at|by|for|on|to|of|with|from|gets?|has|is|was|will|can|may|and|or|vs|ai|api|cli|app|version|model)\b)[a-z]+[- ])?(?!20\d{2}\b)\d+(?:\.\d+)*(?:[- ](?:opus|sonnet|haiku|fable|mythos))?)|"
+    r"(?:openai[- ])?o[1-9](?:[- ](?:pro|mini))?"
+    r")(?!\w|\.\d)",
     re.I,
 )
 AI_DERIVATIVE = re.compile(
@@ -245,20 +331,26 @@ SOCIAL_NOISE = re.compile(
 SOCIAL_RETROSPECTIVE = re.compile(
     r"\b(?:(?:it(?:'s|’s| has) been|been)\s+(?:\w+\s+){0,3}(?:days?|weeks?|months?|years?)\s+since\b|"
     r"since we (?:launched|released|introduced|shipped|unveiled|announced|open[- ]sourced)\b|"
-    r"(?:one|two|three|a|\d+)\s+(?:weeks?|months?|years?)\s+(?:ago|later)\b)",
+    r"(?:one|two|three|a\s+few|several|a|\d+)\s+(?:days?|weeks?|months?|years?)\s+(?:ago|later)\b|"
+    r"(?:before|after|since)\s+(?:the\s+)?launch\b)",
     re.I,
 )
 SOCIAL_RELEASE = re.compile(
-    r"\b(?:launch(?:es|ed|ing)?|releas(?:e|es|ed|ing)|unveil(?:s|ed|ing)?|introduc(?:e|es|ed|ing)|"
-    r"debut(?:s|ed|ing)?|open[- ]sourc(?:e|es|ed|ing)|drop(?:s|ped|ping)?|announc(?:e|es|ed|ing)|"
+    rf"\b(?:{_GUARDED_LAUNCH}(?:es|ed|ing)?|(?<!\bpreviously )releas(?:e(?!\s+notes\b)|es|ed|ing)|"
+    r"(?<!\bpreviously )unveil(?:s|ed|ing)?|(?<!\bpreviously )introduc(?:e|es|ed|ing)|"
+    r"debut(?:s|ed|ing)?|(?<!\bpreviously )open[- ]sourc(?:e|es|ed|ing)|drop(?:s|ped|ping)?|"
+    r"(?<!\bpreviously )announc(?:e|es|ed|ing)|"
     r"now available|generally available|available now|out now|now live|live now|"
-    r"rolling out|shipping|just shipped|today we(?:'re| are) (?:launching|releasing|introducing|announcing|shipping|open[- ]sourcing|bringing))\b",
+    r"rolling out|shipping|just shipped|just added|say hello to|"
+    r"new\b.{0,35}\b(?:is|are)\s+here|"
+    r"testing\b.{0,30}\b(?:offering|private inference)|"
+    r"today,?\s+we(?:'re|’re| are) (?:launching|releasing|introducing|announcing|shipping|open[- ]sourcing|bringing))\b",
     re.I,
 )
 SOCIAL_AI_PRODUCT = re.compile(
     r"\b(?:claude code|codex|gemini|ai studio|antigravity|mcp|model context protocol|"
-    r"tinker|inkling|chatgpt|claude|api|sdk|cli|agents?|agentic|computer use|"
-    r"deep research|canvas|artifacts?|voice mode|realtime|reasoning|thinking mode|"
+    r"tinker|inkling|chatgpt|claude|api|sdk|cli|agents?|agentic|computer use|private inference|"
+    r"deep research|canvas|artifacts?|voice mode|expressive voices?|realtime|reasoning|thinking mode|"
     r"context window|tool use|function calling|structured outputs?|batch api|"
     r"prompt caching|fine[- ]?tuning|evals?|sandbox|workspace|ide|extension|plugin|"
     r"model weights|open[- ]weights|checkpoints?|models?|platform|developer|"
@@ -304,11 +396,12 @@ MARKET_POST = re.compile(
 MACRO_NOISE = re.compile(
     r"\b(?:meme|late[- ]night|seth meyers|kiyosaki|stock market today|am markets|key items shaping|"
     r"morning call sheet|call sheet|what to watch|week ahead|day ahead)\b"
-    r"|\bvs\.?(?=\s)|\brule:",
+    r"|\bvs\.?(?=\s+(?![+-]?\d|expected\b|est(?:imate)?\.?\b|consensus\b|forecast\b|prior\b))|\brule:",
     re.I,
 )
 MACRO_PREVIEW_NOISE = re.compile(
     r"\b(?:morning call sheet|call sheet|what to watch|week ahead|day ahead|preview|ahead of|"
+    r"(?:huge|big)\s+week\s+for\s+(?:the\s+)?(?:stock\s+)?markets?|"
     r"expected to|economists?\s+(?:expect|forecast|predict|see)|consensus|wall street expects|"
     r"could\s+(?:show|rise|fall|cool|heat|cut|hike)|may\s+(?:show|rise|fall|cut|hike)|"
     r"will\s+(?:show|trigger)|poised to|set to\s+(?:release|report)|countdown to|"
@@ -349,12 +442,16 @@ BURRY_13F_OR_DISCLOSURE = re.compile(
     re.I,
 )
 BURRY_COMMENTARY_NOISE = re.compile(
-    r"\b(?:urgent message|eyes?\s+(?:a\s+)?(?:fresh\s+)?short|could\s+short|might\s+short|"
+    r"\b(?:urgent message|eyes?\s+(?:a\s+)?(?:fresh\s+)?short|(?:could|might|will|would)\s+short|plans?\s+to\s+short|"
     r"thinks?|believes?|predicts?|podcast|interview|newsletter|substack|cryptic|tweets?|tweeted)\b",
     re.I,
 )
+BURRY_SOCIAL_NOISE = re.compile(
+    r"\b(?:portfolio\s+review|substack|newsletter|featured\s+today|discussed\s+on\s+cnbc|portpourri|subscribe)\b",
+    re.I,
+)
 BURRY_SOCIAL_CALL = re.compile(
-    r"\b(?:short|shorts|shorting|puts?|13f|portfolio|crash|bubble|warns?|bets?|stakes?|"
+    r"\b(?:short|shorts|shorting|puts?|13f|crash|bubble|warns?|bets?|stakes?|"
     r"buys?|sells?|bearish|bullish|recession|overvalued|valuation|fed|rates?|inflation|tariffs?|earnings)\b",
     re.I,
 )
@@ -388,7 +485,7 @@ INFLATION_MENTION = re.compile(
     re.I,
 )
 INFLATION_DATA_PRINT = re.compile(
-    r"\b\d+(?:\.\d+)?%\b|"
+    r"\b\d+(?:\.\d+)?\s*(?:%(?!\w)|percent\b)|"
     r"\b(?:rises?|rose|falls?|fell|cools?|cooled|accelerates?|accelerated|slows?|slowed|"
     r"jumps?|jumped|drops?|dropped|ticks?\s+up|edges?\s+down|comes?\s+in\s+at|holds?\s+at|"
     r"unchanged\s+at|eases?|eased|surges?|surged)\b.{0,30}\b(?:below|above|beats?|misses?)\s+(?:expectations|estimates|forecasts)\b",
@@ -478,6 +575,19 @@ def _name(value: str) -> str:
     return ""
 
 
+def _is_low_quality_publisher(source: str) -> bool:
+    norm = " ".join(_clean(source).casefold().split()).strip(" .")
+    if not norm:
+        return False
+    base = norm.removesuffix(".com").strip(" .")
+    if norm in LOW_QUALITY_PUBLISHERS or base in LOW_QUALITY_PUBLISHERS:
+        return True
+    return any(
+        norm.startswith(f"{pub} ") or norm.startswith(f"{pub}.") or norm.startswith(f"{pub} -")
+        for pub in LOW_QUALITY_PUBLISHERS
+    )
+
+
 def _issuer(title: str, hinted_entity: str, classification: str) -> str:
     """Identify the issuer that performs or receives the action in a headline."""
     cleaned = LEADING_ISSUER.sub("", title)
@@ -494,6 +604,8 @@ def _issuer(title: str, hinted_entity: str, classification: str) -> str:
     if not prefix:
         return first_entity
     if classification in {"regulatory", "releases", "deal", "major_news"} and LEADING_ACTION.search(prefix + " "):
+        return first_entity if not NON_ISSUER_ACTION.search(prefix) else ""
+    if classification == "regulatory" and LEADING_REGULATORY_ACTION.search(prefix + " "):
         return first_entity if not NON_ISSUER_ACTION.search(prefix) else ""
     if classification == "regulatory" and not NON_ISSUER_ACTION.search(prefix):
         if re.search(r"\b(?:sec|doj|ftc|regulators?|commission|export controls?)\b", prefix, re.I) and index <= 76:
@@ -521,6 +633,93 @@ def _model_identity(text: str) -> str:
     return re.sub(r"[\s-]+", "", match.group(0).casefold())
 
 
+_DEAL_STOPWORDS = frozenset({
+    "the", "a", "an", "to", "for", "in", "of", "on", "at", "by", "as", "with", "into", "from", "over",
+    "after", "under", "and", "or", "its", "new", "more", "than", "billion", "million", "trillion",
+    "bn", "mn", "usd", "eur", "gbp", "us", "uk", "ai", "cloud", "chip", "chips", "data", "center",
+    "centers", "tech", "technology", "startup", "firm", "company", "unit", "group", "bet", "deal",
+    "contract", "agreement", "partnership", "acquisition", "acquires", "acquired", "acquiring",
+    "acquire", "buys", "bought", "buy", "purchases", "purchased", "purchase", "merges", "merger",
+    "closes", "completes", "signs", "inks", "wins", "secures", "strikes", "lands", "awards",
+    "awarded", "reaches", "invests", "investing", "invest", "investment", "capital", "commits",
+    "partners", "forms", "enters", "sells", "sold", "stake", "announces", "announced", "expands",
+    "multi", "year", "five", "ten", "strategic", "supply", "licensing", "joint", "venture",
+    "optimization", "driven", "next", "generation", "push", "video", "biotech", "chipmaker",
+    "semiconductor", "foundry", "defense", "government", "sovereign", "enterprise", "global",
+    "major", "massive", "exclusive", "breaking", "watch", "update", "settlement",
+})
+_DEAL_AFTER_VERB = re.compile(
+    r"\b(?i:acquires?|acquired|acquiring|to\s+acquire|to\s+buy|buys?|bought|to\s+purchase|"
+    r"purchases?|purchased|merges?\s+with|merger\s+with|partners?\s+with|takeover\s+of|acquisition\s+of)\s+"
+    r"(?:(?:[a-z][\w-]*\s+){0,3})?"
+    r"(?:(?P<owner>[A-Z][\w.-]+(?:\s+[A-Z][\w.-]+){0,2})['’]s\s+)?"
+    r"(?P<target>[A-Z][\w&.:-]+(?:\s+[A-Z][\w&.:-]+){0,2})"
+)
+_DEAL_BEFORE_NOUN = re.compile(
+    r"(?P<target>[A-Z][\w&.:-]+(?:\s+[A-Z][\w&.:-]+){0,3})\s+(?i:acquisition|merger|takeover|stake)\b"
+)
+_PROPER_PHRASE = re.compile(r"[A-Z][\w&.:-]+(?:\s+[A-Z][\w&.:-]+){0,2}")
+
+
+def _slugify_deal_target(phrase: str) -> str:
+    tokens = []
+    for raw in phrase.split():
+        cleaned = re.sub(r"['’]s$", "", raw)
+        slug = re.sub(r"[^a-z0-9]+", "-", cleaned.casefold()).strip("-")
+        if not slug or slug in _DEAL_STOPWORDS or slug.isdigit():
+            continue
+        if re.fullmatch(r"\d+(?:[bm]|bn|mn|tn)", slug):
+            continue
+        tokens.append(slug)
+    if not tokens:
+        return ""
+    result = "-".join(tokens[:3])
+    return result if len(result) >= 2 else ""
+
+
+def _deal_identity(title: str, entity: str) -> str:
+    cleaned = LEADING_ISSUER.sub("", title).strip()
+    pattern = ENTITY_PATTERNS.get(entity)
+    stripped = pattern.sub(" | ", cleaned) if pattern else cleaned
+
+    verb_match = _DEAL_AFTER_VERB.search(stripped)
+    if verb_match:
+        slug = _slugify_deal_target(verb_match.group("target"))
+        if slug:
+            return f"deal:{slug}"
+        if verb_match.group("owner"):
+            owner_slug = _slugify_deal_target(verb_match.group("owner"))
+            if owner_slug:
+                return f"deal:{owner_slug}"
+
+    noun_match = _DEAL_BEFORE_NOUN.search(stripped)
+    if noun_match:
+        slug = _slugify_deal_target(noun_match.group("target"))
+        if slug:
+            return f"deal:{slug}"
+
+    for phrase_match in _PROPER_PHRASE.finditer(stripped):
+        slug = _slugify_deal_target(phrase_match.group(0))
+        if slug:
+            return f"deal:{slug}"
+    return "deal"
+
+
+def _major_news_identity(text: str) -> str:
+    if re.search(r"\b(?:outage|breach|cyberattack|ransomware)\b", text, re.I):
+        return "outage"
+    if re.search(
+        r"\b(?:lays?\s+off|layoffs?|job\s+cuts?|workforce\s+reduction|restructuring\s+plan|"
+        r"(?:cuts?|eliminat(?:es?|ing))\s+(?:\d[\d,]*|\d+%|thousands of|hundreds of)\s+"
+        r"(?:jobs?|workers?|employees?|staff|roles?))\b",
+        text, re.I,
+    ):
+        return "layoffs"
+    if re.search(r"\b(?:lawsuit|lawsuits|sued|jury|verdict|ordered\s+to\s+pay|settle|settles?)\b", text, re.I):
+        return "lawsuit"
+    return "major-news"
+
+
 def _governance_identity(family: str, text: str) -> str:
     if family == "dividend":
         return "special-dividend" if re.search(r"\bspecial\b", text, re.I) else "ordinary-dividend"
@@ -536,6 +735,8 @@ def _governance_identity(family: str, text: str) -> str:
         ):
             if re.search(pattern, text, re.I):
                 return f"executive-change-{role}"
+        if re.search(r"\bnew\s+leadership\b", text, re.I):
+            return "executive-change-leadership"
         return ""
     if family == "buyback":
         return family
@@ -613,7 +814,7 @@ def _macro_or_voice_match(title: str, hinted_entity: str, verified: bool) -> tup
 
 
 def _news_match(title: str, hinted_entity: str, *, verified: bool = False) -> tuple[str, str, str, str] | None:
-    if NOISE.search(title):
+    if title.rstrip(" \"'”’").endswith("?") or NOISE.search(title):
         return None
 
     macro_match = _macro_or_voice_match(title, hinted_entity, verified)
@@ -625,7 +826,7 @@ def _news_match(title: str, hinted_entity: str, *, verified: bool = False) -> tu
 
     regulatory = _match(REGULATORY, title)
     if regulatory and (entity := _issuer(title, hinted_entity, "regulatory")):
-        return entity, "REGULATORY", "CRITICAL", ""
+        return entity, "REGULATORY", "CRITICAL", f"reg:{regulatory}"
 
     if not EARNINGS_DATE_ONLY.search(title):
         earnings_report = EARNINGS_REPORT.search(title)
@@ -643,20 +844,26 @@ def _news_match(title: str, hinted_entity: str, *, verified: bool = False) -> tu
     if governance and (entity := _issuer(title, hinted_entity, "governance")):
         return entity, "GOVERNANCE", "HIGH", _governance_identity(governance, title)
 
+    if not SPECULATIVE_EVENT.search(title) and FUNDING_IPO.search(title) and (entity := _issuer(title, hinted_entity, "deal")):
+        return entity, "FUNDING", "HIGH", "ipo"
+
     if entity := _issuer(title, hinted_entity, "releases"):
-        ai_result = _ai_match(entity, title)
+        ai_result = _ai_match(entity, title, verified=verified)
         if ai_result is not None:
             return ai_result
 
     if not SPECULATIVE_EVENT.search(title):
+        if DEAL_MA_ACQUISITION.search(title) and (entity := _issuer(title, hinted_entity, "deal")):
+            return entity, "DEAL / M&A", "HIGH", _deal_identity(title, entity)
+
         if FUNDING.search(title) and (entity := _issuer(title, hinted_entity, "deal")):
-            return entity, "FUNDING", "HIGH", ""
+            return entity, "FUNDING", "HIGH", "funding-round"
 
         if MAJOR_NEWS_CAPEX.search(title) and (entity := _issuer(title, hinted_entity, "major_news")):
-            return entity, "MAJOR NEWS", "HIGH", ""
+            return entity, "MAJOR NEWS", "HIGH", "capex"
 
         if DEAL_MA.search(title) and (entity := _issuer(title, hinted_entity, "deal")):
-            return entity, "DEAL / M&A", "HIGH", ""
+            return entity, "DEAL / M&A", "HIGH", _deal_identity(title, entity)
 
         if (
             not AI_DERIVATIVE.search(title)
@@ -667,37 +874,48 @@ def _news_match(title: str, hinted_entity: str, *, verified: bool = False) -> tu
             return entity, "PRODUCT / CHIP", "HIGH", ""
 
     if MAJOR_NEWS.search(title) and (entity := _issuer(title, hinted_entity, "major_news")):
-        return entity, "MAJOR NEWS", "HIGH", ""
+        return entity, "MAJOR NEWS", "HIGH", _major_news_identity(title)
 
     return None
 
 
-def _ai_match(entity: str, story: str) -> tuple[str, str, str, str] | None:
+def _ai_match(entity: str, story: str, *, verified: bool = False) -> tuple[str, str, str, str] | None:
+    if AI_API_PRICE.search(story):
+        return entity, "AI PRICING", "HIGH", "ai-pricing"
     if entity in AI_ENTITIES and AI_EXPLICIT.search(story):
         return entity, "AI ACCESS", "HIGH", ""
-    if AI_API_PRICE.search(story):
-        return entity, "AI PRICING", "HIGH", ""
     named_model = _model_identity(story)
-    if not AI_DERIVATIVE.search(story) and AI_RELEASE.search(story) and (named_model or AI_MODEL_TERMS.search(story)):
-        return entity, "AI RELEASE", "HIGH", f"model:{named_model}" if named_model else ""
+    if not AI_DERIVATIVE.search(story) and AI_RELEASE.search(story):
+        if named_model or AI_MODEL_TERMS.search(story):
+            return entity, "AI RELEASE", "HIGH", f"model:{named_model}" if named_model else ""
+        if verified and entity in AI_ENTITIES and (
+            SOCIAL_AI_PRODUCT.search(story)
+            or (
+                entity in PURE_AI_LABS
+                and not (FUNDING.search(story) or DEAL_MA.search(story) or MAJOR_NEWS_CAPEX.search(story))
+            )
+        ):
+            return entity, "AI RELEASE", "HIGH", ""
     return None
 
 
 def _social_ai_match(entity: str, story: str) -> tuple[str, str, str, str] | None:
     if SOCIAL_NOISE.search(story):
         return None
+    if AI_API_PRICE.search(story):
+        return entity, "AI PRICING", "HIGH", "ai-pricing"
     if entity in AI_ENTITIES and AI_EXPLICIT.search(story):
         return entity, "AI ACCESS", "HIGH", ""
-    if AI_API_PRICE.search(story):
-        return entity, "AI PRICING", "HIGH", ""
     if SOCIAL_OUTAGE.search(story):
         return entity, "AI OUTAGE", "HIGH", ""
-    if not SOCIAL_RETROSPECTIVE.search(story) and SOCIAL_RELEASE.search(story) and (
-        _model_identity(story) or AI_MODEL_TERMS.search(story) or SOCIAL_AI_PRODUCT.search(story)
-    ):
-        return entity, "AI RELEASE", "HIGH", ""
-    if SOCIAL_RESEARCH.search(story) and SOCIAL_RESEARCH_VERB.search(story):
-        return entity, "AI RESEARCH", "HIGH", ""
+    named_model = _model_identity(story)
+    if not SOCIAL_RETROSPECTIVE.search(story):
+        if SOCIAL_RELEASE.search(story) and (
+            named_model or AI_MODEL_TERMS.search(story) or SOCIAL_AI_PRODUCT.search(story)
+        ):
+            return entity, "AI RELEASE", "HIGH", f"model:{named_model}" if named_model else ""
+        if SOCIAL_RESEARCH.search(story) and SOCIAL_RESEARCH_VERB.search(story):
+            return entity, "AI RESEARCH", "HIGH", ""
     if _match(GOVERNANCE, story) or (SOCIAL_ORG.search(story) and SOCIAL_ORG_ROLE.search(story)):
         return entity, "GOVERNANCE", "HIGH", ""
     return None
@@ -728,6 +946,8 @@ def _classification(candidate: Candidate, title: str) -> tuple[str, str, str, st
     hinted_entity = _name(candidate.entity) if candidate.verified else ""
     match candidate.kind:
         case "news":
+            if not candidate.verified and _is_low_quality_publisher(candidate.source):
+                return None
             return _news_match(title, hinted_entity, verified=candidate.verified)
         case "filing":
             return _filing_match(candidate, title, hinted_entity)
@@ -760,7 +980,7 @@ def _classification(candidate: Candidate, title: str) -> tuple[str, str, str, st
                     return entity, "TRUMP POST", "CRITICAL", ""
                 return None
             if entity == "Michael Burry":
-                if BURRY_SOCIAL_CALL.search(story):
+                if not BURRY_SOCIAL_NOISE.search(story) and BURRY_SOCIAL_CALL.search(story):
                     urgency = "CRITICAL" if BURRY_CRITICAL.search(story) else "HIGH"
                     return entity, "MICHAEL BURRY", urgency, ""
                 return None
@@ -783,11 +1003,14 @@ def _classification(candidate: Candidate, title: str) -> tuple[str, str, str, st
     return None
 
 
-ONELINER_PREFIX = re.compile(
-    r"^(?:breaking(?:\s+news)?|exclusive|update|updated|watch|video|live|just in|alert|"
-    r"news release|press release)\s*[:–—\-|]\s*",
-    re.I,
+ONELINER_PREFIX = re.compile(rf"^{_WIRE_PREFIX_CORE}", re.I)
+ONELINER_THREAD = re.compile(r"^\d{1,2}/(?:\d{1,2})?(?=\s|$)\s*(?:[–—:\-|]\s*)?")
+ONELINER_CHATTER = re.compile(r"^(?:PSA|Thread|Quick update)\s*[,:–—\-!]\s*", re.I)
+ONELINER_LEADING_EMOJI = re.compile(
+    r"^(?:[\U0001F000-\U0001FAFF\u2600-\u27BF\u2300-\u23FF\u2B00-\u2BFF]"
+    r"[\ufe0e\ufe0f\u200d\U0001F3FB-\U0001F3FF]*\s*)+"
 )
+ONELINER_TRAILING_HASHTAGS = re.compile(r"(?:\s+#[A-Za-z0-9_]+)+\s*$")
 ONELINER_RAW_URL = re.compile(r"\b(?:https?://\S+|www\.\S+)", re.I)
 ONELINER_PIPE_OUTLET = re.compile(r"\s+\|\s+[^|]{1,45}$")
 ONELINER_DASH_OUTLET = re.compile(
@@ -807,11 +1030,20 @@ ONELINER_NON_OUTLET_WORDS = re.compile(
 def _format_oneliner(text: str, max_len: int = 200) -> str:
     cleaned = _clean(ONELINER_RAW_URL.sub("", text))
     while True:
-        stripped = ONELINER_PREFIX.sub("", cleaned).strip()
+        stripped = ONELINER_LEADING_EMOJI.sub("", cleaned).strip()
+        stripped = ONELINER_THREAD.sub("", stripped).strip()
+        stripped = ONELINER_CHATTER.sub("", stripped).strip()
+        stripped = ONELINER_PREFIX.sub("", stripped).strip()
         if stripped == cleaned:
             break
         cleaned = stripped
-    for _ in range(2):
+    for _ in range(3):
+        hashtag_match = ONELINER_TRAILING_HASHTAGS.search(cleaned)
+        if hashtag_match:
+            candidate_text = cleaned[: hashtag_match.start()].strip()
+            if len(candidate_text) >= 12:
+                cleaned = candidate_text
+                continue
         pipe_match = ONELINER_PIPE_OUTLET.search(cleaned)
         if pipe_match and not ONELINER_DATE_OR_PERIOD.search(pipe_match.group(0)):
             candidate_text = cleaned[: pipe_match.start()].strip()
@@ -888,7 +1120,7 @@ def classify(
         keys.append(f"title:{_digest(f'{entity}|{_words(title)}')}")
     if candidate.external_id:
         keys.append(f"id:{_digest(f'{candidate.kind}|{candidate.external_id}')}")
-    if family and candidate.kind != "social":
+    if family:
         keys.append(f"event:{_digest(f'{entity}|{family}')}")
     if candidate.kind == "social" and candidate.summary:
         normalized_body = _words(_clean(candidate.summary))
