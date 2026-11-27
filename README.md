@@ -82,6 +82,14 @@ The built-in feeds also include official AI release notes and blogs, selected Gi
 
 Dedicated policy monitoring covers enacted or officially ordered restrictions on AI deployment, AI chip exports, and large data-center buildouts or grid access. Official OpenAI and Claude status APIs supply alerts for active major or critical incidents.
 
+### Independent hosted timer
+
+The optional Cloudflare Workers Free timer in `scheduler/` calls the existing private GitHub workflow. It checks recent runs before dispatching and has no public HTTP route. A repository-scoped GitHub token with Actions write access is supplied as the Worker secret `GITHUB_ACTIONS_TOKEN`.
+
+The Worker polls hourly and adds a half-hour poll from 14:00 to 19:59 UTC on weekdays. The maximum 31-day calendar has 882 timer slots. At the two-minute external job limit, they reserve 1,764 standard Linux minutes. Review total account usage if other private repositories also use Actions.
+
+After the Worker produces a successful hosted poll, set the repository variable `EXTERNAL_POLL_ENABLED=true` to skip GitHub's hosted cron jobs. Set the variable to `false` to resume native hosted scheduling.
+
 ### Earnings reminders
 
 The bot checks the Nvidia and Meta investor relations event feeds automatically and uses their calendar files to time earnings call reminders when a call is posted. Put an existing Finnhub API key after `FINNHUB_API_KEY=` to retrieve scheduled dates and market-session labels for more tickers. Before-open, after-close, and during-hours labels remain date-only entries for reminder purposes. The bot watches for results and guidance through headlines and relevant SEC filings. [Nvidia investor events](https://investor.nvidia.com/events-and-presentations/events-and-presentations/default.aspx) · [Meta investor events](https://investor.atmeta.com/investor-events/default.aspx) · [Finnhub earnings calendar](https://finnhub.io/docs/api/earnings-calendar)

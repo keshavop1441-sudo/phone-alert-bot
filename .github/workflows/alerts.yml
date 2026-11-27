@@ -1,4 +1,5 @@
 name: Phone alerts
+run-name: ${{ inputs.external_timer && 'Phone alerts (external timer)' || 'Phone alerts' }}
 
 on:
   schedule:
@@ -13,6 +14,10 @@ on:
         description: Test the code and public feeds without sending phone notifications
         type: boolean
         default: true
+      external_timer:
+        description: Use the external timer runtime limit
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -170,13 +175,13 @@ jobs:
   hosted_poll:
     if: >-
       vars.HOSTED_POLL_ENABLED == 'true' &&
-      (github.event_name == 'schedule' ||
+      ((github.event_name == 'schedule' && vars.EXTERNAL_POLL_ENABLED != 'true') ||
       (github.event_name == 'workflow_dispatch' &&
       !inputs.dry_run &&
       github.event.repository.private &&
       github.ref_name == github.event.repository.default_branch))
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: ${{ inputs.external_timer && 2 || 8 }}
     steps:
       - name: Check out alert bot
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -207,6 +212,7 @@ jobs:
         id: poll_sources
         env:
           ALERT_STATE_PATH: .alert-state/seen_alerts.sqlite3
+          POLL_TRIGGER: ${{ inputs.external_timer && 'external timer' || github.event_name }}
           NOTIFY_CHANNEL: ${{ vars.NOTIFY_CHANNEL }}
           NOTIFICATION_CHANNELS: ${{ vars.NOTIFICATION_CHANNELS || 'ntfy' }}
           SEND_SPACING_SECONDS: ${{ vars.SEND_SPACING_SECONDS }}
@@ -241,7 +247,7 @@ jobs:
           fi
           {
             printf '### Hosted poll\n\n'
-            printf -- '- GitHub trigger `%s`\n- SQLite at start %s\n\n' "$GITHUB_EVENT_NAME" "$state_at_start"
+            printf -- '- GitHub trigger `%s`\n- SQLite at start %s\n\n' "$POLL_TRIGGER" "$state_at_start"
           } >> "$GITHUB_STEP_SUMMARY"
           python bot.py --once
 
