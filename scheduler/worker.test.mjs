@@ -75,6 +75,6 @@ test("the timer is private and reserves two minutes per slot under the free ceil
   const config = JSON.parse(readFileSync(new URL("./wrangler.jsonc", import.meta.url), "utf8"));
   assert.equal(config.workers_dev, false);
   assert.equal(config.preview_urls, false);
-  assert.deepEqual(config.triggers.crons, ["11 * * * *", "41 14-19 * * 1-5"]);
+  assert.deepEqual(config.triggers.crons, ["11 * * * *", "41 14-19 * * MON-FRI"]);
   assert.equal(2 * (31 * 24 + 23 * 6), 1764);
 });
