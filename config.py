@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parent
 CHANNELS = ("telegram", "ntfy", "whatsapp")
 DEFAULT_WHATSAPP_GRAPH_API_VERSION = "v27.0"
+MAJOR_NEWS_MAX_AGE_MINUTES = 24 * 60
 
 WATCHLIST = {
     "NVDA": "Nvidia",
@@ -29,12 +30,13 @@ WATCHLIST = {
     "TSM": "TSMC",
     "AVGO": "Broadcom",
     "BABA": "Alibaba",
+    "ANT": "Anthropic",
 }
 
 ENTITIES = tuple(dict.fromkeys((
     *WATCHLIST.values(), "OpenAI", "Anthropic", "Thinking Machines Lab", "xAI",
     "DeepSeek", "Moonshot AI", "Zhipu AI", "ByteDance",
-    "Jim Cramer", "Michael Burry", "Donald Trump", "US Inflation", "Fed Rate",
+    "Jim Cramer", "Michael Burry", "Donald Trump", "US Inflation", "Fed Rate", "AI Policy",
 )))
 
 DEFAULT_ENABLED_ENTITIES = (
@@ -61,6 +63,7 @@ DEFAULT_ENABLED_ENTITIES = (
     "Donald Trump",
     "US Inflation",
     "Fed Rate",
+    "AI Policy",
 )
 
 ENTITY_INPUT_ALIASES = {

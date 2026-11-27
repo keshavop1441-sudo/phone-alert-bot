@@ -14,11 +14,14 @@ def candidate(title, *, url="https://example.org/news/1", kind="news", source="F
 
 class RuleTests(unittest.TestCase):
     def test_one_liner_drops_technical_and_editorial_asides(self):
-        earnings = classify(candidate("NVIDIA Beats Earnings Expectations as Stock Tests 2022 Oversold Levels"))
+        self.assertIsNone(
+            classify(candidate("NVIDIA Beats Earnings Expectations as Stock Tests 2022 Oversold Levels"))
+        )
+        earnings = classify(candidate("NVIDIA Reports Q3 Earnings as Stock Tests 2022 Oversold Levels"))
         tariffs = classify(candidate("Trump announces new tariffs, undeterred by midterms defeat"))
         self.assertIsNotNone(earnings)
         self.assertIsNotNone(tariffs)
-        self.assertEqual(earnings.title, "NVIDIA Beats Earnings Expectations")
+        self.assertEqual(earnings.title, "NVIDIA Reports Q3 Earnings")
         self.assertEqual(tariffs.title, "Trump announces new tariffs")
 
     def test_ticker_alias_coverage(self):
@@ -305,6 +308,51 @@ class RuleTests(unittest.TestCase):
         ))
         self.assertTrue(any(key.startswith("event:") for key in set(first.keys) & set(sec.keys)))
         self.assertIsNone(classify(candidate(title, url="javascript:alert(1)")))
+
+    def test_broad_policy_actions_are_urgent_and_preserve_jurisdiction(self):
+        stories = (
+            ("First statewide moratorium on new hyperscale data centers launched by Governor Kathy Hochul", "ny-moratorium"),
+            ("Maine signs statewide moratorium on new data centers", "maine-moratorium"),
+            ("FERC orders all six regional grid operators to reform tariffs for data centers", "ferc-grid"),
+            ("Italy bans DeepSeek across the country", "italy-ai"),
+            ("Taiwan earthquake halts semiconductor production", "taiwan-chips"),
+        )
+        results = []
+        for title, suffix in stories:
+            with self.subTest(title=title):
+                alert = classify(candidate(title, url=f"https://example.org/{suffix}"))
+                self.assertIsNotNone(alert)
+                self.assertEqual((alert.entity, alert.category, alert.urgency), ("AI Policy", "AI POLICY", "CRITICAL"))
+                self.assertTrue(any(key.startswith("event:") for key in alert.keys))
+                results.append(alert)
+        self.assertTrue(set(results[0].keys).isdisjoint(results[1].keys))
+        repeated = classify(candidate("New York imposes moratorium on new hyperscale data centres",
+                                      url="https://example.org/other-wire"))
+        self.assertTrue(any(key.startswith("event:") and key in repeated.keys for key in results[0].keys))
+        self.assertIsNone(classify(candidate(stories[0][0]), allowed_entities={"Nvidia"}))
+
+    def test_concrete_major_supply_halt_keeps_the_report_attribution(self):
+        headline = "Nvidia halts server shipments to four Southeast Asian countries"
+        alert = classify(candidate(headline, source="Financial Times"))
+        self.assertEqual((alert.entity, alert.category, alert.urgency), ("Nvidia", "SUPPLY CHAIN", "CRITICAL"))
+        self.assertEqual(alert.title, f"{headline}, Financial Times reports")
+        self.assertIsNone(classify(candidate(headline, source="Unknown blog")))
+        self.assertIsNone(classify(candidate("Nvidia could halt server shipments to Southeast Asia", source="Reuters")))
+        attributed = classify(candidate(f"{headline}, FT reports", source="Reuters"))
+        self.assertEqual(attributed.title, f"{headline}, FT reports")
+
+    def test_policy_comments_proposals_and_local_zoning_do_not_alert(self):
+        titles = (
+            "Oregon governor endorses local moratoria on data centers",
+            "Oregon county board bans new data centers in countywide zoning decision",
+            "US Senate considers nationwide AI ban",
+            "India could suspend AI chatbots nationwide",
+            "Virginia blocks a planned data center",
+            "New trade war could be brewing after Trump announces proposed tariff hikes",
+        )
+        for title in titles:
+            with self.subTest(title=title):
+                self.assertIsNone(classify(candidate(title)))
 
     def test_allowed_entities_scopes_classification(self):
         allowed = frozenset({"Nvidia", "Amazon", "Zhipu AI", "Samsung"})

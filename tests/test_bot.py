@@ -5,6 +5,7 @@ from email.header import decode_header, make_header
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
+import os
 import re
 import sqlite3
 import tempfile
@@ -50,6 +51,40 @@ class BotTests(unittest.TestCase):
         self.settings = Settings(state_path=self.path)
         self.notifier = Mock()
         self.notifier.channels.return_value = ("telegram",)
+
+    def test_major_lookback_recovers_late_official_events_and_policy_without_old_commentary(self):
+        published = NOW - timedelta(hours=9)
+        release = Candidate(
+            "Fed holds at 3.75%–4.00% (0 bp change)", "https://www.federalreserve.gov/decision",
+            "Fed", "macro", published, entity="Fed Rate", external_id="fomc:2026-11-24", verified=True,
+        )
+        policy = Candidate(
+            "New York launches statewide moratorium on new hyperscale data centers",
+            "https://reuters.example/policy", "Reuters", "news", published,
+        )
+        market_call = Candidate(
+            "Jim Cramer says buy Nvidia on a pullback",
+            "https://reuters.example/call", "Reuters", "news", published,
+        )
+        expired = replace(release, published_at=NOW - timedelta(hours=25), external_id="fomc:2026-11-23")
+        rumor = replace(policy, title="New York considers data center moratorium", url="https://reuters.example/rumor")
+        alerts = _candidate_alerts([market_call, policy, expired, release, rumor], self.settings, NOW)
+        self.assertEqual([alert.category for alert in alerts], ["FED RATE", "AI POLICY"])
+
+    def test_poll_summary_distinguishes_accepted_and_duplicate_alerts(self):
+        summary = self.path.parent / "summary.md"
+        settings = replace(self.settings, notification_channels=("ntfy",))
+        self.notifier.channels.return_value = ("ntfy",)
+        with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
+            with patch("bot.get_sources", return_value=[("test", lambda _now: [STORY])]):
+                with patch("bot.Notifier", return_value=self.notifier):
+                    self.assertEqual(run_once(settings, now=NOW), 0)
+                    self.assertEqual(run_once(settings, now=NOW + timedelta(minutes=20)), 0)
+        report = summary.read_text(encoding="utf-8")
+        self.assertIn("Provider accepted: 1", report)
+        self.assertIn("Duplicate alerts: 1", report)
+        self.assertNotIn(STORY.url, report)
+        self.assertNotIn(STORY.title, report)
 
     def test_restart_deduplicates_transport_attempts(self):
         self.assertEqual(deliver([ALERT], self.settings, self.notifier, NOW, False), (1, 0))

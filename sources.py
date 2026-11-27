@@ -19,7 +19,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import feedparser
 import requests
 
-from config import SOCIAL_ACCOUNTS, WATCHLIST, Settings
+from config import MAJOR_NEWS_MAX_AGE_MINUTES, SOCIAL_ACCOUNTS, WATCHLIST, Settings
+from macro import macro_candidates
 from models import Candidate, EarningsEvent
 
 LOG = logging.getLogger(__name__)
@@ -29,7 +30,7 @@ Source = tuple[str, Callable[[datetime], list[Candidate | EarningsEvent]]]
 SEC_CIKS = {
     1045810: "NVDA", 1018724: "AMZN", 1652044: "GOOGL", 789019: "MSFT", 1326801: "META",
     2488: "AMD", 50863: "INTC", 723125: "MU", 2023554: "SNDK",
-    106040: "WDC", 1046179: "TSM", 1730168: "AVGO", 1577552: "BABA",
+    106040: "WDC", 1046179: "TSM", 1730168: "AVGO", 1577552: "BABA", 2130357: "ANT",
 }
 CURRENT_FILINGS = "https://www.sec.gov/cgi-bin/browse-edgar"
 REGULATOR_FEEDS = (
@@ -56,10 +57,21 @@ OFFICIAL_FEEDS = (
     ("Micron Press Releases", "https://investors.micron.com/rss/pressrelease.aspx", "Micron"),
     ("SK Hynix Newsroom", "https://news.skhynix.com/feed/", "SK Hynix"),
     ("Samsung Newsroom", "https://news.samsung.com/global/feed", "Samsung"),
-    ("Federal Reserve Monetary Policy", "https://www.federalreserve.gov/feeds/press_monetary.xml", "Fed Rate"),
-    ("BLS Consumer Price Index", "https://www.bls.gov/feed/cpi.rss", "US Inflation"),
     ("OpenAI gpt-oss Releases", "https://github.com/openai/gpt-oss/releases.atom", "OpenAI"),
     ("DeepSeek-V3 Releases", "https://github.com/deepseek-ai/DeepSeek-V3/releases.atom", "DeepSeek"),
+)
+OFFICIAL_MACRO_FEEDS = (
+    ("Federal Reserve Monetary Policy", "https://www.federalreserve.gov/feeds/press_monetary.xml", "Fed Rate"),
+    ("BLS Consumer Price Index", "https://www.bls.gov/feed/cpi.rss", "US Inflation"),
+    ("BEA Personal Income and Outlays", "https://apps.bea.gov/rss/rss.xml", "US Inflation"),
+)
+OFFICIAL_MACRO_HOSTS = frozenset({
+    "www.federalreserve.gov", "federalreserve.gov", "www.bls.gov", "bls.gov",
+    "www.bea.gov", "bea.gov", "apps.bea.gov",
+})
+STATUS_FEEDS = (
+    ("OpenAI Status", "https://status.openai.com/api/v2/incidents.json", "OpenAI"),
+    ("Claude Status", "https://status.claude.com/api/v2/incidents.json", "Anthropic"),
 )
 OFFICIAL_MIRROR_FEEDS = (
     ("Anthropic News", "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_news.xml", "Anthropic"),
@@ -119,12 +131,13 @@ NEWS_TRIGGER_TERMS = (
     'acquires OR acquisition OR merger OR "billion" OR partnership OR contract OR deal OR '
     'invests OR investment OR funding OR valuation OR IPO OR '
     'earnings OR guidance OR buyback OR dividend OR CEO OR '
-    'layoffs OR outage OR lawsuit OR tariff OR sanctions OR "export controls" OR antitrust'
+    'layoffs OR outage OR disruption OR breach OR ransomware OR lawsuit OR '
+    'tariff OR sanctions OR "export controls" OR antitrust'
 )
 CHIP_INFRA_TRIGGER_TERMS = (
     'Blackwell OR Rubin OR HBM OR HBM4 OR foundry OR 2nm OR 18A OR "data center" OR '
     '"AI chip" OR GPU OR TPU OR Trainium OR MI350 OR MI400 OR NAND OR DRAM OR '
-    '"mass production" OR capex OR "export controls" OR "chip ban"'
+    '"mass production" OR capex OR "export controls" OR "chip ban" OR "halts shipments" OR "server shipments"'
 )
 AI_PRODUCT_TRIGGER_TERMS = (
     'launches OR unveils OR introduces OR releases OR "new model" OR "model release" OR '
@@ -193,7 +206,17 @@ BURRY_TRIGGER_TERMS = '13F OR "Form 13F" OR short OR shorts OR shorting OR puts 
 TRUMP_TRIGGER_TERMS = 'tariff OR tariffs OR sanctions OR "export controls" OR "chip ban" OR "trade deal" OR "trade war" OR semiconductor OR chips OR "Federal Reserve" OR Powell OR Fed'
 INFLATION_TRIGGER_TERMS = 'rises OR rose OR falls OR fell OR cools OR accelerates OR "comes in" OR percent OR YoY OR MoM OR BLS OR BEA OR report'
 FED_TRIGGER_TERMS = '"rate cut" OR "rate hike" OR "cuts rates" OR "raises rates" OR "holds rates" OR "keeps rates" OR "basis points" OR bps OR "FOMC statement" OR "FOMC decision" OR "FOMC minutes" OR "Powell says" OR "Powell warns" OR "dot plot"'
+AI_POLICY_QUERY = (
+    '"artificial intelligence" OR "AI models" OR "AI chatbots" OR "data centers" OR "data centres" OR '
+    '"AI chips" OR "AI accelerators" OR "advanced computing chips" OR "semiconductor supply"'
+)
+AI_POLICY_TRIGGER_TERMS = (
+    'moratorium OR "executive order" OR "nationwide ban" OR bans OR "signed into law" OR '
+    '"export controls" OR "new restrictions" OR "license requirements" OR embargo OR '
+    '"grid connection" OR "large load" OR "halts production"'
+)
 MACRO_AND_VOICE_NEWS_GROUPS = (
+    ("AI Policy", "AI Policy", AI_POLICY_QUERY, AI_POLICY_TRIGGER_TERMS),
     ("Jim Cramer", "Jim Cramer", '"Jim Cramer"', CRAMER_TRIGGER_TERMS),
     ("Michael Burry", "Michael Burry", '"Michael Burry" OR "Scion Asset Management"', BURRY_TRIGGER_TERMS),
     ("Donald Trump", "Donald Trump", '"Donald Trump" OR "Trump"', TRUMP_TRIGGER_TERMS),
@@ -407,6 +430,53 @@ def fetch_official_rss(_now: datetime, *, name: str, url: str, entity: str,
                        timeout: float, verified: bool = True) -> list[Candidate]:
     response = _get(url, timeout)
     return _rss_candidates(response, name, entity=entity, verified=verified)
+
+
+def fetch_official_macro(
+    now: datetime, *, name: str, url: str, entity: str, timeout: float, max_age_minutes: int,
+) -> list[Candidate]:
+    records = fetch_official_rss(now, name=name, url=url, entity=entity, timeout=timeout)
+
+    def load_text(release_url: str) -> str:
+        parsed = urlsplit(release_url)
+        if parsed.scheme != "https" or parsed.hostname not in OFFICIAL_MACRO_HOSTS or parsed.username is not None:
+            raise ValueError("Macro release did not link to a supported public agency")
+        response = _get(release_url, min(timeout, 5))
+        if response.url and urlsplit(response.url).hostname not in OFFICIAL_MACRO_HOSTS:
+            raise ValueError("Macro release redirected outside the supported public agencies")
+        return _plain(response.content.decode("utf-8", errors="replace"))
+
+    return macro_candidates(records, now, max_age_minutes=max_age_minutes, load_text=load_text)
+
+
+def fetch_major_incidents(now: datetime, *, name: str, url: str, entity: str, timeout: float) -> list[Candidate]:
+    payload = _get(url, min(timeout, 5)).json()
+    incidents = payload.get("incidents") if isinstance(payload, dict) else None
+    if not isinstance(incidents, list):
+        raise ValueError("Status response did not contain incidents")
+    origin = urlsplit(url)
+    items = []
+    for incident in incidents[:25]:
+        if not isinstance(incident, dict):
+            continue
+        impact = incident.get("impact")
+        if impact not in ("major", "critical") or incident.get("status") not in ("investigating", "identified", "monitoring"):
+            continue
+        identity = incident.get("id")
+        title = incident.get("name")
+        published = _iso_datetime(incident.get("created_at"))
+        if (
+            not isinstance(identity, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", identity)
+            or not isinstance(title, str) or not title.strip()
+            or published is None or published > now + timedelta(minutes=5)
+        ):
+            continue
+        items.append(Candidate(
+            title=_plain(title), url=f"https://{origin.hostname}/incidents/{identity}", source=name,
+            kind="status", entity=entity, verified=True, published_at=published, summary=impact,
+            external_id=f"{origin.hostname}:{identity}",
+        ))
+    return items
 
 
 def _gnews_get(timeout: float, params: dict) -> requests.Response:
@@ -941,6 +1011,19 @@ def get_sources(settings: Settings) -> list[Source]:
         for name, url, entity in OFFICIAL_FEEDS
         if entity in enabled
     ]
+    sources.extend(
+        (
+            name, partial(fetch_official_macro, name=name, url=url, entity=entity,
+                          timeout=timeout, max_age_minutes=max(settings.news_max_age_minutes, MAJOR_NEWS_MAX_AGE_MINUTES)),
+        )
+        for name, url, entity in OFFICIAL_MACRO_FEEDS
+        if entity in enabled
+    )
+    sources.extend(
+        (name, partial(fetch_major_incidents, name=name, url=url, entity=entity, timeout=timeout))
+        for name, url, entity in STATUS_FEEDS
+        if entity in enabled
+    )
     sources.extend(
         (name, partial(fetch_official_rss, name=name, url=url, entity=entity, timeout=timeout, verified=False))
         for name, url, entity in OFFICIAL_MIRROR_FEEDS

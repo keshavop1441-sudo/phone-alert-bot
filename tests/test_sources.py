@@ -24,6 +24,7 @@ from sources import (
     NEWS_GROUP_QUERIES,
     NEWS_TRIGGER_TERMS,
     OFFICIAL_FEEDS,
+    OFFICIAL_MACRO_FEEDS,
     OFFICIAL_MIRROR_FEEDS,
     SOCIAL_NEWS_GROUPS,
     fetch_earnings_schedule,
@@ -32,6 +33,7 @@ from sources import (
     fetch_google_news_social,
     fetch_hugging_face,
     fetch_issuer_calls,
+    fetch_major_incidents,
     fetch_official_rss,
     fetch_rss_bridge,
     fetch_sec_atom,
@@ -319,6 +321,7 @@ class SourceTests(unittest.TestCase):
             "Hugging Face: zai-org", "SEC Submissions: AMZN",
             "Google News: Jim Cramer", "Google News: Michael Burry",
             "Google News: Donald Trump", "Google News: US Inflation", "Google News: Fed Rate",
+            "Google News: AI Policy", "BEA Personal Income and Outlays", "OpenAI Status", "Claude Status",
             "X: Google DeepMind & AI Studio", "X: Google AI Leaders",
             "X: OpenAI",
             "X: Thinking Machines Lab", "X: Anthropic & Claude Code",
@@ -330,6 +333,7 @@ class SourceTests(unittest.TestCase):
         self.assertNotIn("X: OpenAI Official & Execs", names)
         self.assertNotIn("X: OpenAI Product & Research", names)
         self.assertNotIn("Qwen3 Releases", names)
+        self.assertIn("SEC Submissions: ANT", names)
         self.assertNotIn("SEC Submissions: WDC", names)
         self.assertNotIn("SEC Submissions: TSM", names)
         self.assertNotIn("SEC Submissions: AVGO", names)
@@ -337,7 +341,8 @@ class SourceTests(unittest.TestCase):
     def test_config_thinking_machines_handles_defaults_and_ntfy_channel(self):
         self.assertIn("Thinking Machines Lab", ENTITIES)
         self.assertIn("Thinking Machines Lab", DEFAULT_ENABLED_ENTITIES)
-        self.assertEqual(len(DEFAULT_ENABLED_ENTITIES), 23)
+        self.assertIn("AI Policy", DEFAULT_ENABLED_ENTITIES)
+        self.assertEqual(len(DEFAULT_ENABLED_ENTITIES), 24)
         for alias in ("thinking machines", "thinking machines lab", "thinking mind", "thinkymachines", "mira murati"):
             self.assertEqual(ENTITY_INPUT_ALIASES[alias], "Thinking Machines Lab")
         self.assertEqual(Settings().news_max_age_minutes, 360)
@@ -380,6 +385,29 @@ class SourceTests(unittest.TestCase):
             with self.assertRaises(ConfigurationError):
                 Settings.from_env(mode="run", dry_run=True)
 
+    def test_status_filters_minor_resolved_and_future_incidents(self):
+        first = {
+            "id": "broad-service-incident",
+            "name": "Widespread errors across Claude Code and the Claude API",
+            "created_at": NOW.isoformat(),
+            "status": "identified",
+            "impact": "major",
+            "shortlink": "https://unused.example/shortlink",
+        }
+        rows = [
+            first,
+            {**first, "id": "small", "impact": "minor"},
+            {**first, "id": "closed", "status": "resolved"},
+            {**first, "id": "future", "created_at": (NOW + timedelta(hours=1)).isoformat()},
+        ]
+        url = "https://status.claude.com/api/v2/incidents.json"
+        with patch("sources._get", return_value=json_response({"incidents": rows})) as get:
+            alert, = fetch_major_incidents(NOW, name="Claude Status", url=url, entity="Anthropic", timeout=10)
+        get.assert_called_once_with(url, 5)
+        self.assertEqual((alert.kind, alert.entity, alert.summary), ("status", "Anthropic", "major"))
+        self.assertTrue(alert.verified)
+        self.assertEqual(alert.url, "https://status.claude.com/incidents/broad-service-incident")
+
     def test_mirror_feeds_are_unverified_while_official_feeds_are_verified(self):
         xml = rss(f"""<item><title>Anthropic launches Claude Sonnet 5</title>
             <link>https://www.anthropic.com/news/claude-5</link><pubDate>{PUBDATE}</pubDate></item>""")
@@ -389,7 +417,7 @@ class SourceTests(unittest.TestCase):
         self.assertTrue(official.verified)
         self.assertFalse(mirror.verified)
         self.assertEqual(len(OFFICIAL_MIRROR_FEEDS), 3)
-        self.assertGreaterEqual(len(OFFICIAL_FEEDS), 22)
+        self.assertGreaterEqual(len(OFFICIAL_FEEDS) + len(OFFICIAL_MACRO_FEEDS), 22)
         self.assertNotIn("Qwen3 Releases", {name for name, _, _ in OFFICIAL_FEEDS})
 
     def test_google_news_social_filters_replies_retweets_and_retries_429(self):
@@ -601,7 +629,7 @@ class SourceTests(unittest.TestCase):
             for entity, _ in entries
         }
         for company in DEFAULT_ENABLED_ENTITIES:
-            if company not in {"Jim Cramer", "Michael Burry", "Donald Trump", "US Inflation", "Fed Rate"}:
+            if company not in {"Jim Cramer", "Michael Burry", "Donald Trump", "US Inflation", "Fed Rate", "AI Policy"}:
                 self.assertIn(company, covered_companies)
         self.assertEqual(len(COMPANY_CATALYST_NEWS_GROUPS), 5)
 

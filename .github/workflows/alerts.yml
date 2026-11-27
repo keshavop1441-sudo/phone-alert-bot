@@ -4,7 +4,7 @@ on:
   schedule:
     # Peak US market / AI release hours (12:00-23:59 UTC): every 20 minutes; overnight: every 30 minutes.
     # Offset from :00 to avoid GitHub Actions top-of-hour schedule contention.
-    # 60 runs/day (~1,800 runs/month) stays within GitHub Free's 2,000 Linux min/month ($0 hard cap).
+    # 60 runs/day costs up to 1,860 minutes in a 31-day month when each job bills one minute.
     - cron: '7,27,47 12-23 * * *'
     - cron: '13,43 0-11 * * *'
   workflow_dispatch:
@@ -194,14 +194,19 @@ jobs:
         run: python -m pip install -r requirements.txt
 
       - name: Restore deduplication state
-        uses: actions/cache/restore@v4
+        id: restore_state
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1'
         with:
           path: .alert-state
           key: phone-alert-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: phone-alert-state-
 
       - name: Poll sources and send matching notifications
+        id: poll_sources
         env:
+          ALERT_STATE_PATH: .alert-state/seen_alerts.sqlite3
           NOTIFY_CHANNEL: ${{ vars.NOTIFY_CHANNEL }}
           NOTIFICATION_CHANNELS: ${{ vars.NOTIFICATION_CHANNELS || 'ntfy' }}
           SEND_SPACING_SECONDS: ${{ vars.SEND_SPACING_SECONDS }}
@@ -228,24 +233,102 @@ jobs:
           set -euo pipefail
           umask 077
           mkdir -p .alert-state
-          ALERT_STATE_PATH=".alert-state/seen_alerts.sqlite3" python bot.py --once
+          if [[ -f "$ALERT_STATE_PATH" ]]; then
+            state_at_start="restored from cache"
+          else
+            state_at_start="no prior database restored"
+            echo "::notice::Starting without a cached deduplication database."
+          fi
+          {
+            printf '### Hosted poll\n\n'
+            printf -- '- GitHub trigger `%s`\n- SQLite at start %s\n\n' "$GITHUB_EVENT_NAME" "$state_at_start"
+          } >> "$GITHUB_STEP_SUMMARY"
+          python bot.py --once
 
-      - name: Verify deduplication state
+      - name: Recover and verify deduplication state
         id: verify_state
-        if: always()
+        if: ${{ !cancelled() && (steps.poll_sources.outcome == 'success' || steps.poll_sources.outcome == 'failure') }}
+        env:
+          POLL_OUTCOME: ${{ steps.poll_sources.outcome }}
         shell: bash
         run: |
           set -euo pipefail
-          rm -f .alert-state/seen_alerts.sqlite3-journal .alert-state/seen_alerts.sqlite3-wal .alert-state/seen_alerts.sqlite3-shm
-          if [ -f .alert-state/seen_alerts.sqlite3 ] && python -c "import sqlite3, sys; con = sqlite3.connect('.alert-state/seen_alerts.sqlite3'); res = con.execute('PRAGMA integrity_check').fetchone(); con.close(); sys.exit(0 if res == ('ok',) else 1)"; then
-            echo "valid=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "valid=false" >> "$GITHUB_OUTPUT"
-          fi
+          umask 077
+          python - <<'PY'
+          import os
+          import sqlite3
+          from contextlib import closing
+          from pathlib import Path
+
+          path = Path(".alert-state/seen_alerts.sqlite3")
+          status = "missing"
+          if path.is_file():
+              try:
+                  uri = path.resolve().as_uri() + "?mode=rw"
+                  with closing(sqlite3.connect(uri, uri=True)) as database:
+                      # Opening read/write lets SQLite roll back a hot journal first.
+                      intact = database.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+                      deliveries_table = database.execute(
+                          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'deliveries'"
+                      ).fetchone()
+                      if intact and deliveries_table == ("deliveries",):
+                          journal_mode = database.execute("PRAGMA journal_mode=DELETE").fetchone()
+                          if journal_mode == ("delete",):
+                              status = "verified"
+                  if status != "verified":
+                      status = "invalid"
+              except sqlite3.Error:
+                  status = "invalid"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"status={status}", file=output)
+          if status == "invalid":
+              print("::error::SQLite deduplication state failed recovery or verification. The previous cache was retained.")
+              raise SystemExit(1)
+          if status == "missing" and os.environ["POLL_OUTCOME"] == "success":
+              print("::error::The live poll reported success without producing a deduplication database.")
+              raise SystemExit(1)
+          PY
 
       - name: Save deduplication state
-        if: always() && steps.verify_state.outputs.valid == 'true'
-        uses: actions/cache/save@v4
+        id: save_state
+        if: ${{ !cancelled() && steps.verify_state.outputs.status == 'verified' }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .alert-state
           key: phone-alert-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Confirm the saved state is available
+        id: confirm_state_cache
+        if: ${{ !cancelled() && steps.save_state.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .alert-state
+          key: phone-alert-state-${{ github.run_id }}-${{ github.run_attempt }}
+          lookup-only: true
+
+      - name: Summarize hosted poll and cache
+        if: ${{ !cancelled() }}
+        env:
+          RESTORE_OUTCOME: ${{ steps.restore_state.outcome }}
+          POLL_OUTCOME: ${{ steps.poll_sources.outcome }}
+          STATE_STATUS: ${{ steps.verify_state.outputs.status }}
+          CACHE_HIT: ${{ steps.confirm_state_cache.outputs.cache-hit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cache_status="not attempted"
+          if [[ "$CACHE_HIT" == true ]]; then
+            cache_status="verified available for the next poll"
+          elif [[ "$STATE_STATUS" == verified ]]; then
+            cache_status="save unconfirmed"
+            echo "::warning::The new deduplication cache could not be confirmed. The next poll may restore older state."
+          fi
+          {
+            printf '### State continuity\n\n'
+            printf -- '- Restore step `%s`\n' "${RESTORE_OUTCOME:-skipped}"
+            printf -- '- Poll step `%s`\n' "${POLL_OUTCOME:-skipped}"
+            printf -- '- SQLite state after poll `%s`\n' "${STATE_STATUS:-unchecked}"
+            printf -- '- Cache for the next poll %s\n' "$cache_status"
+          } >> "$GITHUB_STEP_SUMMARY"

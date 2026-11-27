@@ -178,6 +178,20 @@ class NotifierTests(unittest.TestCase):
                     self.notifier.send("ntfy", ALERT)
                 self.assertFalse(exc.exception.uncertain)
 
+    @patch("notifier.time", return_value=100000)
+    def test_hosted_ntfy_cap_respects_provider_limit_and_lower_override(self, _now):
+        for host, configured, expected in (
+            ("ntfy.sh", 300, 250), ("ntfy.sh", 125, 125), ("ntfy.example", 300, 300),
+        ):
+            with self.subTest(host=host, configured=configured):
+                target = f"https://{host}/topic"
+                notifier = Notifier(replace(self.settings, ntfy_url=target, max_sends_per_24h=configured))
+                state = Mock()
+                notifier._reserve_ntfy_attempt(state, target)
+                state.reserve_ntfy_attempt.assert_called_once_with(
+                    target, 100000, self.settings.send_spacing_seconds, expected,
+                )
+
     @patch("notifier.time")
     @patch("notifier.sleep")
     @patch("notifier.requests.post")

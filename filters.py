@@ -128,6 +128,103 @@ SPECULATIVE_EVENT = re.compile(
     r"reportedly|rumou?r(?:s|ed)?|could|may|might|leak(?:s|ed)?|set to\s+(?:unveil|launch|announce)\s+next\s+year)\b",
     re.I,
 )
+POLICY_JURISDICTION = re.compile(
+    r"\b(?:(?-i:U\.?S\.?A?)\b|United States|Washington state|Washington|Trump(?: administration)?|"
+    r"BIS|Bureau of Industry and Security|U\.?S\.? Commerce(?: Department)?|(?:Department of )?Commerce|"
+    r"FERC|Federal Energy Regulatory Commission|(?-i:EU)|European (?:Union|Commission)|"
+    r"U\.?K\.?\b|United Kingdom|Britain|China|Beijing|Japan|South Korea|Taiwan|India|"
+    r"Canada|Australia|France|Germany|Italy|Italian|Garante|Spain|Netherlands|Singapore|Brazil|"
+    r"New York|(?:Governor |Gov\. )?Kathy Hochul|Maine|Oregon|Virginia|Texas|"
+    r"California|Colorado|Illinois|New Jersey|Massachusetts|Pennsylvania|Arizona|Ohio|"
+    r"Georgia|North Carolina|South Carolina|Florida|Utah|Indiana|Wisconsin|Michigan|Minnesota|"
+    r"Iowa|Nebraska|Nevada|New Mexico|Tennessee|Louisiana|Oklahoma|Kansas|Kentucky|Maryland|"
+    r"Connecticut|New Hampshire|Vermont|Rhode Island|Delaware|Alaska|Hawaii|Idaho|Montana|"
+    r"Wyoming|North Dakota|South Dakota|Alabama|Arkansas|Mississippi|Missouri|West Virginia)\b",
+    re.I,
+)
+POLICY_REGIONS = {
+    "u s": "us", "usa": "us", "u s a": "us", "united states": "us", "trump": "us",
+    "trump administration": "us", "washington": "us",
+    "bis": "us", "bureau of industry and security": "us", "commerce": "us",
+    "department of commerce": "us", "u s commerce": "us", "u s commerce department": "us",
+    "ferc": "us", "federal energy regulatory commission": "us",
+    "european union": "eu", "european commission": "eu", "united kingdom": "uk", "britain": "uk",
+    "u k": "uk", "italian": "italy", "garante": "italy", "beijing": "china",
+    "kathy hochul": "new york", "governor kathy hochul": "new york", "gov kathy hochul": "new york",
+}
+POLICY_NOT_ACTION = re.compile(
+    r"\b(?:propos(?:e[ds]?|al|ing)|draft|seeks?|considers?|weighs?|mulls?|floats?|calls? for|"
+    r"urges?|endorses?|supports?|urging|advocates?|lobbies?|vows?|"
+    r"plans? (?:for|to)|threatens?|push(?:es)? for|could|may|might|reportedly|rumou?r\w*|"
+    r"city council|county board|zoning board|planning commission|(?:city|town|county|borough|village) of|"
+    r"citywide|countywide|township|new york city|"
+    r"local (?:council|zoning|ordinance)|single (?:site|project)|"
+    r"(?:house|senate|committee) (?:passes?|votes?|approves?)|"
+    r"(?:government|official|state|school|work) (?:devices?|employees?|staff|schools?|accounts?)|"
+    r"public (?:schools?|employees?)|(?:state|federal) workers?|minors?|under[- ]\d{2})\b",
+    re.I,
+)
+POLICY_TARGETS = (
+    ("chip-exports", re.compile(
+        r"\b(?:chip[- ]related export controls?|"
+        r"(?:ai (?:chips?|accelerators?)|advanced computing (?:chips?|items)|chip|semiconductor)"
+        r" (?:exports?|export controls?|export embargo)|"
+        r"(?:exports?|export controls?|export licen[cs]es?|embargo)\b[^.!?]{0,50}"
+        r"\b(?:ai (?:chips?|accelerators?)|advanced computing (?:chips?|items)|chips?|semiconductors?))\b", re.I,
+    )),
+    ("ai-training", re.compile(r"\b(?:training (?:frontier |advanced |general-purpose )?ai models|ai model training)\b", re.I)),
+    ("ai-service", re.compile(
+        r"\b(?:artificial intelligence|generative ai|ai (?:chatbots?|models?|systems?|services?|tools?)|"
+        r"chatgpt|openai|deepseek|claude|gemini|(?:frontier )?ai (?:act|diffusion rule)|"
+        r"ai(?=\s+(?:outright|entirely|nationwide|across the country)|$))\b",
+        re.I,
+    )),
+    ("data-centers", re.compile(r"\b(?:data cent(?:er|re)s?|hyperscale (?:computing|facilities))\b", re.I)),
+)
+_POLICY_MEASURE = r"(?:bans?|moratorium|moratoria|freeze|prohibition|embargo|export controls?|export licensing|restrictions?|rules?|ai act)"
+POLICY_ACTIONS = (
+    ("lift", re.compile(rf"\b(?:lifts?|rescinds?|repeals?|overturns?|veto(?:es|ed)?)\b.{{0,60}}\b{_POLICY_MEASURE}\b", re.I)),
+    ("extend", re.compile(rf"\b(?:extends?|renews?)\b.{{0,60}}\b{_POLICY_MEASURE}\b", re.I)),
+    ("ban", re.compile(
+        r"\b(?:bans|banned|blocks|blocked|halts|halted|freezes|froze|pauses|paused|suspends|suspended|"
+        r"prohibits?|prohibited)\b|"
+        r"\b(?:adopts?|announces?|declares?|enacts?|imposes?|launch(?:es|ed)|orders?|signs?|issues?|establishes?)\b"
+        r"[^.!?]{0,78}\b(?:bans?|moratorium|moratoria|freeze|prohibition|embargo)\b|"
+        r"\b(?:bans?|moratorium|moratoria|freeze|prohibition|embargo)\b[^.!?]{0,55}"
+        r"\b(?:takes? effect|enters? into force|signed into law|goes into effect|launched|imposed|enacted)\b",
+        re.I,
+    )),
+    ("rule", re.compile(
+        r"\b(?:adopts?|enacts?|expands?|finali[sz]es?|imposes?|issues?|publishes?|requires?|sets?|tightens?|"
+        r"mandates?|strengthens?|orders?)\b[^.!?]{0,115}"
+        r"\b(?:export controls?|licen[cs](?:es?|ing)(?: requirements?)?|licen[cs]e requirements?|"
+        r"binding rules?|grid connections?|grid interconnection|interconnection rules?|tariffs?|"
+        r"large[- ]load rules?|ai act|nationwide rules?|statewide rules?|restrictions?)\b|"
+        r"\b(?:ai act|binding rules?|export controls?)\b[^.!?]{0,25}"
+        r"\b(?:enters? into force|takes? effect|goes into effect)\b|"
+        r"\bsigns?\b[^.!?]{0,70}\b(?:into law|executive order)\b",
+        re.I,
+    )),
+)
+POLICY_BROAD_SCOPE = re.compile(
+    r"\b(?:nationwide|countrywide|statewide|outright|across (?:the country|the state|all six (?:regional )?grids)|"
+    r"all (?:new |regional )?(?:data cent(?:er|re)s|grid operators)|"
+    r"all six (?:regional )?grid operators|[2-9]\d*\s*(?:GW|gigawatts))\b",
+    re.I,
+)
+POLICY_SINGLE_PROJECT = re.compile(
+    r"\b(?:a (?:new |planned |proposed )?data cent(?:er|re)|"
+    r"one data cent(?:er|re)|a single (?:project|facility)|(?:zoning|permit) for one project)\b",
+    re.I,
+)
+POLICY_ASIDE = re.compile(r"\s+(?:amid|despite|although|drawing)\b|,\s+(?:delivering|reflecting)\b", re.I)
+POLICY_NAMED_SERVICE = re.compile(r"\b(?:chatgpt|openai|deepseek|claude|gemini)\b", re.I)
+POLICY_SUPPLY_SHOCK = re.compile(
+    r"\b(?:earthquake|blockade|armed conflict|war)\b[^.!?]{0,65}\b(?:halts?|shuts? down|suspends?|cuts off)\b"
+    r"[^.!?]{0,48}\b(?:(?:major|multiple) (?:chip|semiconductor) (?:fabs?|factories)|"
+    r"(?:semiconductor|chip) (?:production|exports?|shipments?))\b",
+    re.I,
+)
 NON_ISSUER_ACTION = re.compile(
     r"\b(?:insider trad(?:ing|er)|former (?:employee|executive)|shareholder alert|investor alert|law firm|"
     r"in (?:advance|anticipation) of|tipped about)\b",
@@ -145,6 +242,8 @@ REGULATORY = (
         r"\bexport controls?\b(?!\s+(?:(?:has|have|are)\s+)?"
         r"(?:backfir(?:e|es|ed|ing)|prov(?:e|es|ed|ing)\s+(?:ineffective|counterproductive))\b)|"
         r"\bviolat\w+.{0,30}\bexport control\b|"
+        r"\b(?:new |indefinite )?export licen[cs](?:e|ing) requirements?\b|"
+        r"\b(?:requires?|required)\b.{0,45}\blicen[cs]es?\b.{0,26}\b(?:for |to )?export\b|"
         r"\b(?:chip|gpu|semiconductor|ai accelerator)\s+(?:export\s+)?(?:bans?|restrictions?)\b|"
         r"\b(?:clears?|blocks?|bans?|restricts?|approves?|allows?|permits?|licen[cs]es?)\b"
         r".{0,75}\b(?:exports?|shipments?|sales?|sell)\b.{0,65}\b(?:chips?|gpus?|china)\b|"
@@ -257,9 +356,22 @@ MAJOR_NEWS_CAPEX = re.compile(
     r"\b(?:data centers?|ai infrastructure|capex|fabs?|chip plants?|factories|semiconductor plants?)\b",
     re.I,
 )
+MATERIAL_SHIPMENT_HALT = re.compile(
+    r"\b(?:halts?|paused?|pauses|suspends?|suspended|stops?|stopped|freezes?|froze|"
+    r"halts? shipping|stop shipping|halt shipments)\b[^.!?]{0,58}"
+    r"\b(?:shipments?|shipping|deliveries|exports?)\b[^.!?]{0,65}"
+    r"\b(?:countries|china|india|taiwan|europe|(?:south[- ]?east|east) asia|worldwide|globally)\b",
+    re.I,
+)
+MATERIAL_SHIPMENT_CONTEXT = re.compile(r"\b(?:chips?|servers?|semiconductors?|accelerators?|gpus?)\b", re.I)
+MATERIAL_SHIPMENT_REPORTERS = frozenset({
+    "reuters", "financial times", "ft", "bloomberg", "bloomberg news", "wall street journal", "wsj",
+    "associated press", "ap news",
+})
 MAJOR_NEWS = re.compile(
     r"\b(?:major outage|global outage|widespread outage|service outage|cloud outage|aws outage|azure outage|"
     r"data breach|cyberattack|ransomware|security breach|suffers? (?:an? )?outage|hit by (?:an? )?outage|"
+    r"(?:global|major|widespread|multi[- ]region) (?:service|cloud|network) disruption|"
     r"lays? off|layoffs?|cuts?\s+(?:\d[\d,]*|\d+%|thousands of|hundreds of)\s+(?:jobs?|workers?|employees?|staff|roles?)|"
     r"eliminat(?:es?|ing)\s+(?:\d[\d,]*|thousands of|hundreds of)\s+(?:jobs?|roles?)|job cuts?|workforce reduction|"
     r"restructuring plan|sued (?:by|for|over)|faces? (?:a )?(?:class[- ]action |major |patent )?lawsuit|"
@@ -451,7 +563,8 @@ MACRO_NOISE = re.compile(
 MACRO_PREVIEW_NOISE = re.compile(
     r"\b(?:morning call sheet|call sheet|what to watch|week ahead|day ahead|preview|ahead of|"
     r"(?:huge|big)\s+week\s+for\s+(?:the\s+)?(?:stock\s+)?markets?|"
-    r"expected to|economists?\s+(?:expect|forecast|predict|see)|consensus|wall street expects|"
+    r"expected to|economists?\s+(?:expect|forecast|predict|see)|"
+    r"consensus\s+(?:expects?|forecast|estimates?|predicts?)|wall street expects|"
     r"could\s+(?:show|rise|fall|cool|heat|cut|hike)|may\s+(?:show|rise|fall|cut|hike)|"
     r"will\s+(?:show|trigger)|poised to|set to\s+(?:release|report)|countdown to|"
     r"before\s+(?:the\s+)?(?:cpi|pce|ppi|fomc|fed)|analysts?\s+(?:predict|expect|forecast))\b",
@@ -518,6 +631,11 @@ TRUMP_ACTION = re.compile(
     r"(?:concerns?|questions?|fears?|doubts?)\b)|cuts?|cut|lifts?|lifted|pauses?|paused|suspends?|suspended|"
     r"blocks?|blocked|bans?|banned|revokes?|revoked|fires?|fired|nominates?|nominated|"
     r"strikes?|struck|reaches?|reached|unveils?|unveiled|approves?|approved|implements?|implemented)\b",
+    re.I,
+)
+TRUMP_UNCONFIRMED_ACTION = re.compile(
+    r"\b(?:proposed|draft|possible|potential)\b(?:[ -]+\w+){0,2}\s+"
+    r"(?:tariffs?|sanctions|export controls?|chip bans?)\b",
     re.I,
 )
 TRUMP_POLICY = re.compile(
@@ -756,7 +874,7 @@ def _deal_identity(title: str, entity: str) -> str:
 
 
 def _major_news_identity(text: str) -> str:
-    if re.search(r"\b(?:outage|breach|cyberattack|ransomware)\b", text, re.I):
+    if re.search(r"\b(?:outage|(?:service|cloud|network) disruption|breach|cyberattack|ransomware)\b", text, re.I):
         return "outage"
     if re.search(
         r"\b(?:lays?\s+off|layoffs?|job\s+cuts?|workforce\s+reduction|restructuring\s+plan|"
@@ -796,9 +914,9 @@ def _governance_identity(family: str, text: str) -> str:
 def _macro_or_voice_match(title: str, hinted_entity: str, verified: bool) -> tuple[str, str, str, str] | None:
     if title.rstrip().endswith("?") or MACRO_NOISE.search(title):
         return None
-    if verified and hinted_entity == "Fed Rate" and re.search(
-        r"\b(?:fomc|federal reserve issues fomc|interest rate|monetary policy|federal funds|rate cut|rate hike|basis points)\b",
-        title, re.I,
+    if verified and hinted_entity == "Fed Rate" and (
+        re.search(r"\b(?:issues? )?fomc statement\b", title, re.I)
+        or (FED_CONFIRMED_DECISION.search(title) and not FED_SPECULATION.search(title))
     ):
         return "Fed Rate", "FED RATE", "CRITICAL", "fomc-decision"
     if verified and hinted_entity == "US Inflation" and re.search(
@@ -820,6 +938,7 @@ def _macro_or_voice_match(title: str, hinted_entity: str, verified: bool) -> tup
     if (
         trump_match
         and not TRUMP_NOISE.search(title)
+        and not TRUMP_UNCONFIRMED_ACTION.search(title)
         and trump_match.start() <= 65
         and (
             (trump_match.start() <= 25 and TRUMP_ACTION.search(title))
@@ -884,6 +1003,11 @@ def _news_match(title: str, hinted_entity: str, *, verified: bool = False) -> tu
             entity = _issuer(title, hinted_entity, "earnings")
             if entity in PUBLIC_ISSUERS:
                 if earnings_report:
+                    if (
+                        not verified and EARNINGS_TECHNICAL_TAIL.search(title)
+                        and not EARNINGS_RELEASE_DETAIL.search(EARNINGS_TECHNICAL_TAIL.sub("", title))
+                    ):
+                        return None
                     return entity, "EARNINGS", "CRITICAL", "earnings-report"
                 if not NON_FINANCIAL_GUIDANCE.search(title) and not re.search(
                     r"\b(?:analysts?|brokerage|wall street|estimates?).{0,35}\b(?:raises?|cuts?|lowers?)\b", title, re.I,
@@ -1035,9 +1159,68 @@ def _filing_match(candidate: Candidate, title: str, entity: str) -> tuple[str, s
     return None
 
 
+def _policy_match(candidate: Candidate, title: str) -> tuple[str, str] | None:
+    if candidate.kind not in {"news", "regulator"} or (
+        not candidate.verified and _is_low_quality_publisher(candidate.source)
+    ):
+        return None
+
+    candidates = [title]
+    official = candidate.verified and candidate.entity == "AI Policy"
+    if official:
+        candidates.extend(re.split(r"(?<=[.!?])\s+", _clean(candidate.summary))[:3])
+    for headline in candidates:
+        statement = POLICY_ASIDE.split(LEADING_ISSUER.sub("", headline), maxsplit=1)[0]
+        if not statement or statement.rstrip(" \"'”’").endswith("?") or NOISE.search(statement):
+            continue
+        if POLICY_NOT_ACTION.search(statement) or LEADING_MARKET_MOVE.search(statement):
+            continue
+
+        region = POLICY_JURISDICTION.search(statement[:105])
+        if region is None and official:
+            region = POLICY_JURISDICTION.search(candidate.source)
+        broad = POLICY_BROAD_SCOPE.search(statement)
+        if not (region or broad):
+            continue
+        jurisdiction = _words(region[0]) if region else ""
+        jurisdiction = POLICY_REGIONS.get(jurisdiction, jurisdiction)
+        if POLICY_SUPPLY_SHOCK.search(statement):
+            return statement, f"policy:{jurisdiction}:chip-supply:disruption" if jurisdiction else ""
+
+        target = next((family for family, match in POLICY_TARGETS if match.search(statement)), "")
+        if not target:
+            continue
+        if _issuer(statement, "", "regulatory") and target == "chip-exports":
+            continue  # Company-specific export decisions use the company alert.
+        if target == "data-centers" and not broad and POLICY_SINGLE_PROJECT.search(statement):
+            continue
+        action = next((name for name, match in POLICY_ACTIONS if match.search(statement)), "")
+        if not action:
+            continue
+
+        target_model = POLICY_NAMED_SERVICE.search(statement) if target == "ai-service" else None
+        if target_model:
+            service = target_model[0].casefold()
+            target += ":chatgpt" if service == "openai" and "chatgpt" in statement.casefold() else f":{service}"
+        return statement, f"policy:{jurisdiction}:{target}:{action}" if jurisdiction else ""
+    return None
+
+
 def _classification(candidate: Candidate, title: str) -> tuple[str, str, str, str] | None:
-    hinted_entity = _name(candidate.entity) if candidate.verified else ""
+    hinted_entity = _name(candidate.entity) if candidate.verified and candidate.entity != "AI Policy" else ""
     match candidate.kind:
+        case "macro":
+            identity, _, period = candidate.external_id.partition(":")
+            if not candidate.verified or not re.fullmatch(r"20\d{2}-\d{2}(?:-\d{2})?", period):
+                return None
+            if identity == "fomc" and hinted_entity == "Fed Rate":
+                return "Fed Rate", "FED RATE", "CRITICAL", "fomc-decision"
+            if identity in {"cpi", "pce"} and hinted_entity == "US Inflation":
+                return "US Inflation", "US INFLATION", "CRITICAL", f"us-{identity}"
+        case "status":
+            if candidate.verified and hinted_entity and candidate.summary in {"major", "critical"}:
+                urgency = "CRITICAL" if candidate.summary == "critical" else "HIGH"
+                return hinted_entity, "AI OUTAGE", urgency, ""
         case "news":
             if not candidate.verified and _is_low_quality_publisher(candidate.source):
                 return None
@@ -1108,6 +1291,10 @@ ONELINER_RAW_URL = re.compile(r"\b(?:https?://\S+|www\.\S+)", re.I)
 EARNINGS_TECHNICAL_TAIL = re.compile(
     r"\s+(?:as|while)\s+(?:(?:its|the)\s+)?(?:stock|shares)\s+\S+.*\b(?:overbought|oversold)\b.*$",
     re.I,
+)
+EARNINGS_RELEASE_DETAIL = re.compile(
+    r"\b(?:fiscal|Q[1-4]|(?:first|second|third|fourth)[- ]quarter|"
+    r"reports?|posted|published)\b|\$\d", re.I,
 )
 TRUMP_EDITORIAL_TAIL = re.compile(r",\s+(?:undeterred|unfazed)\s+by\b.*$", re.I)
 ONELINER_PIPE_OUTLET = re.compile(r"\s+\|\s+[^|]{1,45}$")
@@ -1244,15 +1431,33 @@ def classify(
     url = _clean_url(candidate.url)
     if not title or not url:
         return None
-    matched = _classification(candidate, title)
+    shipment = (
+        candidate.kind == "news"
+        and (candidate.verified or _words(candidate.source) in MATERIAL_SHIPMENT_REPORTERS)
+        and MATERIAL_SHIPMENT_HALT.search(title)
+        and MATERIAL_SHIPMENT_CONTEXT.search(title)
+        and not NOISE.search(LEADING_ISSUER.sub("", title))
+        and not re.search(r"\b(?:could|might|may|consider(?:s|ing)?|propos\w+|rumou?r\w*)\b", title, re.I)
+        and not title.rstrip(" \"'”’").endswith("?")
+        and _issuer(title, "", "major_news")
+    )
+    policy = None
+    if shipment:
+        matched = (shipment, "SUPPLY CHAIN", "CRITICAL", "regional-shipment-halt")
+    else:
+        if allowed_entities is None or "AI Policy" in allowed_entities:
+            policy = _policy_match(candidate, title)
+        matched = ("AI Policy", "AI POLICY", "CRITICAL", policy[1]) if policy else _classification(candidate, title)
     if not matched:
         return None
     entity, category, urgency, family = matched
     if allowed_entities is not None and entity not in allowed_entities:
         return None
-    display_title = _display_title(candidate, title, entity, category)
+    display_title = _format_oneliner(policy[0]) if policy else _display_title(candidate, title, entity, category)
+    if shipment and not candidate.verified and not re.search(r"\b(?:reports?|reported|reportedly)\b", title, re.I):
+        display_title = _format_oneliner(f"{display_title}, {candidate.source} reports")
     keys = [f"url:{_digest(url)}"]
-    if candidate.kind != "filing":
+    if candidate.kind not in {"filing", "status"}:
         keys.append(f"title:{_digest(f'{entity}|{_words(display_title)}')}")
         if category == "AI ACCESS":
             keys.append(f"title:{_digest(f'{entity}|{_words(_format_oneliner(title))}')}")

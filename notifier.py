@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 LOG = logging.getLogger("phone-alerts")
 NTFY_BODY_MAX_CHARS = 160
+NTFY_SH_DAILY_LIMIT = 250
 
 
 WHATSAPP_ERRORS = {
@@ -285,6 +286,8 @@ class Notifier:
     def _reserve_ntfy_attempt(self, state: AlertState, target: str) -> str:
         spacing = self.settings.send_spacing_seconds
         limit = self.settings.max_sends_per_24h
+        if urlsplit(target).hostname == "ntfy.sh":
+            limit = min(limit, NTFY_SH_DAILY_LIMIT)
         try:
             return state.reserve_ntfy_attempt(target, time(), spacing, limit)
         except NtfyLimitError as error:

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import logging
 import os
@@ -12,7 +13,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from config import ConfigurationError, Settings
+from config import ConfigurationError, MAJOR_NEWS_MAX_AGE_MINUTES, Settings
 from filters import ImportanceFilter, classify
 from models import Alert, Candidate, EarningsEvent
 from notifier import DeliveryDeferred, DeliveryError, Notifier, _ntfy_body, _ntfy_title
@@ -22,7 +23,7 @@ from state import AlertState, SIMILAR_MIN_SHARED, tokens_similar
 
 LOG = logging.getLogger("phone-alerts")
 REMINDER_WINDOWS = ((24, timedelta(minutes=45)), (1, timedelta(minutes=30)))
-SOURCE_RANK = {"regulator": 0, "filing": 1, "social": 2, "model": 3, "news": 4}
+SOURCE_RANK = {"macro": -2, "status": -1, "regulator": 0, "filing": 1, "social": 2, "model": 3, "news": 4}
 COMMENTATOR_MACRO_ENTITIES = frozenset({
     "Jim Cramer",
     "Michael Burry",
@@ -328,7 +329,9 @@ def _story_tokens(entity: str, title: str) -> frozenset[str]:
 
 
 def _uses_story_dedup(alert: Alert) -> bool:
-    if alert.category == "AI ACCESS" and any(key.startswith("event:") for key in alert.keys):
+    if alert.category in {"AI ACCESS", "AI POLICY", "FED RATE", "US INFLATION"} and any(
+        key.startswith("event:") for key in alert.keys
+    ):
         # A specific event identity can distinguish changes with nearly identical wording.
         return False
     return alert.category not in {"EARNINGS REMINDER", "TEST"}
@@ -401,13 +404,19 @@ def reminder_alerts(
 
 def _candidate_alerts(candidates: list[Candidate], settings: Settings, now: datetime) -> list[Alert]:
     cutoff = now - timedelta(minutes=settings.news_max_age_minutes)
+    catch_up_cutoff = now - timedelta(minutes=max(settings.news_max_age_minutes, MAJOR_NEWS_MAX_AGE_MINUTES))
     latest = now + timedelta(minutes=5)
     allowed_entities = frozenset(settings.enabled_entities)
     eligible = (
         candidate for candidate in candidates
         if candidate.published_at is not None
         and candidate.published_at.utcoffset() is not None
-        and cutoff <= candidate.published_at <= latest
+        and catch_up_cutoff <= candidate.published_at <= latest
+        and (
+            candidate.published_at >= cutoff
+            or candidate.kind in {"macro", "filing", "regulator"}
+            or (candidate.kind == "news" and (candidate.verified or _publisher_tier(candidate.source) == 0))
+        )
     )
     ordered = sorted(eligible, key=lambda item: (
         not item.verified,
@@ -424,8 +433,19 @@ def _candidate_alerts(candidates: list[Candidate], settings: Settings, now: date
         except Exception as error:
             LOG.warning("A candidate from %s failed filtering (%s).", candidate.source, type(error).__name__)
             continue
-        if alert is not None:
-            alerts.append(alert)
+        if alert is None:
+            continue
+        if candidate.published_at < cutoff:
+            official_event = (
+                candidate.verified and alert.category in {
+                    "FED RATE", "US INFLATION", "SEC ACTION", "SEC 8-K", "REGULATORY", "EARNINGS",
+                    "AI ACCESS", "AI PRICING", "AI RELEASE", "PRODUCT / CHIP", "DEAL / M&A",
+                    "FUNDING", "GOVERNANCE", "MAJOR NEWS",
+                }
+            )
+            if not (official_event or alert.category in {"AI POLICY", "SUPPLY CHAIN"}):
+                continue
+        alerts.append(alert)
     return alerts
 
 
@@ -439,8 +459,11 @@ def _valid_link(url: str) -> bool:
 
 def _alert_priority_key(alert: Alert) -> tuple[int, int, int]:
     urgency_rank = 0 if alert.urgency.upper() == "CRITICAL" else 1
-    entity_rank = 1 if alert.entity in COMMENTATOR_MACRO_ENTITIES else 0
-    category_rank = 0 if alert.category in {"EARNINGS REMINDER", "AI ACCESS"} else 1
+    if alert.category in {"AI POLICY", "FED RATE", "US INFLATION"} and urgency_rank == 0:
+        entity_rank = 0
+    else:
+        entity_rank = 2 if alert.entity in COMMENTATOR_MACRO_ENTITIES else 1
+    category_rank = 0 if alert.category in {"EARNINGS REMINDER", "AI ACCESS", "AI OUTAGE"} else 1
     return (urgency_rank, entity_rank, category_rank)
 
 
@@ -450,21 +473,40 @@ def _entity_run_cap(entity: str) -> int:
     return MAX_ALERTS_PER_COMPANY_RUN
 
 
+@dataclass
+class DeliveryCounts:
+    duplicate: int = 0
+    channel_filtered: int = 0
+    capped: int = 0
+    unavailable: int = 0
+    deferred: int = 0
+    importance_filtered: int = 0
+
+
 def deliver(
-    alerts: list[Alert], settings: Settings, notifier: Notifier, now: datetime, dry_run: bool
+    alerts: list[Alert], settings: Settings, notifier: Notifier, now: datetime, dry_run: bool,
+    *, counts: DeliveryCounts | None = None,
 ) -> tuple[int, int]:
+    if counts is None:
+        counts = DeliveryCounts()
     prioritized = sorted(alerts, key=_alert_priority_key)
     if dry_run:
         local_keys = set()
         local_stories: dict[str, list[frozenset[str]]] = {}
         entity_counts: dict[str, int] = {}
         for alert in prioritized:
-            if not notifier.channels(alert) or not local_keys.isdisjoint(alert.keys):
+            if not notifier.channels(alert):
+                counts.channel_filtered += 1
+                continue
+            if not local_keys.isdisjoint(alert.keys):
+                counts.duplicate += 1
                 continue
             if entity_counts.get(alert.entity, 0) >= _entity_run_cap(alert.entity):
+                counts.capped += 1
                 continue
             tokens = _story_tokens(alert.entity, alert.title) if _uses_story_dedup(alert) else frozenset()
             if tokens and any(tokens_similar(tokens, prior) for prior in local_stories.get(alert.entity, ())):
+                counts.duplicate += 1
                 continue
             print(f"{_ntfy_title(alert)} | {_ntfy_body(alert)}")
             local_keys.update(alert.keys)
@@ -483,12 +525,20 @@ def deliver(
     with AlertState(settings.state_path) as state:
         for alert in prioritized:
             if entity_counts.get(alert.entity, 0) >= _entity_run_cap(alert.entity):
+                counts.capped += 1
+                continue
+            selected = notifier.channels(alert)
+            if not selected:
+                counts.channel_filtered += 1
+                continue
+            available = tuple(channel for channel in selected if channel not in unavailable)
+            if not available:
+                counts.unavailable += 1
                 continue
             tokens = _story_tokens(alert.entity, alert.title) if _uses_story_dedup(alert) else frozenset()
             channels = tuple(
-                channel for channel in notifier.channels(alert)
-                if channel not in unavailable
-                and not state.seen(channel, alert.keys, now)
+                channel for channel in available
+                if not state.seen(channel, alert.keys, now)
                 and not (
                     tokens and (
                         any(tokens_similar(tokens, prior) for prior in sent_stories.get((channel, alert.entity), ()))
@@ -497,8 +547,14 @@ def deliver(
                 )
             )
             if not channels:
+                counts.duplicate += 1
                 continue
-            if importance is not None and alert.category != "EARNINGS REMINDER" and not importance.allows(alert):
+            if (
+                importance is not None
+                and alert.category not in {"EARNINGS REMINDER", "FED RATE", "US INFLATION", "AI POLICY"}
+                and not importance.allows(alert)
+            ):
+                counts.importance_filtered += 1
                 continue
             alert_accepted = False
             for channel in channels:
@@ -515,6 +571,7 @@ def deliver(
                     if not error.per_alert:
                         unavailable.add(channel)
                     if isinstance(error, DeliveryDeferred):
+                        counts.deferred += 1
                         LOG.info("%s delivery deferred: %s", channel, error)
                     else:
                         errors += 1
@@ -532,11 +589,40 @@ def deliver(
     return delivered, errors
 
 
+def _write_poll_summary(
+    successes: int, total: int, matched: int, delivered: int, errors: int, counts: DeliveryCounts, *, dry_run: bool,
+) -> None:
+    destination = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not destination:
+        return
+    summary = (
+        "\n### Alert delivery\n\n"
+        f"- Mode: {'dry run' if dry_run else 'live'}\n"
+        f"- Sources read: {successes}/{total}\n"
+        f"- Matched alerts: {matched}\n"
+        f"- Duplicate alerts: {counts.duplicate}\n"
+        f"- Below destination threshold or channel disabled: {counts.channel_filtered}\n"
+        f"- Deferred by per-run caps: {counts.capped}\n"
+        f"- Deferred by destination limits: {counts.deferred}\n"
+        f"- Skipped after destination failure: {counts.unavailable}\n"
+        f"- Filtered by optional relevance judge: {counts.importance_filtered}\n"
+        f"- Provider accepted: {delivered}\n"
+        f"- Delivery errors: {errors}\n"
+    )
+    try:
+        with open(destination, "a", encoding="utf-8") as output:
+            output.write(summary)
+    except OSError:
+        LOG.warning("Could not write poll summary.")
+
+
 def run_once(settings: Settings, *, dry_run: bool = False, now: datetime | None = None) -> int:
     clock = now or utc_now()
     records, successes, total = collect(settings, clock)
+    counts = DeliveryCounts()
     if not successes:
         LOG.error("No configured source could be read.")
+        _write_poll_summary(0, total, 0, 0, 0, counts, dry_run=dry_run)
         return 1
     check_time = now or utc_now()
     news = [record for record in records if isinstance(record, Candidate) and _valid_link(record.url)]
@@ -568,7 +654,8 @@ def run_once(settings: Settings, *, dry_run: bool = False, now: datetime | None 
                 LOG.error("Telegram baseline could not be established.")
                 return 1
             alerts = [alert for alert in alerts if alert.published_at and alert.published_at > baseline]
-    delivered, errors = deliver(alerts, settings, Notifier(settings), check_time, dry_run)
+    delivered, errors = deliver(alerts, settings, Notifier(settings), check_time, dry_run, counts=counts)
+    _write_poll_summary(successes, total, len(alerts), delivered, errors, counts, dry_run=dry_run)
     date_only = sum(event.starts_at is None for event in events)
     LOG.info(
         "Sources %d/%d | news and filings %d | calendar records %d (%d without exact time) | matched %d | accepted %d%s.",
