@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 
 LOG = logging.getLogger("phone-alerts")
+NTFY_BODY_MAX_CHARS = 160
 
 
 WHATSAPP_ERRORS = {
@@ -89,8 +90,13 @@ def _ntfy_title(alert: Alert) -> str:
 
 def _ntfy_body(alert: Alert) -> str:
     cleaned = re.sub(r"(?i)\b(?:https?://|www\.)\S+", "", alert.title)
-    body = _one_line(cleaned, 300)
-    return body or _one_line(f"{alert.entity} {alert.category} update", 300)
+    line = " ".join(cleaned.split()) or f"{alert.entity} {alert.category} update"
+    if len(line) <= NTFY_BODY_MAX_CHARS:
+        return line
+    prefix = line[:NTFY_BODY_MAX_CHARS - 1]
+    if not line[NTFY_BODY_MAX_CHARS - 1].isspace():
+        prefix = prefix.rpartition(" ")[0] or prefix
+    return prefix.rstrip(" ,;:-") + "…"
 
 
 def _telegram_chunks(text: str, limit: int = 4096) -> list[str]:

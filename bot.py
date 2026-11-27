@@ -328,6 +328,9 @@ def _story_tokens(entity: str, title: str) -> frozenset[str]:
 
 
 def _uses_story_dedup(alert: Alert) -> bool:
+    if alert.category == "AI ACCESS" and any(key.startswith("event:") for key in alert.keys):
+        # A specific event identity can distinguish changes with nearly identical wording.
+        return False
     return alert.category not in {"EARNINGS REMINDER", "TEST"}
 
 
@@ -434,10 +437,11 @@ def _valid_link(url: str) -> bool:
         return False
 
 
-def _alert_priority_key(alert: Alert) -> tuple[int, int]:
+def _alert_priority_key(alert: Alert) -> tuple[int, int, int]:
     urgency_rank = 0 if alert.urgency.upper() == "CRITICAL" else 1
     entity_rank = 1 if alert.entity in COMMENTATOR_MACRO_ENTITIES else 0
-    return (urgency_rank, entity_rank)
+    category_rank = 0 if alert.category in {"EARNINGS REMINDER", "AI ACCESS"} else 1
+    return (urgency_rank, entity_rank, category_rank)
 
 
 def _entity_run_cap(entity: str) -> int:
@@ -455,7 +459,7 @@ def deliver(
         local_stories: dict[str, list[frozenset[str]]] = {}
         entity_counts: dict[str, int] = {}
         for alert in prioritized:
-            if not local_keys.isdisjoint(alert.keys):
+            if not notifier.channels(alert) or not local_keys.isdisjoint(alert.keys):
                 continue
             if entity_counts.get(alert.entity, 0) >= _entity_run_cap(alert.entity):
                 continue

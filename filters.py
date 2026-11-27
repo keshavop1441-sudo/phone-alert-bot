@@ -84,7 +84,12 @@ LEADING_ACTION = re.compile(
     r"clears?|approves?|allows?|permits?|finds?|licenses?|awards?|backs?|invests?\s+(?:[^.]{0,35}\s+)?in|partners?\s+with)\s+(?:(?:the|both)\s+)?\$?$",
     re.I,
 )
-LEADING_REGULATORY_ACTION = re.compile(r"\b(?:at|on|for|in the matter of)\s+\$?$", re.I)
+LEADING_REGULATORY_ACTION = re.compile(
+    r"\b(?:at|on|for|in the matter of|"
+    r"(?:imposes?|imposed|expands?|expanded|tightens?|tightened|lifts?|lifted)"
+    r"(?:\s+(?:new|existing|additional))?)\s+\$?$",
+    re.I,
+)
 LOW_QUALITY_PUBLISHERS = frozenset({
     "the motley fool",
     "motley fool",
@@ -133,7 +138,18 @@ REGULATORY = (
     ("wells-notice", r"\bwells notice\b"),
     ("subpoena", r"\bsubpoena(?:s|ed)?\b"),
     ("antitrust", r"\bantitrust\s+(?:lawsuit|suit|probe|investigat\w+|case|charges?|complaint|ruling|order|appeal)\b|\b(?:sues?|sued|files? suit|files? a complaint|rules?|finds?)\b.{0,60}\b(?:antitrust|illegal .{0,20}monopoly|competition law)\b"),
-    ("export-controls", r"\bexport controls?\b|\bviolat\w+.{0,30}\bexport control\b|\b(?:chip|gpu|semiconductor|ai accelerator)\s+(?:export\s+)?(?:bans?|restrictions?)\b|\b(?:clears?|blocks?|bans?|restricts?|approves?|allows?|permits?|licen[cs]es?)\b.{0,75}\b(?:exports?|shipments?|sales?|sell)\b.{0,65}\b(?:chips?|gpus?|china)\b|\b(?:exports?|shipments?)\b.{0,55}\b(?:banned|restricted|approved|licen[cs]ed)\b"),
+    (
+        "export-controls",
+        r"\b(?:imposes?|imposed|expands?|expanded|tightens?|tightened|lifts?|lifted)\b"
+        r"[^.!?,;:]{0,70}\bexport controls?\b|"
+        r"\bexport controls?\b(?!\s+(?:(?:has|have|are)\s+)?"
+        r"(?:backfir(?:e|es|ed|ing)|prov(?:e|es|ed|ing)\s+(?:ineffective|counterproductive))\b)|"
+        r"\bviolat\w+.{0,30}\bexport control\b|"
+        r"\b(?:chip|gpu|semiconductor|ai accelerator)\s+(?:export\s+)?(?:bans?|restrictions?)\b|"
+        r"\b(?:clears?|blocks?|bans?|restricts?|approves?|allows?|permits?|licen[cs]es?)\b"
+        r".{0,75}\b(?:exports?|shipments?|sales?|sell)\b.{0,65}\b(?:chips?|gpus?|china)\b|"
+        r"\b(?:exports?|shipments?)\b.{0,55}\b(?:banned|restricted|approved|licen[cs]ed)\b",
+    ),
     ("enforcement", r"\b(?:enforcement action|cease[- ]and[- ]desist|administrative proceedings|settles? (?:the |an? )?(?:sec|ftc|doj|antitrust|regulatory) (?:charges?|case|lawsuit)|(?:sec|ftc|doj|eu(?: commission)?|european commission)\b.{0,65}\b(?:charges?|sues?|fines?|penali[sz]es?|files?)\b)"),
     ("investigation", r"\b(?:sec|securities and exchange commission|doj|justice department|ftc|european commission|regulators?|samr)\b.{0,80}\b(?:probes?|investigat\w+)\b|\b(?:formal|regulatory|sec|ftc|doj)\s+(?:probes?|investigat\w+)\b|\b(?:probed|investigated) by (?:the )?(?:sec|ftc|doj|eu)\b"),
 )
@@ -266,13 +282,46 @@ PURE_AI_LABS = frozenset({
 AI_EXPLICIT = re.compile(
     r"\b(?:(?:reset(?:s|ting)?|refresh(?:es|ed|ing)?|lift(?:s|ed|ing)?|rais(?:es|ed|ing)|increas(?:es|ed|ing)|"
     r"expand(?:s|ed|ing)?|doubl(?:es|ed|ing)|restor(?:es|ed|ing)|replenish(?:es|ed|ing)?|lower(?:s|ed|ing)?|"
-    r"cut(?:s|ting)?|chang(?:es|ed|ing)|updat(?:es|ed|ing))\b.{0,60}\b"
+    r"cut(?:s|ting)?|reduc(?:es|ed|ing)|slash(?:es|ed|ing)?|tighten(?:s|ed|ing)?|"
+    r"chang(?:es|ed|ing)|updat(?:es|ed|ing))\b.{0,60}\b"
     r"(?:quotas?|usage (?:limits?|caps?|allowances?)|plan['’]?s usage|rate limits?|free[- ]tiers?)|"
     r"(?:quotas?|usage (?:limits?|caps?|allowances?)|plan['’]?s usage|rate limits?|free[- ]tiers?)\b.{0,50}\b"
     r"(?:reset(?:s|ting)?|refresh(?:es|ed|ing)?|replenish(?:es|ed|ing)?|doubled|changes?|increase[ds]?|"
     r"updat(?:es?|ed|ing)|has expanded|will expand|now (?:free|available|higher|lower|includes)|"
-    r"raised|lowered|cut|rolling out))\b",
+    r"raised|lowered|cut|reduced|slashed|tightened|rolling out))\b",
     re.I,
+)
+AI_USAGE_LIMIT_EFFECT = re.compile(
+    r"\b(?:hit(?:ting)?|reach(?:es|ed|ing)?)\s+(?:(?:your|their|the)\s+)?(?:usage\s+)?limits?\s+"
+    r"(?P<effect>(?:up to\s+)?(?P<amount>\d+(?:\.\d+)?)%\s+(?P<direction>faster|sooner|slower|later))\b",
+    re.I,
+)
+AI_ACCESS_GRANT = re.compile(
+    r"\b(?:banked|one[- ](?:off|time)|extra|bonus|complimentary)\s+(?:(?:usage|quota)\s+)?resets?\b",
+    re.I,
+)
+AI_ACCESS_GRANT_ACTION = re.compile(
+    r"\b(?:adds?|adding|grants?|granting|giv(?:e|es|ing)|offers?|offering|"
+    r"receiv(?:e|es|ed|ing)|gets?|went live|(?:now|is|are)\s+(?:live|online|available))\b",
+    re.I,
+)
+AI_ACCESS_NOISE = re.compile(
+    r"^(?:how|when|faq|quick reminder|reminder|what time|why (?:is|does|did))\b|"
+    r"\b(?:my (?:[\w-]+\s+){0,3}(?:quota|limit|reset)|"
+    r"on my (?:account|plan)|(?:quota|limit)s?\s+(?:reset|refresh)(?:s|es)?\s+"
+    r"(?:automatically|every|each|daily|weekly|on (?:monday|mornings?)))\b",
+    re.I,
+)
+ANTIGRAVITY_OCCASION = re.compile(r"\b(thanksgiving|christmas|new year(?:['’]s)?)\b", re.I)
+ANTIGRAVITY_GEMINI_RESET = re.compile(
+    r"(?=.*\bantigravity\b)(?=.*\bgemini\b)(?=.*\bquotas?\b)(?=.*\breset(?:s|ting)?\b)"
+    r"(?=.*\b(?:all (?:(?:antigravity|its)\s+)?users|everyone)\b)",
+    re.I,
+)
+GPT_USAGE_MODEL = re.compile(r"\bgpt[- ](\d+(?:\.\d+)*)\b", re.I)
+AI_ACCESS_PRODUCT_ISSUERS = (
+    (re.compile(r"^antigravity\b", re.I), "Alphabet / Google"),
+    (re.compile(r"^(?:codex|chatgpt)\b", re.I), "OpenAI"),
 )
 AI_API_PRICE = re.compile(
     r"\b(?:api|inference|(?:input|output) token(?:s)?|billing|pricing)\b.{0,50}"
@@ -465,7 +514,8 @@ TRUMP_NOISE = re.compile(
 )
 TRUMP_ACTION = re.compile(
     r"\b(?:announces?|announced|imposes?|imposed|signs?|signed|orders?|ordered|enacts?|enacted|"
-    r"slaps?|slapped|raises?|raised|cuts?|cut|lifts?|lifted|pauses?|paused|suspends?|suspended|"
+    r"slaps?|slapped|rais(?:es?|ed)\b(?!\s+(?:(?:new|fresh|renewed|further|serious)\s+)?"
+    r"(?:concerns?|questions?|fears?|doubts?)\b)|cuts?|cut|lifts?|lifted|pauses?|paused|suspends?|suspended|"
     r"blocks?|blocked|bans?|banned|revokes?|revoked|fires?|fired|nominates?|nominated|"
     r"strikes?|struck|reaches?|reached|unveils?|unveiled|approves?|approved|implements?|implemented)\b",
     re.I,
@@ -847,10 +897,14 @@ def _news_match(title: str, hinted_entity: str, *, verified: bool = False) -> tu
     if not SPECULATIVE_EVENT.search(title) and FUNDING_IPO.search(title) and (entity := _issuer(title, hinted_entity, "deal")):
         return entity, "FUNDING", "HIGH", "ipo"
 
-    if entity := _issuer(title, hinted_entity, "releases"):
-        ai_result = _ai_match(entity, title, verified=verified)
-        if ai_result is not None:
-            return ai_result
+    entity = _issuer(title, hinted_entity, "releases")
+    if entity and (ai_result := _ai_match(entity, title, verified=verified)):
+        return ai_result
+    if not entity:
+        cleaned = LEADING_ISSUER.sub("", title)
+        for product, owner in AI_ACCESS_PRODUCT_ISSUERS:
+            if product.match(cleaned) and (access := _access_evidence(cleaned)):
+                return owner, "AI ACCESS", "HIGH", _access_identity(owner, cleaned, access)
 
     if not SPECULATIVE_EVENT.search(title):
         if DEAL_MA_ACQUISITION.search(title) and (entity := _issuer(title, hinted_entity, "deal")):
@@ -879,11 +933,46 @@ def _news_match(title: str, hinted_entity: str, *, verified: bool = False) -> tu
     return None
 
 
+def _access_evidence(story: str) -> str:
+    """Select a fresh usage-policy sentence, favoring the measured user impact."""
+    strongest = ""
+    for sentence in re.split(r"(?<=[.!?])\s+", story):
+        if (
+            sentence.endswith("?")
+            or AI_ACCESS_NOISE.search(sentence)
+            or SPECULATIVE_EVENT.search(sentence)
+            or SOCIAL_RETROSPECTIVE.search(sentence)
+        ):
+            continue
+        if AI_USAGE_LIMIT_EFFECT.search(sentence):
+            return sentence
+        if not strongest and (
+            AI_EXPLICIT.search(sentence)
+            or (AI_ACCESS_GRANT.search(sentence) and AI_ACCESS_GRANT_ACTION.search(sentence))
+        ):
+            strongest = sentence
+    return strongest
+
+
+def _access_identity(entity: str, story: str, evidence: str) -> str:
+    """Share deduplication only when the product and reported change identify it."""
+    if entity == "Alphabet / Google" and ANTIGRAVITY_GEMINI_RESET.search(evidence):
+        if occasion := ANTIGRAVITY_OCCASION.search(evidence):
+            return f"access:reset:antigravity:gemini:{_words(occasion[0])}"
+    if entity == "OpenAI" and (model := GPT_USAGE_MODEL.search(story)):
+        if effect := AI_USAGE_LIMIT_EFFECT.search(evidence):
+            direction = {"sooner": "faster", "later": "slower"}.get(
+                effect["direction"].casefold(), effect["direction"].casefold(),
+            )
+            return f"access:meter:gpt{model[1]}:{effect['amount']}:{direction}"
+    return ""
+
+
 def _ai_match(entity: str, story: str, *, verified: bool = False) -> tuple[str, str, str, str] | None:
+    if entity in AI_ENTITIES and (access := _access_evidence(story)):
+        return entity, "AI ACCESS", "HIGH", _access_identity(entity, story, access)
     if AI_API_PRICE.search(story):
         return entity, "AI PRICING", "HIGH", "ai-pricing"
-    if entity in AI_ENTITIES and AI_EXPLICIT.search(story):
-        return entity, "AI ACCESS", "HIGH", ""
     named_model = _model_identity(story)
     if not AI_DERIVATIVE.search(story) and AI_RELEASE.search(story):
         if named_model or AI_MODEL_TERMS.search(story):
@@ -900,12 +989,16 @@ def _ai_match(entity: str, story: str, *, verified: bool = False) -> tuple[str, 
 
 
 def _social_ai_match(entity: str, story: str) -> tuple[str, str, str, str] | None:
-    if SOCIAL_NOISE.search(story):
+    noise = SOCIAL_NOISE.match(story)
+    # A greeting is incidental when another sentence announces a real access change.
+    if noise and not noise[0].strip().casefold().startswith("happy "):
+        return None
+    if entity in AI_ENTITIES and (access := _access_evidence(story)):
+        return entity, "AI ACCESS", "HIGH", _access_identity(entity, story, access)
+    if noise:
         return None
     if AI_API_PRICE.search(story):
         return entity, "AI PRICING", "HIGH", "ai-pricing"
-    if entity in AI_ENTITIES and AI_EXPLICIT.search(story):
-        return entity, "AI ACCESS", "HIGH", ""
     if SOCIAL_OUTAGE.search(story):
         return entity, "AI OUTAGE", "HIGH", ""
     named_model = _model_identity(story)
@@ -1012,6 +1105,11 @@ ONELINER_LEADING_EMOJI = re.compile(
 )
 ONELINER_TRAILING_HASHTAGS = re.compile(r"(?:\s+#[A-Za-z0-9_]+)+\s*$")
 ONELINER_RAW_URL = re.compile(r"\b(?:https?://\S+|www\.\S+)", re.I)
+EARNINGS_TECHNICAL_TAIL = re.compile(
+    r"\s+(?:as|while)\s+(?:(?:its|the)\s+)?(?:stock|shares)\s+\S+.*\b(?:overbought|oversold)\b.*$",
+    re.I,
+)
+TRUMP_EDITORIAL_TAIL = re.compile(r",\s+(?:undeterred|unfazed)\s+by\b.*$", re.I)
 ONELINER_PIPE_OUTLET = re.compile(r"\s+\|\s+[^|]{1,45}$")
 ONELINER_DASH_OUTLET = re.compile(
     r"\s+[–—-]\s+(?P<outlet>X|Truth Social|[A-Z][A-Za-z0-9.&'’/ ]{1,38})$"
@@ -1076,14 +1174,48 @@ def _format_oneliner(text: str, max_len: int = 200) -> str:
     return f"{cut}…" if cut else cleaned[: max_len - 1] + "…"
 
 
+def _access_headline(entity: str, story: str, evidence: str, source: str) -> str:
+    if entity == "Alphabet / Google" and ANTIGRAVITY_GEMINI_RESET.search(evidence):
+        if occasion := ANTIGRAVITY_OCCASION.search(evidence):
+            return f"Antigravity resets Gemini quota for all users for {occasion[0].title()}"
+    if effect := AI_USAGE_LIMIT_EFFECT.search(evidence):
+        tail = evidence[effect.start("effect"):]
+        tail = re.split(r"\s+(?:because|due to)\b", tail, maxsplit=1, flags=re.I)[0].rstrip(".!")
+        if re.search(r"\bcompar(?:ed|ing) (?:to|with) last week\b", evidence[:effect.start()], re.I):
+            tail += " vs. last week"
+        model = MODEL_NAME.search(story)
+        subject = f"{model[0]} usage limits" if model and not MODEL_NAME.search(tail) else "Usage limits"
+        if (
+            entity == "OpenAI"
+            and not re.search(r"\bchatgpt\b", story, re.I)
+            and re.search(r"\bcodex\b", f"{story} {source}", re.I)
+            and not re.search(r"\bcodex\b", tail, re.I)
+        ):
+            subject = f"Codex {subject.replace('Usage limits', 'usage limits')}"
+        return f"{subject} reached {tail}"
+    return evidence
+
+
 def _display_title(candidate: Candidate, title: str, entity: str, category: str) -> str:
     result = title
-    if candidate.kind == "social" and candidate.summary:
+    if category == "AI ACCESS":
+        story = title
+        if candidate.kind == "social" and candidate.summary:
+            story = _clean(f"{title} {candidate.summary}")
+        if evidence := _access_evidence(story):
+            result = _access_headline(entity, story, evidence, candidate.source)
+    elif candidate.kind == "social":
         body = _clean(candidate.summary)
-        if category == "TRUMP POST" and not MARKET_POST.search(title):
+        if category == "TRUMP POST" and body and not MARKET_POST.search(title):
             result = next((sentence for sentence in re.split(r"(?<=[.!?])\s+", body) if MARKET_POST.search(sentence)), title)
-        elif category.startswith("AI ") and not _social_ai_match(entity, title):
-            result = next((sentence for sentence in re.split(r"(?<=[.!?])\s+", body) if _social_ai_match(entity, sentence)), body)
+        elif category.startswith("AI "):
+            for sentence in re.split(r"(?<=[.!?])\s+", _clean(f"{title} {body}")):
+                if (match := _social_ai_match(entity, sentence)) and match[1] == category:
+                    result = sentence
+                    break
+            else:
+                if body and not _social_ai_match(entity, title):
+                    result = body
     elif candidate.kind == "filing" and re.search(r"\b8-K\b", title, re.I):
         items = sorted(_filing_items(f"{title} {candidate.summary}") & MATERIAL_8K)
         if items:
@@ -1095,6 +1227,10 @@ def _display_title(candidate: Candidate, title: str, entity: str, category: str)
                 result = f"{entity} {FILING_HEADLINES[items[0]]} (Form 8-K)"
             else:
                 result = f"{entity} files a material event report (Form 8-K, items {', '.join(items)})"
+    if category == "EARNINGS":
+        result = EARNINGS_TECHNICAL_TAIL.sub("", result)
+    elif category == "TRUMP NEWS":
+        result = TRUMP_EDITORIAL_TAIL.sub("", result)
     return _format_oneliner(result)
 
 
@@ -1114,10 +1250,12 @@ def classify(
     entity, category, urgency, family = matched
     if allowed_entities is not None and entity not in allowed_entities:
         return None
-    title = _display_title(candidate, title, entity, category)
+    display_title = _display_title(candidate, title, entity, category)
     keys = [f"url:{_digest(url)}"]
     if candidate.kind != "filing":
-        keys.append(f"title:{_digest(f'{entity}|{_words(title)}')}")
+        keys.append(f"title:{_digest(f'{entity}|{_words(display_title)}')}")
+        if category == "AI ACCESS":
+            keys.append(f"title:{_digest(f'{entity}|{_words(_format_oneliner(title))}')}")
     if candidate.external_id:
         keys.append(f"id:{_digest(f'{candidate.kind}|{candidate.external_id}')}")
     if family:
@@ -1127,7 +1265,7 @@ def classify(
         if len(normalized_body) >= 32:
             keys.append(f"title:{_digest(f'{entity}|{normalized_body}')}")
     return Alert(
-        title=title, url=candidate.url.strip(), entity=entity, category=category, urgency=urgency,
+        title=display_title, url=candidate.url.strip(), entity=entity, category=category, urgency=urgency,
         source=candidate.source, keys=tuple(dict.fromkeys(keys)), published_at=candidate.published_at,
     )
 

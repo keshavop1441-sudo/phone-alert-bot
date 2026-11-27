@@ -13,6 +13,14 @@ def candidate(title, *, url="https://example.org/news/1", kind="news", source="F
 
 
 class RuleTests(unittest.TestCase):
+    def test_one_liner_drops_technical_and_editorial_asides(self):
+        earnings = classify(candidate("NVIDIA Beats Earnings Expectations as Stock Tests 2022 Oversold Levels"))
+        tariffs = classify(candidate("Trump announces new tariffs, undeterred by midterms defeat"))
+        self.assertIsNotNone(earnings)
+        self.assertIsNotNone(tariffs)
+        self.assertEqual(earnings.title, "NVIDIA Beats Earnings Expectations")
+        self.assertEqual(tariffs.title, "Trump announces new tariffs")
+
     def test_ticker_alias_coverage(self):
         examples = {
             "NVDA": "Nvidia", "AMZN": "Amazon", "GOOGL": "Alphabet / Google", "MSFT": "Microsoft",
@@ -108,6 +116,105 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(classify(candidate("New semiconductor tariffs go into effect.", **trump_fields)).category, "TRUMP POST")
         self.assertIsNone(classify(candidate("Great visit with the team today.", **trump_fields)))
         self.assertIsNone(classify(candidate("AI is changing markets.", kind="social", account="POTUS", verified=True)))
+
+    def test_antigravity_holiday_reset_is_an_attributed_one_liner(self):
+        original = classify(candidate(
+            "Resetting Gemini quota for all Antigravity users for Thanksgiving! "
+            "We're very thankful for everyone building with us.",
+            url="https://x.com/_mohansolo/status/2125851902009311306",
+            kind="social", account="@_mohansolo", verified=True,
+        ))
+        wire = classify(candidate("Antigravity resets Gemini quota for all users for Thanksgiving"))
+        self.assertEqual((original.entity, original.category), ("Alphabet / Google", "AI ACCESS"))
+        self.assertEqual(original.title, "Antigravity resets Gemini quota for all users for Thanksgiving")
+        self.assertEqual(wire.title, original.title)
+        self.assertTrue(any(key.startswith("event:") for key in set(original.keys) & set(wire.keys)))
+
+        greeting = classify(candidate(
+            "Happy Thanksgiving! Resetting Gemini quota for everyone using Antigravity.",
+            kind="social", account="@_mohansolo", verified=True,
+        ))
+        self.assertEqual(greeting.category, "AI ACCESS")
+        self.assertEqual(greeting.title, "Resetting Gemini quota for everyone using Antigravity.")
+
+    def test_openai_usage_meter_correction_keeps_the_numbers(self):
+        openai = classify(candidate(
+            "We made a billing mistake at launch of GPT-6.2 that incorrectly discounted "
+            "GPT-6.2 Astra and Sol usage for most users.",
+            summary=(
+                "We've fixed this now, so the same work will use more of your plan's usage allowance. "
+                "Comparing to last week, you will reach your limits 40% faster on GPT-6.2 Astra "
+                "and 25% faster on Sol. Other models weren't affected."
+            ),
+            url="https://x.com/thsottiaux/status/2125784147889393806",
+            kind="social", account="@thsottiaux", verified=True,
+        ))
+        article = classify(candidate(
+            "OpenAI warns GPT-6.2 Astra will hit usage limits 40% faster because it fixed a bug",
+            source="BleepingComputer",
+        ))
+        full_post = classify(candidate(
+            "We made a billing mistake at launch of GPT-6.2 that incorrectly discounted "
+            "GPT-6.2 Astra and Sol usage for most users. We've fixed this now, so the same work "
+            "will use more of your plan's usage allowance. Comparing to last week, you will reach "
+            "your limits 40% faster on GPT-6.2 Astra and 25% faster on Sol.",
+            url="https://x.com/thsottiaux/status/2125784147889393806",
+            kind="social", account="@thsottiaux", verified=True,
+        ))
+        self.assertEqual((openai.entity, openai.category), ("OpenAI", "AI ACCESS"))
+        self.assertEqual(
+            openai.title,
+            "Usage limits reached 40% faster on GPT-6.2 Astra and 25% faster on Sol vs. last week",
+        )
+        self.assertEqual(full_post.title, openai.title)
+        tracked = classify(candidate(
+            "GPT-6.2 usage update. Compared with last week, you will hit limits "
+            "40% faster on GPT-6.2 Astra and 25% faster on Sol.",
+            source="Codex usage notices: X @thsottiaux via NextReset",
+            kind="social", account="@thsottiaux", verified=True,
+        ))
+        codex = classify(candidate(
+            "GPT-6.2 usage update for Codex. Compared with last week, you will hit limits "
+            "40% faster on GPT-6.2 Astra and 25% faster on Sol.",
+            kind="social", account="@thsottiaux", verified=True,
+        ))
+        self.assertEqual(
+            codex.title,
+            "Codex usage limits reached 40% faster on GPT-6.2 Astra and 25% faster on Sol vs. last week",
+        )
+        self.assertEqual(tracked.title, codex.title)
+        self.assertEqual(article.title, "GPT-6.2 Astra usage limits reached 40% faster")
+        self.assertTrue(any(key.startswith("event:") for key in set(openai.keys) & set(article.keys)))
+
+    def test_dev_tool_access_distinguishes_a_reset_from_a_limit_change(self):
+        cut = classify(candidate(
+            "Codex reduces usage limits for free accounts", url="https://example.org/codex/cut",
+        ))
+        grant = classify(candidate(
+            "OpenAI adds one banked reset for Go, Plus, Pro and Business",
+            url="https://example.org/codex/grant",
+        ))
+        self.assertEqual((cut.entity, cut.category), ("OpenAI", "AI ACCESS"))
+        self.assertEqual(grant.category, "AI ACCESS")
+        self.assertFalse(set(cut.keys) & set(grant.keys))
+        for title in (
+            "Antigravity quotas reset automatically every five hours",
+            "My Gemini quota reset early in Antigravity!",
+            "Codex might cut usage limits for free accounts",
+            "Reminder: OpenAI cut Codex quotas two weeks ago.",
+            "Happy Thanksgiving! We're grateful for everyone using Antigravity.",
+        ):
+            with self.subTest(title=title):
+                self.assertIsNone(classify(candidate(title)))
+                self.assertIsNone(classify(candidate(title, kind="social", account="@_mohansolo", verified=True)))
+
+    def test_social_release_omits_filler_sentences(self):
+        item = candidate(
+            "We just shipped Claude Code MCP support. It took a lot of work. "
+            "Huge thanks to everyone who helped!",
+            kind="social", account="@bcherny", verified=True,
+        )
+        self.assertEqual(classify(item).title, "We just shipped Claude Code MCP support.")
 
     def test_social_ai_dev_team_releases_pricing_outages_research_and_noise(self):
         positive = [
@@ -205,6 +312,23 @@ class RuleTests(unittest.TestCase):
         self.assertIsNone(classify(candidate("TSMC reports third quarter 2026 results"), allowed_entities=allowed))
         self.assertIsNone(classify(candidate("Broadcom approves share buyback"), allowed_entities=allowed))
         self.assertIsNone(classify(candidate("xAI launches Grok 6"), allowed_entities=allowed))
+
+    def test_policy_commentary_does_not_count_as_a_new_action(self):
+        for title in (
+            "NVIDIA AI Chip \u2014 US Export Controls Backfire as China Accelerates Tech Independence",
+            "Trump's New Tariffs Raise Concerns Over Farm Costs, Soybean Exports and Global Trade",
+        ):
+            with self.subTest(title=title):
+                self.assertIsNone(classify(candidate(title)))
+
+        for title, category in (
+            ("US tightens Nvidia export controls as past restrictions backfire", "REGULATORY"),
+            ("Nvidia says US export controls were tightened", "REGULATORY"),
+            ("Trump raises tariffs on soybean imports, drawing concern from farmers", "TRUMP NEWS"),
+            ("Trump announces tariffs on soybean imports as farmers raise concerns", "TRUMP NEWS"),
+        ):
+            with self.subTest(title=title):
+                self.assertEqual(classify(candidate(title)).category, category)
 
     def test_macro_voices_and_export_accusation(self):
         examples = {

@@ -25,7 +25,7 @@ This Python bot sends high-signal technology and market news to Telegram and, du
 
 1. Install the free **ntfy** app on Android or iOS. Generate a long random topic name in PowerShell with `'alerts-' + [guid]::NewGuid().ToString('N').Substring(0, 24)` and subscribe to that topic in the app. Treat this topic name like an unlisted link; anyone who knows it can read or publish to it. For ACL-protected self-hosted or supporter topics, also set `NTFY_TOKEN`. [ntfy configuration and access control](https://docs.ntfy.sh/config/#access-control)
 2. In `.env`, set `NOTIFICATION_CHANNELS=ntfy`, `NTFY_URL=https://ntfy.sh/<your-topic>`, and `NTFY_MIN_URGENCY=high` (receives both `HIGH` and `CRITICAL` alerts including earnings reminders and AI releases; set `critical` for `CRITICAL`-only).
-3. Lock your phone and run `.\.venv\Scripts\python.exe bot.py --test`. `CRITICAL` alerts use priority `5` and `HIGH` alerts use priority `4`. Each push uses a compact entity-first title (`Entity · Category`) and a clean one-liner headline body with no source/timestamp/URL clutter; tapping the notification opens the article link via `X-Click`. Confirm the alert rings on your phone. [ntfy message priority](https://docs.ntfy.sh/publish/#message-priority)
+3. Lock your phone and run `.\.venv\Scripts\python.exe bot.py --test`. `CRITICAL` alerts use priority `5` and `HIGH` alerts use priority `4`. Each push uses a compact entity-first title (`Entity · Category`) and a one-line headline body capped at 160 characters. Tapping the notification opens the article link via `X-Click`. Confirm the alert rings on your phone. [ntfy message priority](https://docs.ntfy.sh/publish/#message-priority)
 
 ### WhatsApp (optional)
 
@@ -102,7 +102,7 @@ For a timestamp published by investor relations, create `earnings_schedule.json`
 
 ### X and Truth Social posts
 
-Built-in `$0` X and Truth Social monitoring runs automatically via Google News RSS queries for the tracked AI lab/dev accounts and Truth Social posts—no API key or third-party bridge is required.
+Built-in `$0` X and Truth Social monitoring uses Google News RSS queries for tracked accounts. A targeted search covers changes to AI tool quotas and usage limits. For Antigravity and Codex, NextReset discovers announcement links and FxTwitter supplies the public post text. These alerts link to the original post.
 
 If you also want direct first-party social polling:
 

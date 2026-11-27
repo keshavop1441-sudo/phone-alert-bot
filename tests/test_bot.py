@@ -24,7 +24,7 @@ from bot import (
 )
 from config import Settings
 from models import Alert, Candidate, EarningsEvent
-from notifier import DeliveryDeferred, DeliveryError
+from notifier import DeliveryDeferred, DeliveryError, Notifier
 from state import AlertState, tokens_similar
 
 
@@ -283,6 +283,47 @@ class BotTests(unittest.TestCase):
             (1, 0),
         )
         self.notifier.send.assert_called_once_with("ntfy", burry_critical)
+
+    def test_access_changes_get_a_slot_among_same_urgency_company_news(self):
+        launch = Alert(
+            "OpenAI launches a new model", "https://example.com/model", "OpenAI",
+            "AI RELEASE", "HIGH", "OpenAI", ("url:model",),
+        )
+        research = replace(launch, title="OpenAI publishes new benchmarks", keys=("url:benchmarks",))
+        access = replace(
+            launch, title="Codex GPT-6.2 reaches usage limits faster",
+            category="AI ACCESS", keys=("url:codex-usage",),
+        )
+        self.assertEqual(deliver([launch, research, access], self.settings, self.notifier, NOW, False), (2, 0))
+        self.assertEqual(
+            [call.args[1] for call in self.notifier.send.call_args_list],
+            [access, launch],
+        )
+
+    def test_distinct_identified_usage_changes_survive_similar_wording(self):
+        access = Alert(
+            "GPT-6.2 Codex usage limits reached 40% faster for Astra",
+            "https://example.com/usage-1", "OpenAI", "AI ACCESS",
+            "HIGH", "OpenAI", ("url:1", "event:astra-40"),
+        )
+        duplicate = replace(access, title="Codex users hit Astra limits sooner", keys=("url:2", "event:astra-40"))
+        different = replace(
+            access, title="GPT-6.2 Codex usage limits reached 30% faster for Astra",
+            keys=("url:3", "event:astra-30"),
+        )
+        self.assertTrue(tokens_similar(_story_tokens(access.entity, access.title), _story_tokens(different.entity, different.title)))
+        self.assertEqual(deliver([access, duplicate], self.settings, self.notifier, NOW, False), (1, 0))
+        later = NOW + timedelta(minutes=20)
+        self.assertEqual(deliver([duplicate, different], self.settings, self.notifier, later, False), (1, 0))
+        self.assertEqual([call.args[1] for call in self.notifier.send.call_args_list], [access, different])
+
+    def test_dry_run_honors_destination_urgency_without_writing_state(self):
+        settings = replace(self.settings, notification_channels=("ntfy",), ntfy_min_urgency="critical")
+        output = StringIO()
+        with redirect_stdout(output):
+            deliver([ALERT, replace(ALERT, urgency="CRITICAL")], settings, Notifier(settings), NOW, True)
+        self.assertEqual(output.getvalue().splitlines(), [f"Nvidia · GOVERNANCE | {ALERT.title}"])
+        self.assertFalse(self.path.exists())
 
     def test_company_alerts_prioritized_over_commentators_and_capped_at_two(self):
         cramer = Alert(

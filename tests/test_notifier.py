@@ -11,7 +11,7 @@ import requests
 
 from config import ConfigurationError, Settings
 from models import Alert
-from notifier import DeliveryDeferred, DeliveryError, Notifier
+from notifier import DeliveryDeferred, DeliveryError, Notifier, _ntfy_body
 from state import AlertState, WHATSAPP_DAILY_LIMIT
 
 
@@ -129,6 +129,12 @@ class NotifierTests(unittest.TestCase):
         self.assertNotIn("\n", body)
         self.assertNotIn("http", body)
         self.assertEqual(post.call_args.kwargs["headers"]["X-Click"], ALERT.url)
+
+    def test_ntfy_bounds_direct_alerts_without_cutting_a_word(self):
+        title = "A" * 150 + " confirmed update with more detail"
+        body = _ntfy_body(replace(ALERT, title=title))
+        self.assertEqual(body, "A" * 150 + "…")
+        self.assertLessEqual(len(body), 160)
 
     @patch("notifier.requests.post")
     def test_ntfy_idn_click_url_is_punycoded_and_ascii_safe(self, post):

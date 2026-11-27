@@ -131,7 +131,20 @@ AI_PRODUCT_TRIGGER_TERMS = (
     '"open weights" OR benchmark OR Claude OR Gemini OR GPT OR Codex OR Llama OR Qwen OR '
     'DeepSeek OR Kimi OR GLM OR Inkling OR "API pricing" OR "price cut" OR outage'
 )
+AI_USAGE_TRIGGER_TERMS = (
+    '"quota reset" OR "resets quota" OR "resetting Gemini quota" OR "usage allowance" OR '
+    '"usage limits" OR "rate limits" OR "banked reset" OR "billing mistake" OR "free tier"'
+)
 COMPANY_CATALYST_NEWS_GROUPS = (
+    (
+        "AI Tool Usage",
+        (
+            ("Alphabet / Google", '"Antigravity" OR "Gemini CLI" OR "Gemini API"'),
+            ("OpenAI", '"OpenAI" OR "ChatGPT" OR "Codex"'),
+            ("Anthropic", '"Claude Code" OR "Anthropic"'),
+        ),
+        AI_USAGE_TRIGGER_TERMS,
+    ),
     (
         "Semiconductors & AI Chips",
         (
@@ -204,6 +217,12 @@ SOCIAL_NEWS_GROUPS = (
     ("Michael Burry", "Michael Burry", "x", ("michaeljburry",)),
     ("Donald Trump", "Donald Trump", "truth", ("realDonaldTrump",)),
 )
+USAGE_ANNOUNCEMENT_FEEDS = (
+    ("Antigravity usage notices", "https://nextreset.org/api/v1/antigravity/events.json", "_mohansolo"),
+    ("Codex usage notices", "https://nextreset.org/api/v1/events.json", "thsottiaux"),
+)
+USAGE_TRACKER_CACHE_SECONDS = 5 * 60
+_usage_tracker_cache: dict[str, tuple[float, list]] = {}
 WEIGHT_TAGS = {"safetensors", "pytorch", "gguf", "mlx", "onnx", "diffusers", "tensorflow", "flax", "jax"}
 ACCESSION = re.compile(r"\b(\d{10}-\d{2}-\d{6})\b")
 FILING_FORM = re.compile(r"^\s*(8-K(?:/A)?)\s+-", re.I)
@@ -632,6 +651,92 @@ def _original_post(link: str, platform: str, account: str, bridge_url: str) -> t
     return canonical.format(*match.groups()), match.group(2)
 
 
+def _recent_usage_posts(
+    events: list, account: str, cutoff: datetime, latest: datetime,
+) -> list[tuple[str, str, datetime]]:
+    posts: dict[str, tuple[str, str, datetime]] = {}
+    for event in events:
+        if not isinstance(event, dict) or event.get("lifecycle") not in ("announced", "rolling_out", "confirmed"):
+            continue
+        evidence = event.get("evidence")
+        if not isinstance(evidence, list):
+            continue
+        for item in evidence:
+            if not isinstance(item, dict):
+                continue
+            link = item.get("sourceUrl")
+            if not isinstance(link, str):
+                continue
+            original = _original_post(link, "x", account, "https://x.com")
+            if original is None:
+                continue
+            stamp = _iso_datetime(item.get("publishedAt"))
+            if stamp is None:
+                continue
+            if cutoff <= stamp <= latest:
+                url, post_id = original
+                posts.setdefault(post_id, (url, post_id, stamp))
+            # A later confirmation of the same event can omit the quota change.
+            break
+    return sorted(posts.values(), key=lambda post: post[2], reverse=True)
+
+
+def _usage_tracker_events(url: str, timeout: float) -> list:
+    cached = _usage_tracker_cache.get(url)
+    if cached is not None and time.monotonic() < cached[0]:
+        return cached[1]
+    payload = _get(url, timeout).json()
+    events = payload.get("events") if isinstance(payload, dict) else None
+    if not isinstance(events, list):
+        raise ValueError("Usage tracker did not return an events list")
+    _usage_tracker_cache[url] = (time.monotonic() + USAGE_TRACKER_CACHE_SECONDS, events)
+    return events
+
+
+def fetch_usage_announcements(
+    now: datetime, *, name: str, url: str, account: str, timeout: float, window_minutes: int,
+) -> list[Candidate]:
+    # The public tracker discovers post IDs. Fetch the full attributed post instead
+    # of turning the tracker's reset metadata into a claim about usage or pricing.
+    timeout = min(timeout, 4)
+    events = _usage_tracker_events(url, timeout)
+    cutoff = now - timedelta(minutes=window_minutes)
+    posts = _recent_usage_posts(events, account, cutoff, now + timedelta(minutes=5))
+    items = []
+    last_error = None
+    for post_url, post_id, stamp in posts[:2]:
+        try:
+            result = _get(f"https://api.fxtwitter.com/{account}/status/{post_id}", timeout).json()
+            post = result.get("tweet") if isinstance(result, dict) else None
+            if not isinstance(post, dict):
+                raise ValueError("Post mirror did not return a post")
+            author = post.get("author")
+            link = post.get("url")
+            body = post.get("text")
+            if (
+                str(post.get("id")) != post_id
+                or not isinstance(author, dict)
+                or str(author.get("screen_name", "")).lower() != account
+                or not isinstance(link, str)
+                or _original_post(link, "x", account, "https://x.com") != (post_url, post_id)
+                or not isinstance(body, str)
+                or not body.strip()
+            ):
+                raise ValueError("Post mirror did not match the announced post")
+        except (requests.RequestException, ValueError) as error:
+            last_error = error
+            LOG.warning("Public post lookup failed for @%s (%s).", account, type(error).__name__)
+            continue
+        items.append(Candidate(
+            title=body[:230], url=post_url, source=f"{name}: X @{account} via NextReset", kind="social",
+            published_at=stamp, summary=body[:3000], entity=SOCIAL_ACCOUNTS[account],
+            external_id=f"x:{post_id}", account=account, verified=True,
+        ))
+    if last_error is not None and not items:
+        raise last_error
+    return items
+
+
 def fetch_rss_bridge(_now: datetime, *, platform: str, account: str, url: str,
                      timeout: float) -> list[Candidate]:
     if platform not in {"x", "truth"} or account not in SOCIAL_ACCOUNTS:
@@ -840,6 +945,17 @@ def get_sources(settings: Settings) -> list[Source]:
         (name, partial(fetch_official_rss, name=name, url=url, entity=entity, timeout=timeout, verified=False))
         for name, url, entity in OFFICIAL_MIRROR_FEEDS
         if entity in enabled
+    )
+    sources.extend(
+        (
+            name,
+            partial(
+                fetch_usage_announcements, name=name, url=url, account=account,
+                timeout=timeout, window_minutes=settings.news_max_age_minutes,
+            ),
+        )
+        for name, url, account in USAGE_ANNOUNCEMENT_FEEDS
+        if SOCIAL_ACCOUNTS[account] in enabled
     )
     for group, entries in NEWS_GROUP_QUERIES.items():
         fragments = [fragment for entity, fragment in entries if entity in enabled]

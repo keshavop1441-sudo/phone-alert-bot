@@ -36,6 +36,7 @@ from sources import (
     fetch_rss_bridge,
     fetch_sec_atom,
     fetch_sec_company,
+    fetch_usage_announcements,
     fetch_x_api,
     get_sources,
 )
@@ -216,6 +217,95 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(event.starts_at.utcoffset(), timedelta(hours=-5))
         self.assertEqual(event.timing, "call")
         self.assertEqual(event.period, "FY27 Q4")
+
+    def test_usage_tracker_retrieves_original_antigravity_and_codex_announcements(self):
+        now = datetime(2026, 11, 26, 8, 30, tzinfo=UTC)
+        notices = (
+            (
+                "Antigravity usage notices", "_mohansolo", "Alphabet / Google", "2125851902009311306",
+                "2026-11-26T07:19:24Z",
+                "Resetting Gemini quota for all Antigravity users for Thanksgiving!",
+            ),
+            (
+                "Codex usage notices", "thsottiaux", "OpenAI", "2125784147889393806",
+                "2026-11-26T02:50:10Z",
+                "Comparing to last week, you will reach your limits 40% faster on GPT-6.2 Astra and 25% faster on Sol.",
+            ),
+        )
+        for name, account, entity, post_id, stamp, body in notices:
+            with self.subTest(account=account):
+                url = f"https://x.com/{account}/status/{post_id}"
+                event = {"lifecycle": "confirmed", "evidence": [
+                    {"sourceUrl": f"https://unrelated.example/{account}/status/123", "publishedAt": stamp},
+                    {"sourceUrl": url, "publishedAt": stamp},
+                    {"sourceUrl": f"https://x.com/{account}/status/999", "publishedAt": stamp},
+                ]}
+                post = {"id": post_id, "url": url, "author": {"screen_name": account}, "text": body}
+                with (
+                    patch("sources._usage_tracker_cache", {}),
+                    patch("sources._get", side_effect=[
+                        json_response({"events": [event, event]}), json_response({"tweet": post}),
+                    ]) as get,
+                ):
+                    alerts = fetch_usage_announcements(
+                        now, name=name, url="https://nextreset.org/api/v1/events.json", account=account,
+                        timeout=10, window_minutes=360,
+                    )
+                self.assertEqual(get.call_count, 2)
+                get.assert_called_with(f"https://api.fxtwitter.com/{account}/status/{post_id}", 4)
+                self.assertEqual(len(alerts), 1)
+                candidate = alerts[0]
+                self.assertEqual(candidate.title, body)
+                self.assertEqual(candidate.summary, body)
+                self.assertEqual(candidate.source, f"{name}: X @{account} via NextReset")
+                self.assertEqual(candidate.published_at, datetime.fromisoformat(stamp))
+                self.assertEqual((candidate.account, candidate.entity, candidate.url), (account, entity, url))
+                self.assertEqual((candidate.kind, candidate.external_id, candidate.verified), ("social", f"x:{post_id}", True))
+
+    def test_usage_tracker_skips_old_events_and_bounds_post_mirror_errors(self):
+        account = "thsottiaux"
+        tracker = "https://nextreset.org/api/v1/events.json"
+
+        def event(post_id, age):
+            return {"lifecycle": "confirmed", "evidence": [{
+                "sourceUrl": f"https://twitter.com/{account}/status/{post_id}",
+                "publishedAt": (NOW - timedelta(minutes=age)).isoformat(),
+            }]}
+
+        post = {
+            "id": "200", "url": f"https://x.com/{account}/status/200",
+            "author": {"screen_name": "unrelated"}, "text": "Banked reset is online.",
+        }
+        with (
+            patch("sources._usage_tracker_cache", {}),
+            patch("sources._get", side_effect=[
+                json_response({"events": [event(400, 500), event(100, 2), event(200, 1), event(300, 3)]}),
+                json_response({"tweet": post}), requests.Timeout(),
+            ]) as get,
+            self.assertLogs("sources", level="WARNING"),
+            self.assertRaises(requests.Timeout),
+        ):
+            fetch_usage_announcements(
+                NOW, name="Codex usage notices", url=tracker, account=account, timeout=10, window_minutes=360,
+            )
+        self.assertEqual([call.args[0] for call in get.call_args_list], [
+            tracker, f"https://api.fxtwitter.com/{account}/status/200",
+            f"https://api.fxtwitter.com/{account}/status/100",
+        ])
+
+    def test_usage_tracker_snapshots_are_separate_and_reused_for_five_minutes(self):
+        feeds = dict(get_sources(Settings()))
+        with (
+            patch("sources._usage_tracker_cache", {}),
+            patch("sources.time.monotonic", return_value=1000) as monotonic,
+            patch("sources._get", return_value=json_response({"events": []})) as get,
+        ):
+            for elapsed in (0, 180, 300):
+                monotonic.return_value = 1000 + elapsed
+                for name in ("Codex usage notices", "Antigravity usage notices"):
+                    self.assertEqual(feeds[name](NOW + timedelta(seconds=elapsed)), [])
+                self.assertEqual(get.call_count, 4 if elapsed == 300 else 2)
+        self.assertEqual(len({call.args[0] for call in get.call_args_list}), 2)
 
     def test_get_sources_scopes_to_enabled_entities(self):
         names = {name for name, _ in get_sources(Settings(sec_user_agent="Test test@example.org"))}
@@ -494,6 +584,9 @@ class SourceTests(unittest.TestCase):
             "Google News: Memory & Foundry",
             "Google News: Cloud & AI Products",
             "Google News: AI Labs Releases & Funding",
+            "Google News: AI Tool Usage",
+            "Antigravity usage notices",
+            "Codex usage notices",
         ):
             self.assertIn(expected, names)
         for term in ("acquires", "partnership", "funding", "valuation", "IPO", "layoffs", "outage"):
@@ -510,7 +603,7 @@ class SourceTests(unittest.TestCase):
         for company in DEFAULT_ENABLED_ENTITIES:
             if company not in {"Jim Cramer", "Michael Burry", "Donald Trump", "US Inflation", "Fed Rate"}:
                 self.assertIn(company, covered_companies)
-        self.assertEqual(len(COMPANY_CATALYST_NEWS_GROUPS), 4)
+        self.assertEqual(len(COMPANY_CATALYST_NEWS_GROUPS), 5)
 
 
 if __name__ == "__main__":
