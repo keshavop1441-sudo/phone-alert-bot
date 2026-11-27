@@ -18,11 +18,12 @@ class RuleTests(unittest.TestCase):
             classify(candidate("NVIDIA Beats Earnings Expectations as Stock Tests 2022 Oversold Levels"))
         )
         earnings = classify(candidate("NVIDIA Reports Q3 Earnings as Stock Tests 2022 Oversold Levels"))
-        tariffs = classify(candidate("Trump announces new tariffs, undeterred by midterms defeat"))
+        self.assertIsNone(classify(candidate("Trump announces new tariffs, undeterred by midterms defeat")))
+        tariffs = classify(candidate("Trump imposes 25% tariffs on imported chips, undeterred by midterms defeat"))
         self.assertIsNotNone(earnings)
         self.assertIsNotNone(tariffs)
         self.assertEqual(earnings.title, "NVIDIA Reports Q3 Earnings")
-        self.assertEqual(tariffs.title, "Trump announces new tariffs")
+        self.assertEqual(tariffs.title, "Trump imposes 25% tariffs on imported chips")
 
     def test_ticker_alias_coverage(self):
         examples = {
@@ -340,6 +341,16 @@ class RuleTests(unittest.TestCase):
         self.assertIsNone(classify(candidate("Nvidia could halt server shipments to Southeast Asia", source="Reuters")))
         attributed = classify(candidate(f"{headline}, FT reports", source="Reuters"))
         self.assertEqual(attributed.title, f"{headline}, FT reports")
+
+    def test_broad_formal_tariff_proposal_and_imposition_have_distinct_alerts(self):
+        proposed = "Trump proposes new tariffs on 14 trading partners including China and the EU"
+        proposal = classify(candidate(proposed, source="Reuters", url="https://example.org/official-proposal"))
+        enacted = classify(candidate("Trump imposes 20% tariffs on imports from China",
+                                     source="Reuters", url="https://example.org/official-imposition"))
+        self.assertEqual((proposal.title, proposal.urgency), (proposed, "HIGH"))
+        self.assertEqual(enacted.urgency, "CRITICAL")
+        self.assertTrue(set(proposal.keys).isdisjoint(enacted.keys))
+        self.assertIsNone(classify(candidate(proposed, source="Unknown blog")))
 
     def test_policy_comments_proposals_and_local_zoning_do_not_alert(self):
         titles = (

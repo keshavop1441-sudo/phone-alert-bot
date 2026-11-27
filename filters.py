@@ -364,7 +364,7 @@ MATERIAL_SHIPMENT_HALT = re.compile(
     re.I,
 )
 MATERIAL_SHIPMENT_CONTEXT = re.compile(r"\b(?:chips?|servers?|semiconductors?|accelerators?|gpus?)\b", re.I)
-MATERIAL_SHIPMENT_REPORTERS = frozenset({
+MAJOR_WIRE_PUBLISHERS = frozenset({
     "reuters", "financial times", "ft", "bloomberg", "bloomberg news", "wall street journal", "wsj",
     "associated press", "ap news",
 })
@@ -637,6 +637,20 @@ TRUMP_UNCONFIRMED_ACTION = re.compile(
     r"\b(?:proposed|draft|possible|potential)\b(?:[ -]+\w+){0,2}\s+"
     r"(?:tariffs?|sanctions|export controls?|chip bans?)\b",
     re.I,
+)
+TRUMP_TARIFF = re.compile(r"\b(?:tariffs?|import duties)\b", re.I)
+TRUMP_TARIFF_SCOPE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:%(?!\w)|percent\b)|"
+    r"\b(?:tariffs?|import duties)\s+(?:on|against|targeting)\s+(?!(?:all|most)\s+fronts?\b)\S+|"
+    r"\b(?:nationwide|all imports|\d{2,} (?:countries|economies|trading partners))\b",
+    re.I,
+)
+TRUMP_FORMAL_PROPOSAL = re.compile(
+    r"\bpropos(?:es|ed)\b[^.!?]{0,55}\b(?:tariffs?|import duties)\b", re.I,
+)
+TRUMP_APPLIED_TARIFF = re.compile(
+    r"\b(?:imposes?|imposed|enacts?|enacted|slaps?|slapped|lifts?|lifted|"
+    r"implements?|implemented|takes? effect|goes? into effect)\b", re.I,
 )
 TRUMP_POLICY = re.compile(
     r"\b(?:tariffs?|trade deal|trade agreement|trade war|sanctions|export controls?|chip bans?|"
@@ -911,7 +925,7 @@ def _governance_identity(family: str, text: str) -> str:
     return ""
 
 
-def _macro_or_voice_match(title: str, hinted_entity: str, verified: bool) -> tuple[str, str, str, str] | None:
+def _macro_or_voice_match(title: str, hinted_entity: str, verified: bool, source: str) -> tuple[str, str, str, str] | None:
     if title.rstrip().endswith("?") or MACRO_NOISE.search(title):
         return None
     if verified and hinted_entity == "Fed Rate" and (
@@ -936,6 +950,15 @@ def _macro_or_voice_match(title: str, hinted_entity: str, verified: bool) -> tup
             return "Jim Cramer", "JIM CRAMER", "HIGH", "cramer-market"
     trump_match = TRUMP_MENTION.search(title)
     if (
+        trump_match and trump_match.start() <= 30
+        and (verified or _words(source) in MAJOR_WIRE_PUBLISHERS)
+        and TRUMP_FORMAL_PROPOSAL.search(title)
+        and TRUMP_TARIFF_SCOPE.search(title)
+        and not SPECULATIVE_EVENT.search(title)
+        and not TRUMP_NOISE.search(title)
+    ):
+        return "Donald Trump", "TRUMP NEWS", "HIGH", "trump-tariff-proposal"
+    if (
         trump_match
         and not TRUMP_NOISE.search(title)
         and not TRUMP_UNCONFIRMED_ACTION.search(title)
@@ -946,6 +969,11 @@ def _macro_or_voice_match(title: str, hinted_entity: str, verified: bool) -> tup
         )
         and TRUMP_POLICY.search(title)
     ):
+        if (
+            TRUMP_TARIFF.search(title) and not verified
+            and not (TRUMP_TARIFF_SCOPE.search(title) or TRUMP_APPLIED_TARIFF.search(title))
+        ):
+            return None
         urgency = "CRITICAL" if TRUMP_CRITICAL.search(title) else "HIGH"
         family = (
             "trump-tariffs" if re.search(r"\b(?:tariffs?|trade deal|trade agreement|trade war|sanctions)\b", title, re.I)
@@ -982,11 +1010,13 @@ def _macro_or_voice_match(title: str, hinted_entity: str, verified: bool) -> tup
     return None
 
 
-def _news_match(title: str, hinted_entity: str, *, verified: bool = False) -> tuple[str, str, str, str] | None:
+def _news_match(
+    title: str, hinted_entity: str, *, verified: bool = False, source: str = "",
+) -> tuple[str, str, str, str] | None:
     if title.rstrip(" \"'”’").endswith("?") or NOISE.search(title):
         return None
 
-    macro_match = _macro_or_voice_match(title, hinted_entity, verified)
+    macro_match = _macro_or_voice_match(title, hinted_entity, verified, source)
     if macro_match is not None:
         return macro_match
 
@@ -1224,7 +1254,7 @@ def _classification(candidate: Candidate, title: str) -> tuple[str, str, str, st
         case "news":
             if not candidate.verified and _is_low_quality_publisher(candidate.source):
                 return None
-            return _news_match(title, hinted_entity, verified=candidate.verified)
+            return _news_match(title, hinted_entity, verified=candidate.verified, source=candidate.source)
         case "filing":
             return _filing_match(candidate, title, hinted_entity)
         case "regulator":
@@ -1433,7 +1463,7 @@ def classify(
         return None
     shipment = (
         candidate.kind == "news"
-        and (candidate.verified or _words(candidate.source) in MATERIAL_SHIPMENT_REPORTERS)
+        and (candidate.verified or _words(candidate.source) in MAJOR_WIRE_PUBLISHERS)
         and MATERIAL_SHIPMENT_HALT.search(title)
         and MATERIAL_SHIPMENT_CONTEXT.search(title)
         and not NOISE.search(LEADING_ISSUER.sub("", title))
