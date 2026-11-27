@@ -17,7 +17,7 @@ export async function dispatchPoll(env, now = Date.now(), send = fetch) {
   };
   const recent = await send(
     `${origin}${workflow}/runs?branch=main&per_page=5`,
-    { headers, redirect: "error", signal: AbortSignal.timeout(requestLimitMs) },
+    { headers, redirect: "manual", signal: AbortSignal.timeout(requestLimitMs) },
   );
   if (!recent.ok) {
     throw new Error(`GitHub workflow lookup failed (HTTP ${recent.status}).`);
@@ -43,7 +43,7 @@ export async function dispatchPoll(env, now = Date.now(), send = fetch) {
     method: "POST",
     headers: { ...headers, "Content-Type": "application/json" },
     body: JSON.stringify({ ref: "main", inputs: { dry_run: false, external_timer: true } }),
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(requestLimitMs),
   });
   if (dispatch.status === 204) {

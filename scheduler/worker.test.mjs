@@ -34,7 +34,8 @@ test("an empty or stale run list starts the live workflow on main", async () => 
   const send = github.requests[1];
   assert.equal(send.url.hostname, "api.github.com");
   assert.equal(send.options.method, "POST");
-  assert.equal(send.options.redirect, "error");
+  assert.equal(github.requests[0].options.redirect, "manual");
+  assert.equal(send.options.redirect, "manual");
   assert.deepEqual(JSON.parse(send.options.body), {
     ref: "main", inputs: { dry_run: false, external_timer: true },
   });
@@ -69,6 +70,29 @@ test("missing permissions and rejected dispatch fail without a blind retry", asy
   await assert.rejects(dispatchPoll({}, now, unauthorized), {
     message: "The GitHub Actions secret is missing or invalid.",
   });
+});
+
+test("redirects from either GitHub endpoint stop at the original response", async () => {
+  const redirect = () => new Response(null, {
+    status: 302,
+    headers: { Location: "https://example.invalid" },
+  });
+  const lookups = [];
+  await assert.rejects(dispatchPoll(fakeSecret, now, async (url, options) => {
+    lookups.push({ url, options });
+    return redirect();
+  }), { message: "GitHub workflow lookup failed (HTTP 302)." });
+  assert.equal(lookups.length, 1);
+  assert.equal(lookups[0].options.redirect, "manual");
+  assert.equal(new URL(lookups[0].url).hostname, "api.github.com");
+
+  const github = mockGitHub([], redirect());
+  await assert.rejects(dispatchPoll(fakeSecret, now, github.send), {
+    message: "GitHub rejected the workflow dispatch (HTTP 302).",
+  });
+  assert.equal(github.requests.length, 2);
+  assert.equal(github.requests[1].options.redirect, "manual");
+  assert.equal(github.requests[1].url.hostname, "api.github.com");
 });
 
 test("the timer is private and reserves two minutes per slot under the free ceiling", () => {
