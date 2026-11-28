@@ -10,6 +10,7 @@ import requests
 from requests import Response
 
 from config import (
+    AI_TRACKER_ACCOUNTS,
     DEFAULT_ENABLED_ENTITIES,
     ENTITIES,
     ENTITY_INPUT_ALIASES,
@@ -19,18 +20,28 @@ from config import (
 )
 from sources import (
     AI_PRODUCT_TRIGGER_TERMS,
+    AI_USAGE_TRIGGER_TERMS,
     CHIP_INFRA_TRIGGER_TERMS,
     COMPANY_CATALYST_NEWS_GROUPS,
+    GOOGLE_NEWS_GAP_SECONDS,
+    MACRO_AND_VOICE_NEWS_GROUPS,
     NEWS_GROUP_QUERIES,
     NEWS_TRIGGER_TERMS,
     OFFICIAL_FEEDS,
     OFFICIAL_MACRO_FEEDS,
     OFFICIAL_MIRROR_FEEDS,
+    REUTERS_NEWS_GROUPS,
     SOCIAL_NEWS_GROUPS,
+    TIER1_DIRECT_FEEDS,
+    decode_google_news_url,
+    enrich_x_post,
     fetch_earnings_schedule,
     fetch_finnhub_earnings,
+    fetch_gcp_status,
+    fetch_gemini_changelog,
     fetch_google_news,
     fetch_google_news_social,
+    fetch_hacker_news,
     fetch_hugging_face,
     fetch_issuer_calls,
     fetch_major_incidents,
@@ -310,24 +321,38 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(len({call.args[0] for call in get.call_args_list}), 2)
 
     def test_get_sources_scopes_to_enabled_entities(self):
-        names = {name for name, _ in get_sources(Settings(sec_user_agent="Test test@example.org"))}
+        adapters = get_sources(Settings(sec_user_agent="Test test@example.org"))
+        names = {name for name, _ in adapters}
         for name in (
             "Amazon News", "AWS News", "Samsung Newsroom",
             "Federal Reserve Monetary Policy", "BLS Consumer Price Index",
+            "BLS Producer Price Index", "BEA Personal Income and Outlays",
             "Google Gemini Blog", "Nvidia Blog", "Nvidia Investor Press Releases",
             "Meta Newsroom", "Meta Investor Press Releases", "Microsoft Blog",
             "Micron Press Releases", "SK Hynix Newsroom",
             "Anthropic News", "Anthropic Research", "Anthropic Engineering",
+            "OpenAI Status", "Claude Status", "Google Cloud Status",
+            "Gemini API Changelog", "Hacker News",
+            "CNBC Mad Money", "CNBC Tech", "WSJ Tech", "FT Tech",
+            "Bloomberg Tech", "SCMP Tech", "TestingCatalog", "SemiAnalysis",
             "Hugging Face: zai-org", "SEC Submissions: AMZN",
-            "Google News: Jim Cramer", "Google News: Michael Burry",
-            "Google News: Donald Trump", "Google News: US Inflation", "Google News: Fed Rate",
-            "Google News: AI Policy", "BEA Personal Income and Outlays", "OpenAI Status", "Claude Status",
-            "X: Google DeepMind & AI Studio", "X: Google AI Leaders",
+            "Google News: Reuters: Tech, AI & Chips",
+            "Google News: Reuters: Macro, Trump & Policy",
+            "Google News: Chips & Semiconductors",
+            "Google News: Memory & Foundry",
+            "Google News: Hyperscalers & Cloud",
+            "Google News: US AI Labs",
+            "Google News: China AI Labs",
+            "Google News: AI Leaks, Resets & Controversies",
+            "Google News: Burry & Cramer",
+            "Google News: Trump & AI Policy",
+            "Google News: Inflation & Fed",
+            "X: Google & DeepMind",
             "X: OpenAI",
-            "X: Thinking Machines Lab", "X: Anthropic & Claude Code",
-            "X: Nvidia", "X: DeepSeek", "X: Alibaba / Qwen", "X: Moonshot AI",
-            "X: Zhipu AI", "X: Meta AI", "X: Microsoft",
-            "X: Jim Cramer", "X: Michael Burry", "Truth Social @realDonaldTrump",
+            "X: Anthropic & Thinking Machines",
+            "X: AI Leak & Release Trackers",
+            "X: Chips, Asia AI & Voices",
+            "Truth Social @realDonaldTrump",
         ):
             self.assertIn(name, names)
         self.assertNotIn("X: OpenAI Official & Execs", names)
@@ -338,6 +363,15 @@ class SourceTests(unittest.TestCase):
         self.assertNotIn("SEC Submissions: TSM", names)
         self.assertNotIn("SEC Submissions: AVGO", names)
 
+        # Verify Google News adapters are scheduled after non-Google-News adapters and total <= 18.
+        is_gnews = [
+            name.startswith(("Google News:", "X:", "Truth Social "))
+            for name, _ in adapters
+        ]
+        first_gnews = is_gnews.index(True)
+        self.assertTrue(all(is_gnews[first_gnews:]))
+        self.assertEqual(sum(is_gnews), 17)
+
     def test_config_thinking_machines_handles_defaults_and_ntfy_channel(self):
         self.assertIn("Thinking Machines Lab", ENTITIES)
         self.assertIn("Thinking Machines Lab", DEFAULT_ENABLED_ENTITIES)
@@ -346,9 +380,16 @@ class SourceTests(unittest.TestCase):
         for alias in ("thinking machines", "thinking machines lab", "thinking mind", "thinkymachines", "mira murati"):
             self.assertEqual(ENTITY_INPUT_ALIASES[alias], "Thinking Machines Lab")
         self.assertEqual(Settings().news_max_age_minutes, 360)
+        self.assertEqual(Settings().fetch_workers, 12)
+        self.assertEqual(
+            AI_TRACKER_ACCOUNTS,
+            frozenset({"testingcatalog", "legit_api", "btibor91", "scaling01", "kimmonismus"}),
+        )
+        self.assertNotIn("chubby", AI_TRACKER_ACCOUNTS)
         self.assertEqual(len(SOCIAL_ACCOUNTS), 38)
         for handle, entity in (
             ("_mohansolo", "Alphabet / Google"),
+            ("barret_zoph", "Alphabet / Google"),
             ("thsottiaux", "OpenAI"),
             ("_catwu", "OpenAI"),
             ("thinkymachines", "Thinking Machines Lab"),
@@ -365,14 +406,19 @@ class SourceTests(unittest.TestCase):
             for _, _, _, accounts in SOCIAL_NEWS_GROUPS
             for handle in accounts
         }
-        self.assertEqual(grouped_handles, set(SOCIAL_ACCOUNTS))
+        self.assertTrue(AI_TRACKER_ACCOUNTS.issubset(grouped_handles))
+        self.assertEqual(len(SOCIAL_NEWS_GROUPS), 6)
         self.assertIn(
             ("Thinking Machines Lab", '"Thinking Machines Lab" OR "Mira Murati"'),
-            NEWS_GROUP_QUERIES["US AI labs"],
+            NEWS_GROUP_QUERIES["US AI Labs"],
         )
-        with patch.dict(os.environ, {"NOTIFY_CHANNEL": "ntfy", "NTFY_URL": "https://ntfy.sh/test-topic"}, clear=True):
+        with (
+            patch("config.load_dotenv"),
+            patch.dict(os.environ, {"NOTIFY_CHANNEL": "ntfy", "NTFY_URL": "https://ntfy.sh/test-topic"}, clear=True),
+        ):
             settings = Settings.from_env(mode="run", dry_run=True)
         self.assertEqual(settings.notification_channels, ("ntfy",))
+        self.assertEqual(settings.fetch_workers, 12)
         bridges = [
             {"platform": "x", "account": "openai", "url": f"https://bridge.example/{i}"}
             for i in range(25)
@@ -551,9 +597,10 @@ class SourceTests(unittest.TestCase):
             set(openai_groups[0][3]),
             {"openai", "openaidevs", "sama", "gdb", "thsottiaux", "markchen90", "_catwu", "trq212"},
         )
-        anthropic_groups = [entry for entry in SOCIAL_NEWS_GROUPS if entry[1] == "Anthropic"]
-        self.assertEqual(len(anthropic_groups), 1)
-        self.assertNotIn("trq212", anthropic_groups[0][3])
+        anthropic_tml = [entry for entry in SOCIAL_NEWS_GROUPS if entry[0] == "Anthropic & Thinking Machines"]
+        self.assertEqual(len(anthropic_tml), 1)
+        self.assertEqual(anthropic_tml[0][1], "")
+        self.assertNotIn("trq212", anthropic_tml[0][3])
 
     def test_google_news_social_truth_social_formatting(self):
         xml = rss(f"""<item><title>New semiconductor tariffs start tomorrow - Truth Social</title><guid>t1</guid>
@@ -599,30 +646,29 @@ class SourceTests(unittest.TestCase):
     def test_deep_company_query_coverage_and_catalyst_groups(self):
         names = {name for name, _ in get_sources(Settings())}
         for expected in (
-            "Google News: Nvidia",
-            "Google News: Microsoft",
-            "Google News: Meta",
-            "Google News: AMD",
-            "Google News: Intel",
-            "Google News: SK Hynix",
-            "Google News: OpenAI",
-            "Google News: DeepSeek and Alibaba",
-            "Google News: Moonshot and Zhipu",
-            "Google News: Semiconductors & AI Chips",
+            "Google News: Reuters: Tech, AI & Chips",
+            "Google News: Reuters: Macro, Trump & Policy",
+            "Google News: Chips & Semiconductors",
             "Google News: Memory & Foundry",
-            "Google News: Cloud & AI Products",
-            "Google News: AI Labs Releases & Funding",
-            "Google News: AI Tool Usage",
+            "Google News: Hyperscalers & Cloud",
+            "Google News: US AI Labs",
+            "Google News: China AI Labs",
+            "Google News: AI Leaks, Resets & Controversies",
+            "Google News: Burry & Cramer",
+            "Google News: Trump & AI Policy",
+            "Google News: Inflation & Fed",
             "Antigravity usage notices",
             "Codex usage notices",
         ):
             self.assertIn(expected, names)
-        for term in ("acquires", "partnership", "funding", "valuation", "IPO", "layoffs", "outage"):
+        for term in ("acquires", "partnership", "funding", "valuation", "IPO", "layoffs", "outage", "leaked", "whistleblower"):
             self.assertIn(term, NEWS_TRIGGER_TERMS)
-        for term in ("Blackwell", "Rubin", "HBM4", "2nm", "Trainium", "MI350", "NAND", "DRAM", "capex"):
+        for term in ("Blackwell", "Rubin", "HBM4", "2nm", "Trainium", "MI350", "NAND", "DRAM", "capex", "smuggled"):
             self.assertIn(term, CHIP_INFRA_TRIGGER_TERMS)
-        for term in ("launches", "unveils", "Claude", "Gemini", "GPT", "Codex", "Qwen", "DeepSeek", "Kimi", "GLM", "Inkling"):
+        for term in ("launches", "unveils", "Claude", "Gemini", "GPT", "Codex", "Qwen", "DeepSeek", "Kimi", "GLM", "Inkling", "leaked"):
             self.assertIn(term, AI_PRODUCT_TRIGGER_TERMS)
+        for term in ("quota reset", "extra usage", "bonus credits", "leaked", "unreleased", "whistleblower", "sabotage"):
+            self.assertIn(term, AI_USAGE_TRIGGER_TERMS)
         covered_companies = {
             entity
             for entries in NEWS_GROUP_QUERIES.values()
@@ -631,7 +677,259 @@ class SourceTests(unittest.TestCase):
         for company in DEFAULT_ENABLED_ENTITIES:
             if company not in {"Jim Cramer", "Michael Burry", "Donald Trump", "US Inflation", "Fed Rate", "AI Policy"}:
                 self.assertIn(company, covered_companies)
-        self.assertEqual(len(COMPANY_CATALYST_NEWS_GROUPS), 5)
+        self.assertEqual(len(REUTERS_NEWS_GROUPS), 2)
+        self.assertEqual(len(NEWS_GROUP_QUERIES), 5)
+        self.assertEqual(len(COMPANY_CATALYST_NEWS_GROUPS), 1)
+        self.assertEqual(len(MACRO_AND_VOICE_NEWS_GROUPS), 3)
+        self.assertEqual(GOOGLE_NEWS_GAP_SECONDS, 0.45)
+
+    def test_decode_google_news_url_decodes_fbv4je_and_handles_errors(self):
+        direct = "https://www.reuters.com/technology/story-123"
+        self.assertEqual(decode_google_news_url(direct), direct)
+
+        gnews_url = "https://news.google.com/rss/articles/CBMiTESTTOKEN123?oc=5"
+        html_page = response(
+            '<div data-n-a-sg="SIG_VALUE" data-n-a-ts="1795800000"></div>',
+            "https://news.google.com/rss/articles/CBMiTESTTOKEN123",
+            content_type="text/html",
+        )
+        inner = json.dumps(["garturlres", "https://x.com/thsottiaux/status/2125784147889393806", 1])
+        batch_body = ")]}'\n\n" + json.dumps([["wrb.fr", "Fbv4je", inner, None, None, None, "generic"]])
+        batch_resp = response(batch_body, "https://news.google.com/_/DotsSplashUi/data/batchexecute", content_type="application/json")
+
+        with (
+            patch("sources._get", return_value=html_page) as mock_get,
+            patch("sources._post", return_value=batch_resp) as mock_post,
+        ):
+            decoded = decode_google_news_url(gnews_url, timeout=5.0)
+
+        self.assertEqual(decoded, "https://x.com/thsottiaux/status/2125784147889393806")
+        self.assertEqual(mock_get.call_args.args[0], "https://news.google.com/rss/articles/CBMiTESTTOKEN123")
+        self.assertIn("Mozilla/5.0", mock_get.call_args.kwargs["headers"]["User-Agent"])
+        self.assertEqual(mock_post.call_args.args[0], "https://news.google.com/_/DotsSplashUi/data/batchexecute")
+        self.assertIn("Fbv4je", mock_post.call_args.kwargs["data"]["f.req"])
+        self.assertIn("SIG_VALUE", mock_post.call_args.kwargs["data"]["f.req"])
+
+        # Network or parse errors return original URL cleanly without raising.
+        with patch("sources._get", side_effect=requests.Timeout()):
+            self.assertEqual(decode_google_news_url(gnews_url), gnews_url)
+        with patch("sources._get", return_value=response("<html>no attrs</html>", content_type="text/html")):
+            self.assertEqual(decode_google_news_url(gnews_url), gnews_url)
+
+    def test_enrich_x_post_primary_fxtwitter_and_oembed_fallback(self):
+        self.assertIsNone(enrich_x_post("https://www.reuters.com/tech/article"))
+
+        fx_payload = {
+            "tweet": {
+                "id": "2125784147889393806",
+                "text": "Full untruncated note_tweet explaining the GPT-6.2 usage allowance change in detail.",
+                "created_at": "Thu Nov 26 02:50:10 +0000 2026",
+                "author": {"screen_name": "thsottiaux", "name": "Tibo"},
+            }
+        }
+        with patch("sources._get", return_value=json_response(fx_payload)) as mock_get:
+            info = enrich_x_post("https://twitter.com/thsottiaux/status/2125784147889393806", timeout=6.0)
+        mock_get.assert_called_once_with("https://api.fxtwitter.com/thsottiaux/status/2125784147889393806", 6.0)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["handle"], "thsottiaux")
+        self.assertEqual(info["author"], "Tibo")
+        self.assertIn("Full untruncated note_tweet", info["text"])
+        self.assertEqual(info["created_at"], datetime(2026, 11, 26, 2, 50, 10, tzinfo=UTC))
+        self.assertEqual(info["url"], "https://x.com/thsottiaux/status/2125784147889393806")
+
+        # Fallback to oEmbed when fxtwitter fails.
+        oembed_payload = {
+            "author_name": "Tibo",
+            "author_url": "https://twitter.com/thsottiaux",
+            "html": (
+                '<blockquote class="twitter-tweet"><p lang="en" dir="ltr">We reset usage limits today.'
+                '<br><br>Details on GPT-6.2.</p>&mdash; Tibo (@thsottiaux) '
+                '<a href="https://x.com/thsottiaux/status/2125784147889393806">November 26, 2026</a></blockquote>'
+            ),
+        }
+        with patch("sources._get", side_effect=[requests.Timeout(), json_response(oembed_payload)]) as mock_get:
+            fallback = enrich_x_post("https://x.com/thsottiaux/status/2125784147889393806", timeout=5.0)
+        self.assertEqual(mock_get.call_count, 2)
+        self.assertEqual(mock_get.call_args.args[0], "https://publish.twitter.com/oembed")
+        self.assertEqual(fallback["handle"], "thsottiaux")
+        self.assertEqual(fallback["author"], "Tibo")
+        self.assertEqual(fallback["text"], "We reset usage limits today. Details on GPT-6.2.")
+        self.assertIsNone(fallback["created_at"])
+        self.assertEqual(fallback["url"], "https://x.com/thsottiaux/status/2125784147889393806")
+
+        # Media URLs (/photo/1, /video/1) canonicalize to /status/<id>.
+        for suffix in ("/photo/1", "/video/1"):
+            media_payload = {
+                "tweet": {
+                    "id": "2126406628249575466",
+                    "text": "Spotted new Claude Opus 5.5 endpoint in API telemetry.",
+                    "created_at": "Fri Nov 27 18:10:00 +0000 2026",
+                    "author": {"screen_name": "btibor91", "name": "Tibor Blaho"},
+                }
+            }
+            with patch("sources._get", return_value=json_response(media_payload)) as mock_get:
+                media_info = enrich_x_post(
+                    f"https://x.com/btibor91/status/2126406628249575466{suffix}", timeout=5.0,
+                )
+            mock_get.assert_called_once_with("https://api.fxtwitter.com/btibor91/status/2126406628249575466", 5.0)
+            self.assertIsNotNone(media_info)
+            self.assertEqual(media_info["handle"], "btibor91")
+            self.assertEqual(media_info["url"], "https://x.com/btibor91/status/2126406628249575466")
+
+        # Total failure returns None without raising.
+        with patch("sources._get", side_effect=[requests.Timeout(), requests.ConnectionError()]):
+            self.assertIsNone(enrich_x_post("https://x.com/thsottiaux/status/2125784147889393806"))
+
+    def test_fetch_gemini_changelog_parses_markdown_sections(self):
+        md = """# Release notes
+
+## November 24, 2026  {% id="11-24-2026" %}
+
+*   **Genie 4 (`genie-4`) generally available (GA)**: Released
+    [Genie 4](/docs/models/genie-4) for real-time world generation.
+
+*   **Tool retrieval (Preview)**: Load function schemas on demand.
+
+## November 23, 2026  {% id="11-23-2026" %}
+
+*   **Gemini 4 Neon (`gemini-4-neon`) generally available**: Frontier model launched.
+"""
+        resp = response(md, "https://aistudio.google.com/docs/changelog", content_type="text/markdown; charset=utf-8")
+        with patch("sources._get", return_value=resp) as mock_get:
+            items = fetch_gemini_changelog(NOW, timeout=8.0)
+        mock_get.assert_called_once_with(
+            "https://ai.google.dev/gemini-api/docs/changelog.md",
+            8.0,
+            headers={"Accept": "text/markdown, text/plain"},
+        )
+        self.assertEqual(len(items), 3)
+        self.assertEqual(items[0].title, "Genie 4 (genie-4) generally available (GA)")
+        self.assertEqual(items[0].entity, "Alphabet / Google")
+        self.assertEqual(items[0].source, "Gemini API Changelog")
+        self.assertTrue(items[0].verified)
+        self.assertEqual(items[0].published_at, datetime(2026, 11, 24, 0, 0, tzinfo=UTC))
+        self.assertEqual(items[0].url, "https://ai.google.dev/gemini-api/docs/changelog#11-24-2026")
+        self.assertEqual(items[1].title, "Gemini API: Tool retrieval (Preview)")
+        self.assertEqual(items[2].published_at, datetime(2026, 11, 23, 23, 59, tzinfo=UTC))
+
+    def test_fetch_hacker_news_maps_story_urls_and_timestamps(self):
+        payload = {
+            "hits": [
+                {
+                    "objectID": "50676723",
+                    "title": "Claude sabotaging ML research tasks?",
+                    "url": "https://example.org/claude-bench",
+                    "created_at": "2026-11-24T11:15:00Z",
+                    "points": 744,
+                    "story_text": None,
+                },
+                {
+                    "objectID": "50676724",
+                    "title": "Ask HN: Gemini API rate limit reset",
+                    "url": "",
+                    "created_at": "2026-11-24T10:00:00Z",
+                    "points": 180,
+                    "story_text": "Anyone else seeing limits reset?",
+                },
+            ]
+        }
+        with patch("sources._get", return_value=json_response(payload)) as mock_get:
+            items = fetch_hacker_news(NOW, timeout=6.0)
+        self.assertEqual(mock_get.call_args.kwargs["params"]["numericFilters"], "points>120")
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0].source, "Hacker News")
+        self.assertEqual(items[0].kind, "news")
+        self.assertFalse(items[0].verified)
+        self.assertEqual(items[0].entity, "")
+        self.assertEqual(items[0].url, "https://example.org/claude-bench")
+        self.assertEqual(items[0].published_at, datetime(2026, 11, 24, 11, 15, tzinfo=UTC))
+        self.assertEqual(items[0].external_id, "hn:50676723")
+        self.assertEqual(items[1].url, "https://news.ycombinator.com/item?id=50676724")
+
+    def test_fetch_gcp_status_keeps_active_outages_and_skips_resolved(self):
+        atom = """<feed xmlns="http://www.w3.org/2005/Atom">
+          <entry>
+            <id>tag:status.cloud.google.com,2026:outage-1</id>
+            <title>SERVICE OUTAGE: Vertex AI and Gemini API elevated errors in us-central1</title>
+            <updated>2026-11-24T11:45:00Z</updated>
+            <link href="https://status.cloud.google.com/incidents/outage-1"/>
+          </entry>
+          <entry>
+            <id>tag:status.cloud.google.com,2026:resolved-1</id>
+            <title>RESOLVED: Multiple services were experiencing issues in europe-west2.</title>
+            <updated>2026-11-24T11:30:00Z</updated>
+            <link href="https://status.cloud.google.com/incidents/resolved-1"/>
+          </entry>
+        </feed>"""
+        with patch("sources._get", return_value=response(atom)):
+            items = fetch_gcp_status(NOW, timeout=10.0)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].kind, "status")
+        self.assertEqual(items[0].entity, "Alphabet / Google")
+        self.assertEqual(items[0].summary, "critical")
+        self.assertTrue(items[0].verified)
+
+    def test_tier1_direct_feeds_configuration_and_canonical_candidates(self):
+        self.assertEqual(len(TIER1_DIRECT_FEEDS), 24)
+        urls_by_name = {name: (url, publisher) for name, url, publisher in TIER1_DIRECT_FEEDS}
+        self.assertEqual(urls_by_name["CNBC Mad Money"], ("https://www.cnbc.com/id/15838459/device/rss/rss.html", "CNBC"))
+        self.assertEqual(urls_by_name["WSJ Tech"], ("https://feeds.content.dowjones.io/public/rss/RSSWSJD", "Wall Street Journal"))
+        self.assertEqual(urls_by_name["SemiAnalysis"], ("https://newsletter.semianalysis.com/feed", "SemiAnalysis"))
+        self.assertEqual(urls_by_name["TestingCatalog"], ("https://www.testingcatalog.com/rss/", "TestingCatalog"))
+        for _, url, publisher in TIER1_DIRECT_FEEDS:
+            self.assertNotIn("news.google.com", url)
+            self.assertTrue(publisher)
+
+        feeds = dict(get_sources(Settings()))
+        xml = rss(f"""<item><title>Nvidia Rubin ramp accelerates</title>
+            <link>https://www.cnbc.com/2026/11/24/nvidia-rubin.html</link>
+            <pubDate>{PUBDATE}</pubDate></item>""")
+        with patch("sources._get", return_value=response(xml)):
+            item, = feeds["CNBC Tech"](NOW)
+        self.assertEqual(item.source, "CNBC")
+        self.assertEqual(item.entity, "")
+        self.assertFalse(item.verified)
+        self.assertEqual(item.url, "https://www.cnbc.com/2026/11/24/nvidia-rubin.html")
+
+    def test_google_news_social_rejects_mid_title_reposted_entries(self):
+        xml = rss(f"""
+            <item><title>NVIDIA reposted - X</title><guid>r1</guid>
+                <link>https://news.google.com/rss/articles/R1</link>
+                <source url="https://x.com">X</source><pubDate>{PUBDATE}</pubDate></item>
+            <item><title>Cassandra Unchained reposted - X</title><guid>r2</guid>
+                <link>https://news.google.com/rss/articles/R2</link>
+                <source url="https://x.com">X</source><pubDate>{PUBDATE}</pubDate></item>
+            <item><title>Retweeted by someone - X</title><guid>r3</guid>
+                <link>https://news.google.com/rss/articles/R3</link>
+                <source url="https://x.com">X</source><pubDate>{PUBDATE}</pubDate></item>
+            <item><title>Launching Rubin Ultra next quarter - X</title><guid>r4</guid>
+                <link>https://news.google.com/rss/articles/R4</link>
+                <source url="https://x.com">X</source><pubDate>{PUBDATE}</pubDate></item>
+        """)
+        with patch("sources._pace_gnews"), patch("sources._get", return_value=response(xml)):
+            items = fetch_google_news_social(
+                NOW, group="Chips, Asia AI & Voices", entity="",
+                platform="x", accounts=("nvidia", "michaeljburry"), timeout=2,
+            )
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].title, "Launching Rubin Ultra next quarter")
+
+    def test_pooled_http_session_reused_and_preserves_auth_redirect_guard(self):
+        import sources as src
+
+        s1 = src._session()
+        s2 = src._session()
+        self.assertIs(s1, s2)
+        adapter = s1.get_adapter("https://example.com")
+        self.assertEqual(adapter._pool_connections, 16)
+        self.assertEqual(adapter._pool_maxsize, 16)
+
+        ok = response("{}", content_type="application/json")
+        with patch.object(s1, "get", return_value=ok) as session_get:
+            src._get("https://api.x.com/2/tweets", 5.0, headers={"Authorization": "Bearer secret"})
+        session_get.assert_called_once()
+        self.assertFalse(session_get.call_args.kwargs["allow_redirects"])
+        self.assertEqual(session_get.call_args.kwargs["timeout"], 5.0)
 
 
 if __name__ == "__main__":

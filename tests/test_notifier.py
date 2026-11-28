@@ -110,10 +110,57 @@ class NotifierTests(unittest.TestCase):
 
         self.notifier.send("ntfy", replace(ALERT, urgency="HIGH"))
         self.assertEqual(post.call_args.kwargs["headers"]["X-Priority"], "4")
-        self.assertEqual(post.call_args.kwargs["headers"]["X-Tags"], "zap")
+        self.assertEqual(post.call_args.kwargs["headers"]["X-Tags"], "robot")
         high_title = str(make_header(decode_header(post.call_args.kwargs["headers"]["X-Title"])))
         self.assertEqual(high_title, "Company & Labs · AI Release")
         self.assertNotIn("⚡", high_title)
+
+    @patch("notifier.requests.post")
+    def test_ntfy_category_specific_x_tags_and_clean_speaker_oneliner(self, post):
+        post.return_value = Mock(status_code=200, json=lambda: {"event": "message", "id": "tag-1"})
+        expected_tags = [
+            ("CRITICAL", "AI LEAK", "rotating_light"),
+            ("CRITICAL", "CONTROVERSY", "rotating_light"),
+            ("HIGH", "AI LEAK", "detective"),
+            ("HIGH", "CONTROVERSY", "warning"),
+            ("HIGH", "AI OUTAGE", "warning"),
+            ("HIGH", "AI RELEASE", "robot"),
+            ("HIGH", "AI ACCESS", "robot"),
+            ("HIGH", "AI RESEARCH", "robot"),
+            ("HIGH", "DEAL / M&A", "moneybag"),
+            ("HIGH", "FUNDING", "moneybag"),
+            ("HIGH", "AI PRICING", "moneybag"),
+            ("HIGH", "EARNINGS", "chart_with_upwards_trend"),
+            ("HIGH", "EARNINGS REMINDER", "chart_with_upwards_trend"),
+            ("HIGH", "REGULATORY", "scales"),
+            ("HIGH", "SEC ACTION", "scales"),
+            ("HIGH", "FED RATE", "bank"),
+            ("HIGH", "US INFLATION", "bank"),
+            ("HIGH", "PRODUCT / CHIP", "zap"),
+            ("HIGH", "JIM CRAMER", "zap"),
+        ]
+        for urgency, category, expected in expected_tags:
+            with self.subTest(urgency=urgency, category=category):
+                self.notifier.send("ntfy", replace(ALERT, urgency=urgency, category=category))
+                self.assertEqual(post.call_args.kwargs["headers"]["X-Tags"], expected)
+
+        speaker_alert = replace(
+            ALERT,
+            entity="Alphabet / Google",
+            category="AI LEAK",
+            urgency="HIGH",
+            title="@testingcatalog: Google preparing to release Antigravity Bundles",
+            url="https://x.com/testingcatalog/status/2125999999999999999",
+        )
+        self.notifier.send("ntfy", speaker_alert)
+        headers = post.call_args.kwargs["headers"]
+        body = post.call_args.kwargs["data"].decode("utf-8")
+        self.assertEqual(headers["X-Tags"], "detective")
+        self.assertEqual(headers["X-Click"], "https://x.com/testingcatalog/status/2125999999999999999")
+        self.assertEqual(body, "@testingcatalog: Google preparing to release Antigravity Bundles")
+        self.assertNotIn("Source:", body)
+        self.assertNotIn("Time:", body)
+        self.assertNotIn("http", body)
 
     @patch("notifier.requests.post")
     def test_ntfy_body_is_clean_single_line_without_embedded_urls(self, post):

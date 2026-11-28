@@ -85,6 +85,31 @@ def _heading(alert: Alert) -> str:
     return _one_line(f"{icon} {alert.urgency.upper()} [{alert.category}] | {alert.entity}", 180)
 
 
+_NTFY_CATEGORY_TAGS = {
+    "AI LEAK": "detective",
+    "CONTROVERSY": "warning",
+    "AI OUTAGE": "warning",
+    "AI RELEASE": "robot",
+    "AI ACCESS": "robot",
+    "AI RESEARCH": "robot",
+    "DEAL / M&A": "moneybag",
+    "FUNDING": "moneybag",
+    "AI PRICING": "moneybag",
+    "EARNINGS": "chart_with_upwards_trend",
+    "EARNINGS REMINDER": "chart_with_upwards_trend",
+    "REGULATORY": "scales",
+    "SEC ACTION": "scales",
+    "FED RATE": "bank",
+    "US INFLATION": "bank",
+}
+
+
+def _ntfy_tags(alert: Alert) -> str:
+    if alert.urgency.upper() == "CRITICAL":
+        return "rotating_light"
+    return _NTFY_CATEGORY_TAGS.get(alert.category.upper(), "zap")
+
+
 def _ntfy_title(alert: Alert) -> str:
     return _one_line(f"{alert.entity} · {alert.category}", 180)
 
@@ -309,7 +334,7 @@ class Notifier:
                 "Content-Type": "text/plain; charset=utf-8",
                 "X-Title": encoded_title,
                 "X-Priority": "5" if is_critical else "4",
-                "X-Tags": "rotating_light" if is_critical else "zap",
+                "X-Tags": _ntfy_tags(alert),
             }
             if url:
                 url.encode("ascii")

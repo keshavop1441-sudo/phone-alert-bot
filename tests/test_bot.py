@@ -749,6 +749,14 @@ class BotTests(unittest.TestCase):
             published_at=NOW - timedelta(seconds=30),
             verified=False,
         )
+        decoder = Candidate(
+            title="Trump announces sweeping new tariffs on foreign chipmakers",
+            url="https://the-decoder.example/trump-tariffs",
+            source="The Decoder",
+            kind="news",
+            published_at=NOW - timedelta(seconds=20),
+            verified=False,
+        )
         reuters = Candidate(
             title="Trump announces new tariffs on foreign chipmakers",
             url="https://reuters.example/trump-tariffs",
@@ -757,12 +765,13 @@ class BotTests(unittest.TestCase):
             published_at=NOW - timedelta(minutes=3),
             verified=False,
         )
-        alerts = _candidate_alerts([fruitnet, yahoo, reuters], self.settings, NOW)
-        self.assertEqual([alert.source for alert in alerts], ["Reuters", "Fruitnet", "Yahoo Finance"])
+        alerts = _candidate_alerts([fruitnet, yahoo, decoder, reuters], self.settings, NOW)
+        # Strict allowlist drops Fruitnet and Yahoo Finance; Tier-0 Reuters still outranks specialist The Decoder.
+        self.assertEqual([alert.source for alert in alerts], ["Reuters", "The Decoder"])
 
-        # End-to-end delivery picks Reuters and deduplicates Fruitnet and Yahoo Finance.
+        # End-to-end delivery picks Reuters and deduplicates The Decoder.
         output = StringIO()
-        with patch("bot.get_sources", return_value=[("gnews", lambda _now: [fruitnet, yahoo, reuters])]), redirect_stdout(output):
+        with patch("bot.get_sources", return_value=[("gnews", lambda _now: [fruitnet, yahoo, decoder, reuters])]), redirect_stdout(output):
             self.assertEqual(run_once(self.settings, dry_run=True, now=NOW), 0)
         lines = output.getvalue().strip().splitlines()
         self.assertEqual(len(lines), 1)
@@ -788,6 +797,232 @@ class BotTests(unittest.TestCase):
         )
         ranked = _candidate_alerts([bloomberg, official], self.settings, NOW)
         self.assertEqual([alert.source for alert in ranked], ["AMD Newsroom", "Bloomberg"])
+
+    def test_x_url_decoding_fxtwitter_enrichment_speaker_attribution_and_news_link_decode(self):
+        gnews_x_url = "https://news.google.com/rss/articles/CBMiXPOST1"
+        gnews_tracker_url = "https://news.google.com/rss/articles/CBMiTRACKER1"
+        gnews_stale_x_url = "https://news.google.com/rss/articles/CBMiSTALE1"
+        gnews_reuters_url = "https://news.google.com/rss/articles/CBMiREUTERS1"
+
+        x_candidate = Candidate(
+            title="We made a billing mistake at launch...",
+            url=gnews_x_url,
+            source="X: OpenAI",
+            kind="social",
+            published_at=NOW - timedelta(minutes=10),
+            entity="",
+            account="",
+            verified=True,
+        )
+        tracker_candidate = Candidate(
+            title="Google Antigravity...",
+            url=gnews_tracker_url,
+            source="X: AI Trackers",
+            kind="social",
+            published_at=NOW - timedelta(minutes=8),
+            entity="",
+            account="",
+            verified=True,
+        )
+        stale_x_candidate = Candidate(
+            title="Old tweet resurfaced by Google News",
+            url=gnews_stale_x_url,
+            source="X: OpenAI",
+            kind="social",
+            published_at=NOW - timedelta(minutes=5),
+            entity="OpenAI",
+            account="",
+            verified=True,
+        )
+        reuters_candidate = Candidate(
+            title="Nvidia acquires Run:ai to expand AI cluster orchestration",
+            url=gnews_reuters_url,
+            source="Reuters",
+            kind="news",
+            published_at=NOW - timedelta(minutes=12),
+            verified=False,
+        )
+
+        decoded_map = {
+            gnews_x_url: "https://x.com/thsottiaux/status/2125784147889393806",
+            gnews_tracker_url: "https://x.com/testingcatalog/status/2125999999999999999",
+            gnews_stale_x_url: "https://x.com/sama/status/1111111111111111111",
+            gnews_reuters_url: "https://www.reuters.com/technology/nvidia-acquires-runai-2026-11-24/",
+        }
+        enriched_map = {
+            "https://x.com/thsottiaux/status/2125784147889393806": {
+                "handle": "thsottiaux",
+                "author": "Thibault Sottiaux",
+                "text": (
+                    "We made a billing mistake at launch of GPT-6.2 that incorrectly discounted "
+                    "GPT-6.2 Astra and Sol usage for most users. Comparing to last week, you will "
+                    "reach your limits 40% faster on GPT-6.2 Astra and 25% faster on Sol."
+                ),
+                "created_at": NOW - timedelta(minutes=15),
+                "url": "https://x.com/thsottiaux/status/2125784147889393806",
+            },
+            "https://x.com/testingcatalog/status/2125999999999999999": {
+                "handle": "testingcatalog",
+                "author": "TestingCatalog",
+                "text": "Google is preparing to release Antigravity Bundles for developers",
+                "created_at": NOW - timedelta(minutes=12),
+                "url": "https://x.com/testingcatalog/status/2125999999999999999",
+            },
+            "https://x.com/sama/status/1111111111111111111": {
+                "handle": "sama",
+                "author": "Sam Altman",
+                "text": "Today we're releasing GPT-5 for everyone.",
+                "created_at": NOW - timedelta(days=3),
+                "url": "https://x.com/sama/status/1111111111111111111",
+            },
+        }
+
+        with (
+            patch("bot._sources.decode_google_news_url", side_effect=lambda url, timeout=10.0: decoded_map.get(url, url), create=True),
+            patch("bot._sources.enrich_x_post", side_effect=lambda url, timeout=10.0: enriched_map.get(url), create=True),
+        ):
+            alerts = _candidate_alerts(
+                [x_candidate, tracker_candidate, stale_x_candidate, reuters_candidate],
+                self.settings,
+                NOW,
+            )
+
+        by_entity = {(a.entity, a.category): a for a in alerts}
+        # Stale X post whose fxtwitter created_at is 3 days old must be dropped!
+        self.assertEqual(len(alerts), 3)
+
+        openai_alert = by_entity[("OpenAI", "AI ACCESS")]
+        self.assertEqual(openai_alert.url, "https://x.com/thsottiaux/status/2125784147889393806")
+        self.assertTrue(openai_alert.title.startswith("@thsottiaux: "))
+        self.assertIn("40% faster", openai_alert.title)
+
+        tracker_alert = by_entity[("Alphabet / Google", "AI LEAK")]
+        self.assertEqual(tracker_alert.url, "https://x.com/testingcatalog/status/2125999999999999999")
+        self.assertTrue(tracker_alert.title.startswith("@testingcatalog: "))
+        self.assertIn("Antigravity Bundles", tracker_alert.title)
+
+        reuters_alert = by_entity[("Nvidia", "DEAL / M&A")]
+        self.assertEqual(reuters_alert.url, "https://www.reuters.com/technology/nvidia-acquires-runai-2026-11-24/")
+        self.assertNotIn("news.google.com", reuters_alert.url)
+        # Canonical decoded URL hash is appended to keys for dedup against direct RSS.
+        self.assertGreaterEqual(sum(k.startswith("url:") for k in reuters_alert.keys), 2)
+
+    def test_social_decode_cap_never_starves_matched_x_post_beyond_10_casual_candidates(self):
+        # 12 casual social candidates arrive newer than candidate #13 (which has a real release);
+        # plus another matched social candidate beyond the pre-decode cap still decodes post-match.
+        casual = [
+            Candidate(
+                title=f"Interesting thought #{i} on scaling curves today",
+                url=f"https://news.google.com/rss/articles/CBMiCASUAL{i}",
+                source="X: AI Trackers",
+                kind="social",
+                published_at=NOW - timedelta(minutes=1 + i),
+                entity="",
+                account="",
+                verified=True,
+            )
+            for i in range(12)
+        ]
+        mohan_url = "https://news.google.com/rss/articles/CBMiMOHAN11"
+        mohan = Candidate(
+            title="New Antigravity release the day after Thanksgiving with many improvements!",
+            url=mohan_url,
+            source="X: Google AI",
+            kind="social",
+            published_at=NOW - timedelta(minutes=20),
+            entity="Alphabet / Google",
+            account="",
+            verified=True,
+        )
+        # Also test a post-match decode when 12 high-signal social items already consumed the 10 pre-decode slots.
+        signal_fillers = [
+            Candidate(
+                title=f"Testing new Gemini API prompt idea #{i}",
+                url=f"https://news.google.com/rss/articles/CBMiSIG{i}",
+                source="X: AI Trackers",
+                kind="social",
+                published_at=NOW - timedelta(minutes=1 + i),
+                entity="",
+                account="",
+                verified=True,
+            )
+            for i in range(11)
+        ]
+        bcherny_url = "https://news.google.com/rss/articles/CBMiBCHERNY12"
+        bcherny = Candidate(
+            title="We just shipped Claude Code MCP support and new tool use features.",
+            url=bcherny_url,
+            source="X: Anthropic",
+            kind="social",
+            published_at=NOW - timedelta(minutes=25),
+            entity="Anthropic",
+            account="",
+            verified=True,
+        )
+
+        def fake_decode(url, timeout=10.0):
+            if url == mohan_url:
+                return "https://x.com/_mohansolo/status/2126500000000000001/photo/1"
+            if url == bcherny_url:
+                return "https://x.com/bcherny/status/2126500000000000002"
+            return f"https://x.com/scaling01/status/2126000000000000{url[-1:]}"
+
+        def fake_enrich(url, timeout=10.0):
+            if "_mohansolo" in url:
+                return {
+                    "handle": "_mohansolo",
+                    "author": "Mohan",
+                    "text": "New Antigravity release is now live with major Gemini improvements!",
+                    "created_at": NOW - timedelta(minutes=20),
+                    "url": "https://x.com/_mohansolo/status/2126500000000000001",
+                }
+            if "bcherny" in url:
+                return {
+                    "handle": "bcherny",
+                    "author": "Boris Cherny",
+                    "text": "We just shipped Claude Code MCP support and new tool use features.",
+                    "created_at": NOW - timedelta(minutes=25),
+                    "url": "https://x.com/bcherny/status/2126500000000000002",
+                }
+            return {
+                "handle": "scaling01",
+                "author": "Scaling",
+                "text": "Just casual benchmark chatter.",
+                "created_at": NOW - timedelta(minutes=5),
+                "url": url,
+            }
+
+        with (
+            patch("bot._sources.decode_google_news_url", side_effect=fake_decode, create=True),
+            patch("bot._sources.enrich_x_post", side_effect=fake_enrich, create=True),
+        ):
+            alerts_casual = _candidate_alerts([*casual, mohan], self.settings, NOW)
+            alerts_post_match = _candidate_alerts([*signal_fillers, bcherny], self.settings, NOW)
+
+        self.assertEqual(len(alerts_casual), 1)
+        self.assertEqual(alerts_casual[0].url, "https://x.com/_mohansolo/status/2126500000000000001")
+        self.assertNotIn("news.google.com", alerts_casual[0].url)
+        self.assertTrue(alerts_casual[0].title.startswith("@_mohansolo: "))
+
+        self.assertEqual(len(alerts_post_match), 1)
+        self.assertEqual(alerts_post_match[0].url, "https://x.com/bcherny/status/2126500000000000002")
+        self.assertNotIn("news.google.com", alerts_post_match[0].url)
+        self.assertTrue(alerts_post_match[0].title.startswith("@bcherny: "))
+
+    def test_entity_extra_tokens_and_speaker_prefix_semantic_dedup(self):
+        # Speaker prefix @handle: is ignored by _story_tokens so X & Reuters deduplicate.
+        x_tokens = _story_tokens("OpenAI", "@thsottiaux: OpenAI lowers API pricing for GPT-6 models")
+        wire_tokens = _story_tokens("OpenAI", "OpenAI lowers API pricing for ChatGPT models")
+        self.assertEqual(x_tokens, wire_tokens)
+        self.assertNotIn("thsottiaux", x_tokens)
+        self.assertNotIn("chatgpt", wire_tokens)
+        self.assertNotIn("gpt", x_tokens)
+        self.assertNotIn("claude", _story_tokens("Anthropic", "Claude ships MCP support"))
+        self.assertNotIn("qwen", _story_tokens("Alibaba", "Qwen ships coding model"))
+        self.assertNotIn("kimi", _story_tokens("Moonshot AI", "Kimi ships reasoning model"))
+        self.assertNotIn("glm", _story_tokens("Zhipu AI", "GLM and ZAI model launch"))
+        self.assertNotIn("inkling", _story_tokens("Thinking Machines Lab", "Mira Murati unveils Inkling in Tinker"))
+        self.assertNotIn("cpi", _story_tokens("US Inflation", "US CPI and PCE and PPI report"))
 
     def test_cross_source_semantic_dedup_dry_run_and_persisted_across_runs(self):
         a1 = Alert(

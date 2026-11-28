@@ -4,11 +4,17 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from filters import LOW_QUALITY_PUBLISHERS, ImportanceFilter, classify
+from filters import (
+    LOW_QUALITY_PUBLISHERS,
+    TRUSTED_NEWS_PUBLISHERS,
+    ImportanceFilter,
+    _issuer,
+    classify,
+)
 from models import Candidate
 
 
-def candidate(title, *, url="https://example.org/news/1", kind="news", source="Fixture feed", **fields):
+def candidate(title, *, url="https://example.org/news/1", kind="news", source="Reuters", **fields):
     return Candidate(title, url, source, kind, **fields)
 
 
@@ -715,6 +721,273 @@ class RuleTests(unittest.TestCase):
                 alert = classify(candidate(text, kind="social", verified=True, **kwargs))
                 self.assertIsNotNone(alert)
                 self.assertEqual((alert.entity, alert.category), expected)
+
+    def test_strict_trusted_news_publisher_allowlist(self):
+        headline = "Nvidia unveils Rubin AI chip architecture for data centers"
+        rejected_sources = [
+            "BASENOR - Tesla Accessories", "bsinews.id", "Demokratis.co.id", "Peradaban.id",
+            "Limapagi", "SSBCrack", "Yahoo Finance", "Yahoo Finance Singapore",
+            "Reuters via Yahoo Finance", "Bloomberg via MSN", "GitHub", "TechRepublic",
+            "Blockonomi", "Fruitnet", "Fixture feed", "Unknown blog", "",
+            "The Motley Fool", "Zacks", "Zacks Investment Research", "Insider Monkey",
+            "TipRanks", "Simply Wall St", "MarketBeat", "24/7 Wall St.", "InvestorPlace",
+            "GuruFocus", "Benzinga", "Seeking Alpha", "Barchart", "TradingView",
+            "Investing.com", "Investing.com India", "StockNews", "Defense World",
+            "Finbold", "BeInCrypto", "NewsCord", "TIKR.com", "BigGo Finance",
+            "Pluang", "tmgm.com", "equiti.com", "IndexBox", "InformationWeek",
+        ]
+        self.assertGreaterEqual(len(TRUSTED_NEWS_PUBLISHERS), 40)
+        for source in rejected_sources:
+            with self.subTest(rejected=source):
+                self.assertIsNone(classify(candidate(headline, source=source, verified=False)))
+
+        allowed_sources = [
+            "Reuters", "Bloomberg", "Bloomberg Tech", "The Wall Street Journal", "WSJ",
+            "Financial Times", "FT", "CNBC", "CNBC Tech", "Associated Press", "AP News",
+            "Dow Jones", "Barron's", "New York Times", "Washington Post", "The Economist",
+            "BBC News", "Axios", "Semafor", "Politico", "Nikkei Asia", "SCMP",
+            "The Information", "TechCrunch", "The Verge", "Ars Technica", "WIRED",
+            "SemiAnalysis", "SemiEngineering", "Tom's Hardware", "TechPowerUp", "VideoCardz",
+            "BleepingComputer", "The Register", "9to5Google", "The Decoder",
+            "TestingCatalog", "Simon Willison", "Hacker News", "Korea Economic Daily", "DigiTimes",
+        ]
+        for source in allowed_sources:
+            with self.subTest(allowed=source):
+                self.assertIsNotNone(classify(candidate(headline, source=source, verified=False)))
+
+        # Official verified=True feeds bypass the unverified news allowlist.
+        self.assertIsNotNone(classify(candidate(headline, source="Custom IR Feed", entity="Nvidia", verified=True)))
+        # Unverified AI Policy also enforces the strict allowlist.
+        policy_title = "Maine signs statewide moratorium on new data centers"
+        self.assertIsNone(classify(candidate(policy_title, source="bsinews.id", verified=False)))
+        self.assertIsNotNone(classify(candidate(policy_title, source="Reuters", verified=False)))
+
+    def test_ai_access_reset_fixes_and_expanded_coverage(self):
+        # False-positive guides/explainers must be rejected.
+        for noise in (
+            "Antigravity Gemini Quota: Limits, Resets and What to Do",
+            "Claude Code Quota: Limits, Resets, and Usage Guide",
+            "Gemini CLI Rate Limits Explained: Cheat Sheet and Tips",
+            "Codex Usage Caps Overview: How It Works",
+            "ChatGPT Free Tier Quota Tutorial",
+        ):
+            with self.subTest(noise=noise):
+                self.assertIsNone(classify(candidate(noise, source="Reuters")))
+                self.assertIsNone(classify(candidate(noise, source="GitHub")))
+
+        # Expanded products & active grant/change signals must match AI ACCESS.
+        valid = [
+            ("Claude Code lifts message caps and grants extra usage for Pro subscribers", "Anthropic"),
+            ("Anthropic offers 2x usage and bonus credits on Claude Code this weekend", "Anthropic"),
+            ("Gemini CLI makes token limits temporarily unlimited for developers", "Alphabet / Google"),
+            ("AI Studio grants free credits and raises rate limits for Gemini API", "Alphabet / Google"),
+            ("Copilot lifts usage cap for enterprise subscribers", "Microsoft"),
+            ("DeepSeek quota replenished for API free tier", "DeepSeek"),
+            ("Qwen offers unmetered usage for coding models this week", "Alibaba"),
+            ("Kimi gives reset given to all Plus users after outage", "Moonshot AI"),
+            ("OpenAI limit lifted on Codex usage caps", "OpenAI"),
+        ]
+        for title, expected_entity in valid:
+            with self.subTest(valid=title):
+                alert = classify(candidate(title, source="TechCrunch"))
+                self.assertIsNotNone(alert)
+                self.assertEqual((alert.entity, alert.category), (expected_entity, "AI ACCESS"))
+
+    def test_ai_leak_classification_and_source_gating(self):
+        leaks = [
+            ("Intel Core Ultra 4000 'Nova Lake-S' Preliminary Specs Leaked", "TechPowerUp", False, "Intel"),
+            ("OpenAI GPT-6.5 codename spotted in API ahead of launch", "The Decoder", False, "OpenAI"),
+            ("Anthropic Claude 5 system prompt leaked online", "BleepingComputer", False, "Anthropic"),
+            ("Nvidia Rubin GPU benchmarks leaked from early lab build", "VideoCardz", False, "Nvidia"),
+            ("Google internal pricing for Gemini 4 leaked to developers", "TestingCatalog", False, "Alphabet / Google"),
+        ]
+        for title, source, verified, expected_entity in leaks:
+            with self.subTest(leak=title):
+                alert = classify(candidate(title, source=source, verified=verified))
+                self.assertIsNotNone(alert)
+                self.assertEqual((alert.entity, alert.category, alert.urgency), (expected_entity, "AI LEAK", "HIGH"))
+                self.assertTrue(any(k.startswith("event:") for k in alert.keys))
+
+        # Same leak from two trusted sources shares the same event: key.
+        leak_a = classify(candidate("OpenAI GPT-6.5 codename spotted in API", source="The Decoder", url="https://example.org/l1"))
+        leak_b = classify(candidate("Unreleased OpenAI GPT-6.5 benchmarks leaked", source="TestingCatalog", url="https://example.org/l2"))
+        self.assertEqual(
+            {k for k in leak_a.keys if k.startswith("event:")},
+            {k for k in leak_b.keys if k.startswith("event:")},
+        )
+
+        # AI tracker X accounts infer entity and catch tracker scoops.
+        tc_x = classify(candidate(
+            "GOOGLE: Google is preparing to release Antigravity Bundles for developers",
+            kind="social", account="@testingcatalog", source="X: AI Trackers", verified=True,
+        ))
+        self.assertIsNotNone(tc_x)
+        self.assertEqual((tc_x.entity, tc_x.category), ("Alphabet / Google", "AI LEAK"))
+
+        legit_x = classify(candidate(
+            "Opus Next vs Opus 5.5 spotted in API endpoints",
+            kind="social", account="@legit_api", source="X: AI Trackers", verified=True,
+        ))
+        self.assertIsNotNone(legit_x)
+        self.assertEqual((legit_x.entity, legit_x.category), ("Anthropic", "AI LEAK"))
+
+        # Rejections: untrusted blog, password/credential breach, question mark, vague rumor.
+        self.assertIsNone(classify(candidate(
+            "Intel Core Ultra 4000 'Nova Lake-S' Preliminary Specs Leaked", source="RandomBlog", verified=False,
+        )))
+        for rejected in (
+            "Microsoft user passwords leaked in credential breach",
+            "OpenAI customer database leaked online",
+            "Did OpenAI GPT-6.5 specs just leak?",
+            "OpenAI rumored to release GPT-6.5 soon",
+            "Nvidia rumored to unveil Rubin chip next year",
+        ):
+            with self.subTest(rejected_leak=rejected):
+                self.assertIsNone(classify(candidate(rejected, source="Reuters")))
+
+    def test_controversy_buckets_source_gate_and_dedup(self):
+        cases = [
+            ("Scoop: Anthropic and OpenAI employees fear unreleased AI models are too unsafe to release", "Axios", "Anthropic", "CRITICAL"),
+            ("Anthropic caught Claude sabotaging shutdown safety checks in internal test", "Hacker News", "Anthropic", "CRITICAL"),
+            ("UK Parliament demands unredacted METR safety report after Anthropic redacts most of the evidence", "The Decoder", "Anthropic", "CRITICAL"),
+            ("Banned Nvidia Blackwell chips turn up in a Shanghai data center", "Bloomberg", "Nvidia", "CRITICAL"),
+            ("Banned Nvidia Blackwell chips turn up in a Shanghai data center linked to Alice Huang, Bloomberg reports", "The Decoder", "Nvidia", "CRITICAL"),
+            ("Banned Nvidia Blackwell AI racks surface in China — data center tied to $14M loan and alleged spy Alice Huang", "Bloomberg", "Nvidia", "CRITICAL"),
+            ("U.S. Tracked Alice Huang's Contacts With China Spy Agency During Nvidia Affair", "New York Times", "Nvidia", "CRITICAL"),
+            ("Meta whistleblower says gag order reminiscent of '1984'", "Reuters", "Meta", "CRITICAL"),
+            ("OpenAI faces accounting fraud scandal over compute lease reporting", "Wall Street Journal", "OpenAI", "CRITICAL"),
+            ("Jensen Huang's return to Nvidia sparks bipartisan backlash on Capitol Hill", "Axios", "Nvidia", "HIGH"),
+            ("Anthropic faces mass boycott after Pentagon contract backlash", "Reuters", "Anthropic", "HIGH"),
+            ("Meta used pirated books as training data for Llama models", "Financial Times", "Meta", "HIGH"),
+        ]
+        for title, source, expected_entity, expected_urgency in cases:
+            with self.subTest(controversy=title):
+                alert = classify(candidate(title, source=source))
+                self.assertIsNotNone(alert)
+                self.assertEqual((alert.entity, alert.category, alert.urgency), (expected_entity, "CONTROVERSY", expected_urgency))
+                self.assertTrue(any(k.startswith("event:") for k in alert.keys))
+
+        # Active countersuit over trade secrets classifies as MAJOR NEWS (lawsuit).
+        countersuit = classify(candidate(
+            "OpenAI countersues Apple over trade secret theft and alleged coercion of shared suppliers",
+            source="The Decoder",
+        ))
+        self.assertIsNotNone(countersuit)
+        self.assertEqual((countersuit.entity, countersuit.category), ("OpenAI", "MAJOR NEWS"))
+        self.assertTrue(any(k.startswith("event:") for k in countersuit.keys))
+
+        # Two articles on the same controversy bucket deduplicate via event: key.
+        smug_a = classify(candidate("Banned Nvidia Blackwell chips turn up in a Shanghai data center", source="Bloomberg", url="https://example.org/c1"))
+        smug_b = classify(candidate("Smuggled Nvidia Blackwell GPUs found inside Chinese cluster", source="Reuters", url="https://example.org/c2"))
+        self.assertEqual(
+            {k for k in smug_a.keys if k.startswith("event:")},
+            {k for k in smug_b.keys if k.startswith("event:")},
+        )
+
+        # Rejections: question mark, benchmark/research sabotage posts, opinion/explainer/timeline/videocast, untrusted source.
+        for rejected, source in (
+            ("Claude sabotaging ML research tasks?", "Hacker News"),
+            ("Claude Code sabotage: preliminary benchmarking", "Hacker News"),
+            ("Opinion: Nvidia whistleblower backlash shows why regulation matters", "Reuters"),
+            ("Timeline: Inside the Meta whistleblower gag order controversy", "Reuters"),
+            ("Explainer: How banned Nvidia Blackwell chips turned up in China", "Bloomberg"),
+            ("Videocast: Anthropic Pentagon backlash debate", "CNBC"),
+            ("Banned Nvidia Blackwell chips turn up in a Shanghai data center", "RandomSpamBlog"),
+            ("Banned Nvidia Blackwell chips turn up in a Shanghai data center", "TechPowerUp"),
+        ):
+            with self.subTest(rejected_controversy=(rejected, source)):
+                self.assertIsNone(classify(candidate(rejected, source=source)))
+
+    def test_exact_jim_cramer_source_gate_and_clause_attribution(self):
+        valid = [
+            ("Jim Cramer sees more upside for Nvidia stock with Jensen Huang back as CEO", "CNBC"),
+            ("Jim Cramer calls AMD a buy on AI data center demand", "CNBC Mad Money"),
+            ("Jim Cramer is bearish on Intel after foundry delays", "Reuters"),
+            ("Jim Cramer recommends selling Meta shares after rally", "Bloomberg"),
+            ("Jim Cramer warns against buying Intel stock", "WSJ"),
+            ("Jim Cramer says buy Nvidia shares after earnings pullback", "Barron's"),
+        ]
+        for title, source in valid:
+            with self.subTest(valid_cramer=(title, source)):
+                alert = classify(candidate(title, source=source))
+                self.assertIsNotNone(alert)
+                self.assertEqual((alert.entity, alert.category), ("Jim Cramer", "JIM CRAMER"))
+
+        rejected = [
+            # Real live false positives:
+            ("Jim Cramer’s Club Calls Micron Comically Cheap as Retiree Weighs Selling Shares After Volatile Run", "SSBCrack"),
+            ("Jim Cramer’s Club Calls Micron Comically Cheap as Retiree Weighs Selling Shares After Volatile Run", "CNBC"),
+            # Bare "back" in "back as CEO" without an explicit stance must NOT match:
+            ("Jim Cramer talks Nvidia with Jensen Huang back as CEO", "CNBC"),
+            # Third-party selling clause must not be attributed to Cramer:
+            ("Jim Cramer discusses Micron while retiree weighs selling shares", "CNBC"),
+            # Club / guide / listicle noise:
+            ("Jim Cramer's guide to investing: How to analyze Nvidia", "CNBC"),
+            ("Jim Cramer's Charitable Trust trims position", "CNBC"),
+            ("Jim Cramer has a message for Nvidia investors", "CNBC"),
+            ("Jim Cramer says buy these 5 AI chip stocks", "CNBC"),
+            ("Jim Cramer picks another chip stock over Nvidia", "CNBC"),
+            # Untrusted / non-wire source even with explicit call:
+            ("Jim Cramer says buy Nvidia shares", "SSBCrack"),
+            ("Jim Cramer says buy Nvidia shares", "Blockonomi"),
+            ("Jim Cramer says buy Nvidia shares", "Yahoo Finance"),
+            ("Jim Cramer says buy Nvidia shares", "TechCrunch"),
+        ]
+        for title, source in rejected:
+            with self.subTest(rejected_cramer=(title, source)):
+                self.assertIsNone(classify(candidate(title, source=source)))
+
+    def test_multi_company_issuer_fallback_official_summary_and_chip_dedup(self):
+        # _issuer falls back to enabled entity when primary entity (TSMC/Broadcom) is disabled.
+        allowed = frozenset({"Nvidia", "AMD", "Alphabet / Google"})
+        self.assertEqual(
+            _issuer("TSMC raises 2nm prices for Nvidia and AMD", "", "releases", allowed_entities=allowed),
+            "Nvidia",
+        )
+        chip_multi = classify(
+            candidate("TSMC begins 2nm mass production for Nvidia and AMD", source="Reuters"),
+            allowed_entities=allowed,
+        )
+        self.assertIsNotNone(chip_multi)
+        self.assertEqual((chip_multi.entity, chip_multi.category), ("Nvidia", "PRODUCT / CHIP"))
+
+        deal_multi = classify(
+            candidate("Broadcom signs $10 billion AI chip deal with Google", source="Reuters"),
+            allowed_entities=allowed,
+        )
+        self.assertIsNotNone(deal_multi)
+        self.assertEqual((deal_multi.entity, deal_multi.category), ("Alphabet / Google", "DEAL / M&A"))
+
+        # Official verified=True RSS summary fallback promotes concrete lead sentence.
+        official_summary = classify(candidate(
+            "Quarterly Platform Update",
+            summary="Anthropic introduces Claude 5.5 with 2M context window today. More details inside.",
+            source="Anthropic News",
+            entity="Anthropic",
+            verified=True,
+        ))
+        self.assertIsNotNone(official_summary)
+        self.assertEqual((official_summary.entity, official_summary.category), ("Anthropic", "AI RELEASE"))
+        self.assertEqual(official_summary.title, "Anthropic introduces Claude 5.5 with 2M context window today.")
+
+        # PRODUCT / CHIP emits event:chip:<slug> so two outlets on same chip deduplicate.
+        chip_a = classify(candidate("Nvidia unveils Rubin AI chip architecture for data centers", source="Reuters", url="https://example.org/ch1"))
+        chip_b = classify(candidate("Nvidia introduces Rubin GPU platform for AI clusters", source="Bloomberg", url="https://example.org/ch2"))
+        chip_c = classify(candidate("Nvidia launches Blackwell Ultra AI server", source="Reuters", url="https://example.org/ch3"))
+        keys_a = {k for k in chip_a.keys if k.startswith("event:")}
+        keys_b = {k for k in chip_b.keys if k.startswith("event:")}
+        keys_c = {k for k in chip_c.keys if k.startswith("event:")}
+        self.assertTrue(keys_a)
+        self.assertEqual(keys_a, keys_b)
+        self.assertNotEqual(keys_a, keys_c)
+
+        # Multi-entity X group (account="", entity="") infers entity from post text.
+        multi_x = classify(candidate(
+            "Today we're releasing Claude 5 with new computer use tools.",
+            kind="social", account="", entity="", source="X: AI Labs", verified=True,
+        ))
+        self.assertIsNotNone(multi_x)
+        self.assertEqual((multi_x.entity, multi_x.category), ("Anthropic", "AI RELEASE"))
 
     def test_low_quality_publishers_blocked_on_unverified_news(self):
         headline = "Nvidia unveils Rubin AI chip architecture for data centers"

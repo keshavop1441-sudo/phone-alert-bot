@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from functools import partial
 from html import unescape
 from html.parser import HTMLParser
@@ -18,8 +19,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import feedparser
 import requests
+from requests.adapters import HTTPAdapter
 
-from config import MAJOR_NEWS_MAX_AGE_MINUTES, SOCIAL_ACCOUNTS, WATCHLIST, Settings
+from config import AI_TRACKER_ACCOUNTS, MAJOR_NEWS_MAX_AGE_MINUTES, SOCIAL_ACCOUNTS, WATCHLIST, Settings
 from macro import macro_candidates
 from models import Candidate, EarningsEvent
 
@@ -59,6 +61,7 @@ OFFICIAL_FEEDS = (
     ("Samsung Newsroom", "https://news.samsung.com/global/feed", "Samsung"),
     ("OpenAI gpt-oss Releases", "https://github.com/openai/gpt-oss/releases.atom", "OpenAI"),
     ("DeepSeek-V3 Releases", "https://github.com/deepseek-ai/DeepSeek-V3/releases.atom", "DeepSeek"),
+    ("BLS Producer Price Index", "https://www.bls.gov/feed/ppi.rss", "US Inflation"),
 )
 OFFICIAL_MACRO_FEEDS = (
     ("Federal Reserve Monetary Policy", "https://www.federalreserve.gov/feeds/press_monetary.xml", "Fed Rate"),
@@ -73,6 +76,45 @@ STATUS_FEEDS = (
     ("OpenAI Status", "https://status.openai.com/api/v2/incidents.json", "OpenAI"),
     ("Claude Status", "https://status.claude.com/api/v2/incidents.json", "Anthropic"),
 )
+GCP_STATUS_FEED = (
+    "Google Cloud Status",
+    "https://status.cloud.google.com/en/feed.atom",
+    "Alphabet / Google",
+)
+GEMINI_CHANGELOG_URL = "https://ai.google.dev/gemini-api/docs/changelog.md"
+HACKER_NEWS_URL = "https://hn.algolia.com/api/v1/search_by_date"
+TIER1_DIRECT_FEEDS = (
+    # CNBC fast CDN feeds
+    ("CNBC Mad Money", "https://www.cnbc.com/id/15838459/device/rss/rss.html", "CNBC"),
+    ("CNBC Tech", "https://www.cnbc.com/id/19854910/device/rss/rss.html", "CNBC"),
+    ("CNBC Finance", "https://www.cnbc.com/id/10000664/device/rss/rss.html", "CNBC"),
+    ("CNBC Economy", "https://www.cnbc.com/id/20910258/device/rss/rss.html", "CNBC"),
+    ("CNBC Earnings", "https://www.cnbc.com/id/15839135/device/rss/rss.html", "CNBC"),
+    # Wall Street Journal (active Dow Jones endpoints)
+    ("WSJ Tech", "https://feeds.content.dowjones.io/public/rss/RSSWSJD", "Wall Street Journal"),
+    ("WSJ Markets", "https://feeds.content.dowjones.io/public/rss/RSSMarketsMain", "Wall Street Journal"),
+    ("WSJ US Business", "https://feeds.content.dowjones.io/public/rss/WSJcomUSBusiness", "Wall Street Journal"),
+    # Financial Times
+    ("FT Tech", "https://www.ft.com/technology?format=rss", "Financial Times"),
+    ("FT Markets", "https://www.ft.com/markets?format=rss", "Financial Times"),
+    # Bloomberg
+    ("Bloomberg Tech", "https://feeds.bloomberg.com/technology/news.rss", "Bloomberg"),
+    ("Bloomberg Markets", "https://feeds.bloomberg.com/markets/news.rss", "Bloomberg"),
+    ("Bloomberg Economics", "https://feeds.bloomberg.com/economics/news.rss", "Bloomberg"),
+    # South China Morning Post
+    ("SCMP Tech", "https://www.scmp.com/rss/36/feed", "South China Morning Post"),
+    # Specialist Tech / AI / Hardware / Leaks
+    ("TestingCatalog", "https://www.testingcatalog.com/rss/", "TestingCatalog"),
+    ("TechCrunch AI", "https://techcrunch.com/category/artificial-intelligence/feed/", "TechCrunch"),
+    ("The Verge AI", "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml", "The Verge"),
+    ("Ars Technica", "https://feeds.arstechnica.com/arstechnica/technology-lab", "Ars Technica"),
+    ("Tom's Hardware", "https://www.tomshardware.com/feeds/all", "Tom's Hardware"),
+    ("SemiAnalysis", "https://newsletter.semianalysis.com/feed", "SemiAnalysis"),
+    ("The Decoder", "https://the-decoder.com/feed/", "The Decoder"),
+    ("9to5Google", "https://9to5google.com/feed/", "9to5Google"),
+    ("Wired AI", "https://www.wired.com/feed/tag/ai/latest/rss", "Wired"),
+    ("BleepingComputer", "https://www.bleepingcomputer.com/feed/", "BleepingComputer"),
+)
 OFFICIAL_MIRROR_FEEDS = (
     ("Anthropic News", "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_news.xml", "Anthropic"),
     ("Anthropic Research", "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_research.xml", "Anthropic"),
@@ -86,38 +128,70 @@ HF_ORGS = {
     "deepseek-ai": "DeepSeek", "Qwen": "Alibaba", "moonshotai": "Moonshot AI",
     "zai-org": "Zhipu AI", "nvidia": "Nvidia", "google": "Alphabet / Google", "meta-llama": "Meta",
 }
+REUTERS_NEWS_GROUPS = (
+    (
+        "Reuters: Tech, AI & Chips",
+        (
+            ("Nvidia", '"Nvidia" OR "NVDA"'),
+            ("AMD", '"AMD"'),
+            ("Intel", '"Intel"'),
+            ("Micron", '"Micron"'),
+            ("SK Hynix", '"SK Hynix"'),
+            ("Samsung", '"Samsung"'),
+            ("SanDisk", '"SanDisk"'),
+            ("Amazon", '"Amazon" OR "AWS"'),
+            ("Alphabet / Google", '"Google" OR "Alphabet" OR "DeepMind"'),
+            ("Microsoft", '"Microsoft"'),
+            ("Meta", '"Meta"'),
+            ("OpenAI", '"OpenAI"'),
+            ("Anthropic", '"Anthropic"'),
+            ("Thinking Machines Lab", '"Thinking Machines" OR "Mira Murati"'),
+            ("DeepSeek", '"DeepSeek"'),
+            ("Alibaba", '"Alibaba" OR "Qwen"'),
+        ),
+    ),
+    (
+        "Reuters: Macro, Trump & Policy",
+        (
+            ("Fed Rate", '"Federal Reserve" OR "FOMC" OR "Jerome Powell"'),
+            ("US Inflation", '"inflation" OR "CPI" OR "PCE" OR "PPI"'),
+            ("Donald Trump", '"Trump"'),
+            ("AI Policy", '"export controls" OR "chip ban" OR "AI regulation" OR "data centers"'),
+            ("Michael Burry", '"Michael Burry"'),
+            ("Jim Cramer", '"Jim Cramer"'),
+        ),
+    ),
+)
 NEWS_GROUP_QUERIES = {
-    "Nvidia": (("Nvidia", '"Nvidia" OR "NVDA"'),),
-    "Amazon": (("Amazon", '"Amazon" OR "AMZN" OR "AWS" OR "Amazon Web Services"'),),
-    "Alphabet and DeepMind": (("Alphabet / Google", '"Google" OR "Alphabet" OR "DeepMind" OR "GOOGL"'),),
-    "Microsoft": (("Microsoft", '"Microsoft" OR "MSFT" OR "Azure"'),),
-    "Meta": (("Meta", '"Meta Platforms" OR "Meta AI" OR "Llama"'),),
-    "AMD": (("AMD", '"AMD" OR "Advanced Micro Devices"'),),
-    "Intel": (("Intel", '"Intel" OR "INTC"'),),
-    "Micron and Broadcom": (
-        ("Micron", '"Micron"'),
+    "Chips & Semiconductors": (
+        ("Nvidia", '"Nvidia" OR "NVDA"'),
+        ("AMD", '"AMD" OR "Advanced Micro Devices"'),
+        ("Intel", '"Intel" OR "INTC"'),
         ("Broadcom", '"Broadcom" OR "AVGO"'),
     ),
-    "SanDisk and Western Digital": (
+    "Memory & Foundry": (
+        ("Micron", '"Micron"'),
+        ("SK Hynix", '"SK Hynix"'),
+        ("Samsung", '"Samsung Electronics" OR "Samsung Semiconductor" OR "Samsung Foundry"'),
         ("SanDisk", '"SanDisk" OR "SNDK"'),
         ("Western Digital", '"Western Digital" OR "WDC"'),
-    ),
-    "SK Hynix": (("SK Hynix", '"SK Hynix"'),),
-    "Samsung and TSMC": (
-        ("Samsung", '"Samsung Electronics" OR "Samsung Semiconductor" OR "Samsung Foundry"'),
         ("TSMC", '"TSMC" OR "Taiwan Semiconductor"'),
     ),
-    "OpenAI": (("OpenAI", '"OpenAI"'),),
-    "US AI labs": (
+    "Hyperscalers & Cloud": (
+        ("Amazon", '"Amazon" OR "AMZN" OR "AWS"'),
+        ("Alphabet / Google", '"Google" OR "Alphabet" OR "DeepMind" OR "GOOGL"'),
+        ("Microsoft", '"Microsoft" OR "MSFT" OR "Azure"'),
+        ("Meta", '"Meta Platforms" OR "Meta AI" OR "Llama"'),
+    ),
+    "US AI Labs": (
+        ("OpenAI", '"OpenAI"'),
         ("Anthropic", '"Anthropic"'),
         ("Thinking Machines Lab", '"Thinking Machines Lab" OR "Mira Murati"'),
         ("xAI", '"xAI"'),
     ),
-    "DeepSeek and Alibaba": (
+    "China AI Labs": (
         ("DeepSeek", '"DeepSeek"'),
         ("Alibaba", '"Alibaba" OR "Qwen"'),
-    ),
-    "Moonshot and Zhipu": (
         ("Moonshot AI", '"Moonshot AI" OR "Kimi"'),
         ("Zhipu AI", '"Zhipu AI" OR "Z.ai"'),
         ("ByteDance", '"ByteDance"'),
@@ -132,73 +206,48 @@ NEWS_TRIGGER_TERMS = (
     'invests OR investment OR funding OR valuation OR IPO OR '
     'earnings OR guidance OR buyback OR dividend OR CEO OR '
     'layoffs OR outage OR disruption OR breach OR ransomware OR lawsuit OR '
-    'tariff OR sanctions OR "export controls" OR antitrust'
+    'tariff OR sanctions OR "export controls" OR antitrust OR '
+    'leaked OR whistleblower OR scandal OR sabotage OR smuggled'
 )
 CHIP_INFRA_TRIGGER_TERMS = (
     'Blackwell OR Rubin OR HBM OR HBM4 OR foundry OR 2nm OR 18A OR "data center" OR '
     '"AI chip" OR GPU OR TPU OR Trainium OR MI350 OR MI400 OR NAND OR DRAM OR '
-    '"mass production" OR capex OR "export controls" OR "chip ban" OR "halts shipments" OR "server shipments"'
+    '"mass production" OR capex OR "export controls" OR "chip ban" OR "halts shipments" OR '
+    'smuggled OR leaked OR outage OR acquires OR earnings OR guidance'
 )
 AI_PRODUCT_TRIGGER_TERMS = (
     'launches OR unveils OR introduces OR releases OR "new model" OR "model release" OR '
     '"open weights" OR benchmark OR Claude OR Gemini OR GPT OR Codex OR Llama OR Qwen OR '
-    'DeepSeek OR Kimi OR GLM OR Inkling OR "API pricing" OR "price cut" OR outage'
+    'DeepSeek OR Kimi OR GLM OR Inkling OR "API pricing" OR "price cut" OR outage OR '
+    'funding OR valuation OR leaked OR whistleblower OR backlash'
 )
 AI_USAGE_TRIGGER_TERMS = (
     '"quota reset" OR "resets quota" OR "resetting Gemini quota" OR "usage allowance" OR '
-    '"usage limits" OR "rate limits" OR "banked reset" OR "billing mistake" OR "free tier"'
+    '"usage limits" OR "rate limits" OR "extra usage" OR "bonus credits" OR "free credits" OR '
+    '"2x usage" OR "banked reset" OR "billing mistake" OR "free tier" OR '
+    'leaked OR unreleased OR codename OR "system prompt" OR whistleblower OR '
+    'sabotage OR walkout OR smuggled OR scandal OR backlash'
 )
+NEWS_GROUP_TRIGGERS = {
+    "Chips & Semiconductors": CHIP_INFRA_TRIGGER_TERMS,
+    "Memory & Foundry": CHIP_INFRA_TRIGGER_TERMS,
+    "Hyperscalers & Cloud": AI_PRODUCT_TRIGGER_TERMS,
+    "US AI Labs": AI_PRODUCT_TRIGGER_TERMS,
+    "China AI Labs": AI_PRODUCT_TRIGGER_TERMS,
+}
 COMPANY_CATALYST_NEWS_GROUPS = (
     (
-        "AI Tool Usage",
+        "AI Leaks, Resets & Controversies",
         (
-            ("Alphabet / Google", '"Antigravity" OR "Gemini CLI" OR "Gemini API"'),
+            ("Alphabet / Google", '"Antigravity" OR "Gemini CLI" OR "Gemini API" OR "Google DeepMind"'),
             ("OpenAI", '"OpenAI" OR "ChatGPT" OR "Codex"'),
             ("Anthropic", '"Claude Code" OR "Anthropic"'),
+            ("Thinking Machines Lab", '"Thinking Machines Lab" OR "Mira Murati"'),
+            ("Nvidia", '"Nvidia" OR "Blackwell"'),
+            ("Meta", '"Meta AI" OR "Meta"'),
+            ("DeepSeek", '"DeepSeek"'),
         ),
         AI_USAGE_TRIGGER_TERMS,
-    ),
-    (
-        "Semiconductors & AI Chips",
-        (
-            ("Nvidia", '"Nvidia" OR "NVDA"'),
-            ("AMD", '"AMD" OR "Advanced Micro Devices"'),
-            ("Intel", '"Intel" OR "INTC"'),
-        ),
-        CHIP_INFRA_TRIGGER_TERMS,
-    ),
-    (
-        "Memory & Foundry",
-        (
-            ("Micron", '"Micron"'),
-            ("SanDisk", '"SanDisk" OR "SNDK"'),
-            ("SK Hynix", '"SK Hynix"'),
-            ("Samsung", '"Samsung Electronics" OR "Samsung Foundry"'),
-        ),
-        CHIP_INFRA_TRIGGER_TERMS,
-    ),
-    (
-        "Cloud & AI Products",
-        (
-            ("Amazon", '"Amazon" OR "AWS"'),
-            ("Alphabet / Google", '"Google" OR "DeepMind"'),
-            ("Microsoft", '"Microsoft" OR "Azure"'),
-            ("Meta", '"Meta AI" OR "Meta Platforms"'),
-        ),
-        AI_PRODUCT_TRIGGER_TERMS,
-    ),
-    (
-        "AI Labs Releases & Funding",
-        (
-            ("OpenAI", '"OpenAI"'),
-            ("Anthropic", '"Anthropic"'),
-            ("Thinking Machines Lab", '"Thinking Machines Lab" OR "Mira Murati"'),
-            ("DeepSeek", '"DeepSeek"'),
-            ("Alibaba", '"Qwen"'),
-            ("Moonshot AI", '"Moonshot AI" OR "Kimi"'),
-            ("Zhipu AI", '"Zhipu AI" OR "Z.ai"'),
-        ),
-        AI_PRODUCT_TRIGGER_TERMS,
     ),
 )
 CRAMER_TRIGGER_TERMS = 'buy OR sell OR short OR warns OR crash OR recession OR bubble OR Nvidia OR Amazon OR Google OR Microsoft OR Meta OR AMD OR Intel OR Micron OR OpenAI OR Anthropic OR Samsung'
@@ -216,29 +265,68 @@ AI_POLICY_TRIGGER_TERMS = (
     '"grid connection" OR "large load" OR "halts production"'
 )
 MACRO_AND_VOICE_NEWS_GROUPS = (
-    ("AI Policy", "AI Policy", AI_POLICY_QUERY, AI_POLICY_TRIGGER_TERMS),
-    ("Jim Cramer", "Jim Cramer", '"Jim Cramer"', CRAMER_TRIGGER_TERMS),
-    ("Michael Burry", "Michael Burry", '"Michael Burry" OR "Scion Asset Management"', BURRY_TRIGGER_TERMS),
-    ("Donald Trump", "Donald Trump", '"Donald Trump" OR "Trump"', TRUMP_TRIGGER_TERMS),
-    ("US Inflation", "US Inflation", '"US inflation" OR "U.S. inflation" OR "CPI" OR "Consumer Price Index" OR "PCE inflation" OR "Core PCE" OR "PPI"', INFLATION_TRIGGER_TERMS),
-    ("Fed Rate", "Fed Rate", '"Federal Reserve" OR "FOMC" OR "Fed rate" OR "Jerome Powell" OR "Fed Chair"', FED_TRIGGER_TERMS),
+    (
+        "Burry & Cramer",
+        (
+            ("Michael Burry", '"Michael Burry" OR "Scion Asset Management"'),
+            ("Jim Cramer", '"Jim Cramer"'),
+        ),
+        f"{BURRY_TRIGGER_TERMS} OR {CRAMER_TRIGGER_TERMS}",
+    ),
+    (
+        "Trump & AI Policy",
+        (
+            ("Donald Trump", '"Donald Trump" OR "Trump"'),
+            ("AI Policy", AI_POLICY_QUERY),
+        ),
+        f"{TRUMP_TRIGGER_TERMS} OR {AI_POLICY_TRIGGER_TERMS}",
+    ),
+    (
+        "Inflation & Fed",
+        (
+            ("US Inflation", '"US inflation" OR "U.S. inflation" OR "CPI" OR "Consumer Price Index" OR "PCE inflation" OR "Core PCE" OR "PPI"'),
+            ("Fed Rate", '"Federal Reserve" OR "FOMC" OR "Fed rate" OR "Jerome Powell" OR "Fed Chair"'),
+        ),
+        f"{INFLATION_TRIGGER_TERMS} OR {FED_TRIGGER_TERMS}",
+    ),
 )
 SOCIAL_NEWS_GROUPS = (
-    ("Google DeepMind & AI Studio", "Alphabet / Google", "x", ("googledeepmind", "googleaistudio", "geminiapp", "officiallogank", "_mohansolo")),
-    ("Google AI Leaders", "Alphabet / Google", "x", ("demishassabis", "jeffdean", "joshwoodward", "tulseedoshi", "barret_zoph")),
-    ("OpenAI", "OpenAI", "x", ("openai", "openaidevs", "sama", "gdb", "thsottiaux", "markchen90", "_catwu", "trq212")),
-    ("Thinking Machines Lab", "Thinking Machines Lab", "x", ("thinkymachines", "miramurati", "johnschulman2")),
-    ("Anthropic & Claude Code", "Anthropic", "x", ("anthropicai", "claudeai", "bcherny", "alexalbert__", "mikeyk")),
-    ("Nvidia", "Nvidia", "x", ("nvidia", "nvidiaai")),
-    ("DeepSeek", "DeepSeek", "x", ("deepseek_ai",)),
-    ("Alibaba / Qwen", "Alibaba", "x", ("alibaba_qwen",)),
-    ("Moonshot AI", "Moonshot AI", "x", ("kimi_moonshot",)),
-    ("Zhipu AI", "Zhipu AI", "x", ("zai_org",)),
-    ("Meta AI", "Meta", "x", ("aiatmeta",)),
-    ("Microsoft", "Microsoft", "x", ("microsoft", "msftresearch")),
-    ("Jim Cramer", "Jim Cramer", "x", ("jimcramer",)),
-    ("Michael Burry", "Michael Burry", "x", ("michaeljburry",)),
-    ("Donald Trump", "Donald Trump", "truth", ("realDonaldTrump",)),
+    (
+        "Google & DeepMind",
+        "Alphabet / Google",
+        "x",
+        ("googledeepmind", "googleaistudio", "geminiapp", "officiallogank", "_mohansolo", "demishassabis", "jeffdean", "joshwoodward"),
+    ),
+    (
+        "OpenAI",
+        "OpenAI",
+        "x",
+        ("openai", "openaidevs", "sama", "gdb", "thsottiaux", "markchen90", "_catwu", "trq212"),
+    ),
+    (
+        "Anthropic & Thinking Machines",
+        "",
+        "x",
+        ("anthropicai", "claudeai", "bcherny", "alexalbert__", "mikeyk", "thinkymachines", "miramurati", "johnschulman2"),
+    ),
+    (
+        "AI Leak & Release Trackers",
+        "",
+        "x",
+        ("testingcatalog", "legit_api", "btibor91", "scaling01", "kimmonismus"),
+    ),
+    (
+        "Chips, Asia AI & Voices",
+        "",
+        "x",
+        ("nvidia", "nvidiaai", "deepseek_ai", "alibaba_qwen", "kimi_moonshot", "zai_org", "aiatmeta", "jimcramer", "michaeljburry"),
+    ),
+    (
+        "Donald Trump",
+        "Donald Trump",
+        "truth",
+        ("realDonaldTrump",),
+    ),
 )
 USAGE_ANNOUNCEMENT_FEEDS = (
     ("Antigravity usage notices", "https://nextreset.org/api/v1/antigravity/events.json", "_mohansolo"),
@@ -249,10 +337,29 @@ _usage_tracker_cache: dict[str, tuple[float, list]] = {}
 WEIGHT_TAGS = {"safetensors", "pytorch", "gguf", "mlx", "onnx", "diffusers", "tensorflow", "flax", "jax"}
 ACCESSION = re.compile(r"\b(\d{10}-\d{2}-\d{6})\b")
 FILING_FORM = re.compile(r"^\s*(8-K(?:/A)?)\s+-", re.I)
-X_POST = re.compile(r"/([a-z0-9_]{1,15})/status/(\d+)/?", re.I)
+X_POST = re.compile(r"/([a-z0-9_]{1,15})/status/(\d+)(?:/(?:photo|video)/\d+)?/?", re.I)
 TRUTH_POST = re.compile(r"/@([a-z0-9_.-]+)/posts/(\d+)/?", re.I)
 X_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
 TRUTH_HOSTS = {"truthsocial.com", "www.truthsocial.com"}
+GNEWS_ARTICLE_PATH = re.compile(r"^/(?:rss/)?articles/([^/?#]+)")
+GNEWS_SIGNATURE_RE = re.compile(r'data-n-a-sg="([^"]+)"')
+GNEWS_TIMESTAMP_RE = re.compile(r'data-n-a-ts="(\d+)"')
+GNEWS_BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+REPOST_PREFIX = re.compile(r"^(?:RT\s+@|retweet(?:ed)?\b)", re.I)
+REPOSTED_ANYWHERE = re.compile(r"\breposted\b", re.I)
+OEMBED_PARAGRAPH = re.compile(r"<p\b[^>]*>(.*?)</p>", re.I | re.S)
+CHANGELOG_DATE_HEADING = re.compile(
+    r"^##\s+([A-Z][a-z]+\s+\d{1,2},\s+20\d{2})(?:\s+\{%\s*id=[\"']([^\"']+)[\"']\s*%\})?\s*$",
+    re.M,
+)
+MARKDOWN_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 EARNINGS_EVENT_TITLE = re.compile(r"\b(?:earnings (?:call|conference|webcast|results)|financial results)\b", re.I)
 ICAL_LINK = re.compile(r'href=["\x27](/DownloadICal\.aspx\?id=\d+)', re.I)
 FOREIGN_ISSUERS = {"TSM", "BABA"}
@@ -269,18 +376,33 @@ FOREIGN_EVENTS = (
 SEC_GAP_SECONDS = 0.25
 _sec_lock = threading.Lock()
 _sec_next = 0.0
-GOOGLE_NEWS_GAP_SECONDS = 0.65
+GOOGLE_NEWS_GAP_SECONDS = 0.45
 GOOGLE_NEWS_RETRY_STATUSES = frozenset({429, 502, 503, 504})
 GOOGLE_NEWS_MAX_RETRIES = 3
 GOOGLE_NEWS_429_COOLDOWN_SECONDS = 3.0
 _gnews_lock = threading.Lock()
 _gnews_next = 0.0
+_session_lock = threading.Lock()
+_http_session: requests.Session | None = None
 ANTHROPIC_RELEASE_NOTES_PREFIX = re.compile(r"^claude\s+platform\s+release\s+notes\b", re.I)
 RELEASE_NOTE_DATE_ONLY = re.compile(
     r"^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
     r"aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2},?\s+20\d{2}\.?$",
     re.I,
 )
+
+
+def _session() -> requests.Session:
+    global _http_session
+    if _http_session is None:
+        with _session_lock:
+            if _http_session is None:
+                session = requests.Session()
+                adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+                session.mount("https://", adapter)
+                session.mount("http://", adapter)
+                _http_session = session
+    return _http_session
 
 
 def _pace_sec() -> None:
@@ -315,12 +437,28 @@ def _get(
         _pace_sec()
     request_headers = {"User-Agent": "PhoneAlertBot/1.0", **(headers or {})}
     authenticated = bool(headers and {"Authorization", "X-Finnhub-Token"}.intersection(headers))
-    response = requests.get(
+    response = _session().get(
         url, timeout=timeout, headers=request_headers, params=params, allow_redirects=not authenticated,
     )
     response.raise_for_status()
     if authenticated and response.is_redirect:
         raise ValueError("Authenticated feed redirected")
+    return response
+
+
+def _post(
+    url: str,
+    timeout: float,
+    *,
+    headers: dict | None = None,
+    data: dict | None = None,
+    params: dict | None = None,
+) -> requests.Response:
+    request_headers = {"User-Agent": "PhoneAlertBot/1.0", **(headers or {})}
+    response = _session().post(
+        url, timeout=timeout, headers=request_headers, data=data, params=params, allow_redirects=True,
+    )
+    response.raise_for_status()
     return response
 
 
@@ -479,6 +617,333 @@ def fetch_major_incidents(now: datetime, *, name: str, url: str, entity: str, ti
     return items
 
 
+def fetch_gcp_status(
+    now: datetime,
+    *,
+    name: str = GCP_STATUS_FEED[0],
+    url: str = GCP_STATUS_FEED[1],
+    entity: str = GCP_STATUS_FEED[2],
+    timeout: float = 10.0,
+) -> list[Candidate]:
+    response = _get(url, min(timeout, 5))
+    items = []
+    for entry in _feeds_entries(response)[:25]:
+        title = _plain(entry.get("title", ""))
+        link = entry.get("link", "")
+        published = _entry_time(entry)
+        if not title or not _http_url(link) or published is None or published > now + timedelta(minutes=5):
+            continue
+        upper = title.upper()
+        if any(marker in upper for marker in ("RESOLVED", "AVAILABLE", "POSTMORTEM", "INCIDENT REPORT", "MINOR")):
+            continue
+        if not any(marker in upper for marker in ("SERVICE OUTAGE", "SERVICE DISRUPTION", "OUTAGE", "DISRUPTION", "INVESTIGATING", "MAJOR", "CRITICAL")):
+            continue
+        impact = "critical" if any(marker in upper for marker in ("SERVICE OUTAGE", "CRITICAL")) else "major"
+        items.append(Candidate(
+            title=title,
+            url=link,
+            source=name,
+            kind="status",
+            entity=entity,
+            verified=True,
+            published_at=published,
+            summary=impact,
+            external_id=entry.get("id", "") or link,
+        ))
+    return items
+
+
+def _clean_markdown(text: str) -> str:
+    cleaned = MARKDOWN_LINK.sub(r"\1", text)
+    cleaned = cleaned.replace("**", "").replace("`", "")
+    return " ".join(cleaned.split())
+
+
+def fetch_gemini_changelog(
+    now: datetime,
+    *,
+    url: str = GEMINI_CHANGELOG_URL,
+    timeout: float = 10.0,
+    max_sections: int = 5,
+) -> list[Candidate]:
+    response = _get(url, timeout, headers={"Accept": "text/markdown, text/plain"})
+    text = response.text
+    matches = list(CHANGELOG_DATE_HEADING.finditer(text))
+    if not matches:
+        return []
+    base_url = "https://ai.google.dev/gemini-api/docs/changelog"
+    items: list[Candidate] = []
+    for idx, match in enumerate(matches[:max_sections]):
+        date_str = match.group(1)
+        anchor = (match.group(2) or "").strip()
+        try:
+            section_date = datetime.strptime(date_str, "%B %d, %Y").date()
+        except ValueError:
+            continue
+        if section_date > now.date():
+            continue
+        published = (
+            datetime(section_date.year, section_date.month, section_date.day, 0, 0, tzinfo=UTC)
+            if section_date == now.date()
+            else datetime(section_date.year, section_date.month, section_date.day, 23, 59, tzinfo=UTC)
+        )
+        start = match.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        section_body = text[start:end]
+        raw_bullets = re.split(r"(?m)^\*\s+", section_body)
+        slug_date = section_date.isoformat()
+        section_url = f"{base_url}#{anchor or slug_date}"
+        for bullet_idx, raw_bullet in enumerate(raw_bullets[1:], start=1):
+            cleaned = _clean_markdown(raw_bullet)
+            if len(cleaned) < 15:
+                continue
+            headline, sep, rest = cleaned.partition(":")
+            if sep and 8 <= len(headline) <= 140:
+                title = headline.strip()
+                summary = cleaned[:3000]
+            else:
+                title = cleaned[:200]
+                summary = cleaned[:3000]
+            if not re.search(r"\b(?:gemini|google|genie|veo|imagen)\b", title, re.I):
+                title = f"Gemini API: {title}"
+            items.append(Candidate(
+                title=title,
+                url=section_url,
+                source="Gemini API Changelog",
+                kind="news",
+                published_at=published,
+                summary=summary,
+                entity="Alphabet / Google",
+                external_id=f"gemini-changelog:{slug_date}:{bullet_idx}",
+                verified=True,
+            ))
+    return items
+
+
+def fetch_hacker_news(
+    _now: datetime,
+    *,
+    url: str = HACKER_NEWS_URL,
+    min_points: int = 120,
+    limit: int = 50,
+    timeout: float = 10.0,
+) -> list[Candidate]:
+    response = _get(
+        url,
+        timeout,
+        params={
+            "tags": "story",
+            "numericFilters": f"points>{min_points}",
+            "hitsPerPage": limit,
+        },
+    )
+    payload = response.json()
+    hits = payload.get("hits") if isinstance(payload, dict) else None
+    if not isinstance(hits, list):
+        raise ValueError("Hacker News Algolia response did not contain hits")
+    items: list[Candidate] = []
+    for hit in hits[:limit]:
+        if not isinstance(hit, dict):
+            continue
+        object_id = str(hit.get("objectID") or "").strip()
+        title = _plain(str(hit.get("title") or ""))
+        stamp = _iso_datetime(hit.get("created_at"))
+        if not object_id or not title or stamp is None:
+            continue
+        raw_url = str(hit.get("url") or "").strip()
+        story_url = raw_url if _http_url(raw_url) else f"https://news.ycombinator.com/item?id={object_id}"
+        points = hit.get("points")
+        story_text = _plain(str(hit.get("story_text") or ""))
+        prefix = f"Hacker News ({points} points)" if isinstance(points, int) else "Hacker News"
+        summary = f"{prefix}. {story_text}" if story_text else prefix
+        items.append(Candidate(
+            title=title,
+            url=story_url,
+            source="Hacker News",
+            kind="news",
+            published_at=stamp,
+            summary=summary[:3000],
+            entity="",
+            external_id=f"hn:{object_id}",
+            verified=False,
+        ))
+    return items
+
+
+def decode_google_news_url(url: str, timeout: float = 10.0) -> str:
+    """Decode a news.google.com article wrapper URL to its canonical target URL."""
+    if not isinstance(url, str) or not url:
+        return url
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or (parsed.hostname or "").lower() != "news.google.com":
+            return url
+        match = GNEWS_ARTICLE_PATH.match(parsed.path)
+        if not match:
+            return url
+        token = match.group(1)
+        page = _get(
+            f"https://news.google.com/rss/articles/{token}",
+            timeout,
+            headers=GNEWS_BROWSER_HEADERS,
+        )
+        sg_match = GNEWS_SIGNATURE_RE.search(page.text)
+        ts_match = GNEWS_TIMESTAMP_RE.search(page.text)
+        if not sg_match or not ts_match:
+            return url
+        inner = json.dumps([
+            "garturlreq",
+            [
+                ["X", "X", ["X", "X"], None, None, 1, 1, "US:en", None, 1, None, None, None, None, None, 0, 1],
+                "X",
+                "X",
+                1,
+                [1, 1, 1],
+                1,
+                1,
+                None,
+                0,
+                0,
+                None,
+                0,
+            ],
+            token,
+            int(ts_match.group(1)),
+            sg_match.group(1),
+        ])
+        req_payload = [[["Fbv4je", inner, None, "generic"]]]
+        batch = _post(
+            "https://news.google.com/_/DotsSplashUi/data/batchexecute",
+            timeout,
+            headers={
+                **GNEWS_BROWSER_HEADERS,
+                "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                "Referer": "https://news.google.com/",
+            },
+            data={"f.req": json.dumps(req_payload)},
+        )
+        body = batch.text.lstrip()
+        if body.startswith(")]}'"):
+            body = body.split("\n", 1)[1] if "\n" in body else ""
+        for chunk in body.splitlines():
+            line = chunk.strip()
+            if not line.startswith("["):
+                continue
+            try:
+                rows = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if (
+                    isinstance(row, list)
+                    and len(row) >= 3
+                    and row[0] == "wrb.fr"
+                    and row[1] == "Fbv4je"
+                    and isinstance(row[2], str)
+                ):
+                    decoded = json.loads(row[2])
+                    if isinstance(decoded, list) and len(decoded) >= 2 and isinstance(decoded[1], str):
+                        candidate_url = decoded[1].strip()
+                        if _http_url(candidate_url) and (urlsplit(candidate_url).hostname or "").lower() != "news.google.com":
+                            return candidate_url
+    except Exception:
+        return url
+    return url
+
+
+def _parse_x_timestamp(tweet: dict) -> datetime | None:
+    epoch = tweet.get("created_timestamp")
+    if isinstance(epoch, (int, float)):
+        try:
+            return datetime.fromtimestamp(epoch, UTC)
+        except (ValueError, OverflowError, OSError):
+            pass
+    raw = tweet.get("created_at")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    iso = _iso_datetime(raw)
+    if iso is not None:
+        return iso.astimezone(UTC)
+    try:
+        parsed = parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def enrich_x_post(url: str, timeout: float = 10.0) -> dict | None:
+    """Fetch full text and author metadata for an x.com / twitter.com status URL."""
+    if not isinstance(url, str) or not _http_url(url):
+        return None
+    try:
+        parsed = urlsplit(url)
+        if (parsed.hostname or "").lower() not in X_HOSTS:
+            return None
+        match = X_POST.fullmatch(parsed.path)
+        if not match:
+            return None
+        handle, post_id = match.group(1), match.group(2)
+    except Exception:
+        return None
+
+    # Primary: fxtwitter (returns full untruncated note_tweet text).
+    try:
+        payload = _get(f"https://api.fxtwitter.com/{handle}/status/{post_id}", timeout).json()
+        tweet = payload.get("tweet") if isinstance(payload, dict) else None
+        if isinstance(tweet, dict):
+            text = str(tweet.get("text") or "").strip()
+            if not text and isinstance(tweet.get("raw_text"), dict):
+                text = str(tweet["raw_text"].get("text") or "").strip()
+            author_obj = tweet.get("author") if isinstance(tweet.get("author"), dict) else {}
+            screen_name = str(author_obj.get("screen_name") or handle).strip().lstrip("@")
+            author_name = str(author_obj.get("name") or screen_name).strip()
+            if text and screen_name:
+                return {
+                    "handle": screen_name.lower(),
+                    "author": author_name or screen_name,
+                    "text": text,
+                    "created_at": _parse_x_timestamp(tweet),
+                    "url": f"https://x.com/{screen_name}/status/{post_id}",
+                }
+    except Exception:
+        pass
+
+    # Fallback: official Twitter oEmbed endpoint.
+    try:
+        oembed = _get(
+            "https://publish.twitter.com/oembed",
+            timeout,
+            params={"url": f"https://x.com/{handle}/status/{post_id}", "omit_script": "true"},
+        ).json()
+        if not isinstance(oembed, dict):
+            return None
+        author_name = str(oembed.get("author_name") or "").strip()
+        oembed_handle = handle
+        author_url = str(oembed.get("author_url") or "").strip()
+        if author_url and _http_url(author_url):
+            path_parts = [part for part in urlsplit(author_url).path.split("/") if part]
+            if path_parts:
+                oembed_handle = path_parts[0].lstrip("@")
+        raw_html = str(oembed.get("html") or "")
+        para = OEMBED_PARAGRAPH.search(raw_html)
+        text = _plain(para.group(1)) if para else _plain(raw_html)
+        if not text:
+            return None
+        return {
+            "handle": oembed_handle.lower(),
+            "author": author_name or oembed_handle,
+            "text": text,
+            "created_at": None,
+            "url": f"https://x.com/{oembed_handle}/status/{post_id}",
+        }
+    except Exception:
+        return None
+
+
 def _gnews_get(timeout: float, params: dict) -> requests.Response:
     url = "https://news.google.com/rss/search"
     for attempt in range(GOOGLE_NEWS_MAX_RETRIES + 1):
@@ -506,9 +971,17 @@ def fetch_google_news(
     query: str,
     timeout: float,
     trigger_terms: str = NEWS_TRIGGER_TERMS,
+    site: str = "",
 ) -> list[Candidate]:
+    parts = []
+    if site:
+        parts.append(f"site:{site}")
+    parts.append(f"({query})")
+    if trigger_terms:
+        parts.append(f"({trigger_terms})")
+    parts.append("when:1d")
     params = {
-        "q": f"({query}) ({trigger_terms}) when:1d",
+        "q": " ".join(parts),
         "hl": "en-US", "gl": "US", "ceid": "US:en",
     }
     response = _gnews_get(timeout, params)
@@ -552,7 +1025,12 @@ def fetch_google_news_social(
         for suffix in (" - X", " - Truth Social"):
             if title.endswith(suffix):
                 title = title[: -len(suffix)].strip()
-        if not title or title.lstrip().startswith("@") or re.match(r"^(?:RT\s+@|reposted\b|retweet(?:ed)?\b)", title, re.I):
+        if (
+            not title
+            or title.lstrip().startswith("@")
+            or REPOST_PREFIX.match(title)
+            or REPOSTED_ANYWHERE.search(title)
+        ):
             continue
         summary = _plain(entry.get("summary", ""))
         if summary.startswith(title):
@@ -823,7 +1301,7 @@ def fetch_rss_bridge(_now: datetime, *, platform: str, account: str, url: str,
         title = _plain(entry.get("title", ""))
         summary = _plain(entry.get("summary", ""))
         social_text = summary if len(summary) > len(title) else title
-        if re.match(r"^(?:RT\s+@|reposted\b|retweet(?:ed)?\b)", social_text, re.I) or not social_text:
+        if REPOST_PREFIX.match(social_text) or REPOSTED_ANYWHERE.search(social_text) or not social_text:
             continue
         post_url, post_id = original
         items.append(Candidate(
@@ -1006,11 +1484,18 @@ def get_sources(settings: Settings) -> list[Source]:
     """Return independently callable adapters so slow and failed feeds are isolated."""
     timeout = settings.http_timeout
     enabled = frozenset(settings.enabled_entities)
+    # Schedule fast non-Google-News adapters first so worker threads complete direct
+    # RSS/API feeds concurrently while Google News queries pace cleanly afterwards.
     sources = [
         (name, partial(fetch_official_rss, name=name, url=url, entity=entity, timeout=timeout))
         for name, url, entity in OFFICIAL_FEEDS
         if entity in enabled
     ]
+    if enabled:
+        sources.extend(
+            (name, partial(fetch_official_rss, name=publisher, url=url, entity="", timeout=timeout, verified=False))
+            for name, url, publisher in TIER1_DIRECT_FEEDS
+        )
     sources.extend(
         (
             name, partial(fetch_official_macro, name=name, url=url, entity=entity,
@@ -1024,6 +1509,22 @@ def get_sources(settings: Settings) -> list[Source]:
         for name, url, entity in STATUS_FEEDS
         if entity in enabled
     )
+    if GCP_STATUS_FEED[2] in enabled:
+        sources.append((
+            GCP_STATUS_FEED[0],
+            partial(
+                fetch_gcp_status,
+                name=GCP_STATUS_FEED[0],
+                url=GCP_STATUS_FEED[1],
+                entity=GCP_STATUS_FEED[2],
+                timeout=timeout,
+            ),
+        ))
+    if "Alphabet / Google" in enabled:
+        sources.append((
+            "Gemini API Changelog",
+            partial(fetch_gemini_changelog, url=GEMINI_CHANGELOG_URL, timeout=timeout),
+        ))
     sources.extend(
         (name, partial(fetch_official_rss, name=name, url=url, entity=entity, timeout=timeout, verified=False))
         for name, url, entity in OFFICIAL_MIRROR_FEEDS
@@ -1040,42 +1541,11 @@ def get_sources(settings: Settings) -> list[Source]:
         for name, url, account in USAGE_ANNOUNCEMENT_FEEDS
         if SOCIAL_ACCOUNTS[account] in enabled
     )
-    for group, entries in NEWS_GROUP_QUERIES.items():
-        fragments = [fragment for entity, fragment in entries if entity in enabled]
-        if fragments:
-            sources.append((
-                f"Google News: {group}",
-                partial(fetch_google_news, group=group, query=" OR ".join(fragments), timeout=timeout),
-            ))
-    for group, entries, trigger_terms in COMPANY_CATALYST_NEWS_GROUPS:
-        fragments = [fragment for entity, fragment in entries if entity in enabled]
-        if fragments:
-            sources.append((
-                f"Google News: {group}",
-                partial(
-                    fetch_google_news,
-                    group=group,
-                    query=" OR ".join(fragments),
-                    trigger_terms=trigger_terms,
-                    timeout=timeout,
-                ),
-            ))
-    for group, entity, query, trigger_terms in MACRO_AND_VOICE_NEWS_GROUPS:
-        if entity in enabled:
-            sources.append((
-                f"Google News: {group}",
-                partial(fetch_google_news, group=group, query=query, trigger_terms=trigger_terms, timeout=timeout),
-            ))
-    for group, entity, platform, accounts in SOCIAL_NEWS_GROUPS:
-        if entity in enabled:
-            source_name = f"Truth Social @{accounts[0]}" if platform == "truth" else f"X: {group}"
-            sources.append((
-                source_name,
-                partial(
-                    fetch_google_news_social,
-                    group=group, entity=entity, platform=platform, accounts=accounts, timeout=timeout,
-                ),
-            ))
+    if enabled:
+        sources.append((
+            "Hacker News",
+            partial(fetch_hacker_news, url=HACKER_NEWS_URL, timeout=timeout),
+        ))
     sources.extend(
         (f"Hugging Face: {org}", partial(fetch_hugging_face, org=org, entity=entity, timeout=timeout))
         for org, entity in HF_ORGS.items()
@@ -1118,6 +1588,86 @@ def get_sources(settings: Settings) -> list[Source]:
                 accounts=settings.x_accounts,
                 timeout=timeout,
                 window_minutes=min(settings.news_max_age_minutes, 120),
+            ),
+        ))
+
+    # Google News adapters run last so _gnews_lock never starves fast direct feeds.
+    for group, entries in REUTERS_NEWS_GROUPS:
+        fragments = [fragment for entity, fragment in entries if entity in enabled]
+        if fragments:
+            sources.append((
+                f"Google News: {group}",
+                partial(
+                    fetch_google_news,
+                    group=group,
+                    query=" OR ".join(fragments),
+                    trigger_terms="",
+                    site="reuters.com",
+                    timeout=timeout,
+                ),
+            ))
+    for group, entries in NEWS_GROUP_QUERIES.items():
+        fragments = [fragment for entity, fragment in entries if entity in enabled]
+        if fragments:
+            sources.append((
+                f"Google News: {group}",
+                partial(
+                    fetch_google_news,
+                    group=group,
+                    query=" OR ".join(fragments),
+                    trigger_terms=NEWS_GROUP_TRIGGERS.get(group, NEWS_TRIGGER_TERMS),
+                    timeout=timeout,
+                ),
+            ))
+    for group, entries, trigger_terms in COMPANY_CATALYST_NEWS_GROUPS:
+        fragments = [fragment for entity, fragment in entries if entity in enabled]
+        if fragments:
+            sources.append((
+                f"Google News: {group}",
+                partial(
+                    fetch_google_news,
+                    group=group,
+                    query=" OR ".join(fragments),
+                    trigger_terms=trigger_terms,
+                    timeout=timeout,
+                ),
+            ))
+    for group, entries, trigger_terms in MACRO_AND_VOICE_NEWS_GROUPS:
+        fragments = [fragment for entity, fragment in entries if entity in enabled]
+        if fragments:
+            sources.append((
+                f"Google News: {group}",
+                partial(
+                    fetch_google_news,
+                    group=group,
+                    query=" OR ".join(fragments),
+                    trigger_terms=trigger_terms,
+                    timeout=timeout,
+                ),
+            ))
+    for group, entity, platform, accounts in SOCIAL_NEWS_GROUPS:
+        if entity:
+            if entity not in enabled:
+                continue
+            scoped_accounts = accounts
+        else:
+            scoped_accounts = tuple(
+                handle for handle in accounts
+                if handle.lower() in AI_TRACKER_ACCOUNTS
+                or SOCIAL_ACCOUNTS.get(handle.lower()) in enabled
+            )
+            if not scoped_accounts or not enabled:
+                continue
+        source_name = f"Truth Social @{scoped_accounts[0]}" if platform == "truth" else f"X: {group}"
+        sources.append((
+            source_name,
+            partial(
+                fetch_google_news_social,
+                group=group,
+                entity=entity,
+                platform=platform,
+                accounts=scoped_accounts,
+                timeout=timeout,
             ),
         ))
     return sources

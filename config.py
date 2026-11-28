@@ -148,6 +148,14 @@ SOCIAL_ACCOUNTS = {
     "realdonaldtrump": "Donald Trump",
 }
 
+AI_TRACKER_ACCOUNTS = frozenset({
+    "testingcatalog",
+    "legit_api",
+    "btibor91",
+    "scaling01",
+    "kimmonismus",
+})
+
 
 class ConfigurationError(ValueError):
     pass
@@ -280,7 +288,7 @@ class Settings:
     http_timeout: float = 10
     poll_seconds: int = 180
     news_max_age_minutes: int = 360
-    fetch_workers: int = 8
+    fetch_workers: int = 12
     state_path: Path = ROOT / "alert-state.sqlite3"
 
     def validate_telegram(self) -> None:
@@ -395,7 +403,7 @@ class Settings:
             llm_model=llm_model,
             poll_seconds=_integer("POLL_INTERVAL_SECONDS", 180, 30, 86400),
             news_max_age_minutes=_integer("NEWS_MAX_AGE_MINUTES", 360, 5, 1440),
-            fetch_workers=_integer("FETCH_WORKERS", 8, 1, 16),
+            fetch_workers=_integer("FETCH_WORKERS", 12, 1, 16),
         )
 
 

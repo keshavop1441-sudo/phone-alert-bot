@@ -9,11 +9,22 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 
+import config as _config
 from config import ENTITIES, SOCIAL_ACCOUNTS, WATCHLIST
 from models import Alert, Candidate
 
 
 LOGGER = logging.getLogger(__name__)
+_DEFAULT_AI_TRACKER_ACCOUNTS = frozenset({
+    "testingcatalog", "legit_api", "btibor91", "scaling01", "kimmonismus",
+})
+
+
+def _ai_tracker_accounts() -> frozenset[str]:
+    return frozenset(
+        handle.lstrip("@").casefold()
+        for handle in getattr(_config, "AI_TRACKER_ACCOUNTS", _DEFAULT_AI_TRACKER_ACCOUNTS)
+    )
 
 # Short ticker symbols must appear as uppercase symbols, never as words in prose.
 ENTITY_ALIASES = {
@@ -74,7 +85,7 @@ LEADING_MARKET_MOVE = re.compile(
     re.I,
 )
 _WIRE_PREFIX_CORE = (
-    r"(?:(?:breaking(?:\s+news)?|exclusive|press release|news release|"
+    r"(?:(?:breaking(?:\s+news)?|exclusive|scoop|press release|news release|"
     r"update(?:\s+\d+)?|updated|brief|rpt|corrected|watch|video|live|just in|alert)\s*[:–—\-|/]\s*|"
     r"watch\s+(?=(?-i:[A-Z])))"
 )
@@ -90,6 +101,177 @@ LEADING_REGULATORY_ACTION = re.compile(
     r"(?:\s+(?:new|existing|additional))?)\s+\$?$",
     re.I,
 )
+TIER1_NEWS_PUBLISHERS = frozenset({
+    "reuters",
+    "bloomberg",
+    "bloomberg news",
+    "bloomberg law",
+    "bloomberg businessweek",
+    "wall street journal",
+    "wsj",
+    "financial times",
+    "ft",
+    "cnbc",
+    "associated press",
+    "ap",
+    "ap news",
+    "apnews",
+    "dow jones",
+    "dow jones newswires",
+    "barron's",
+    "barrons",
+    "new york times",
+    "nyt",
+    "nytimes",
+    "washington post",
+    "washingtonpost",
+    "economist",
+    "bbc",
+    "bbc news",
+    "axios",
+    "semafor",
+    "politico",
+    "nikkei",
+    "nikkei asia",
+    "asia.nikkei",
+    "south china morning post",
+    "scmp",
+})
+SPECIALIST_NEWS_PUBLISHERS = frozenset({
+    "information",
+    "the information",
+    "theinformation",
+    "techcrunch",
+    "verge",
+    "the verge",
+    "theverge",
+    "ars technica",
+    "arstechnica",
+    "wired",
+    "semianalysis",
+    "semiengineering",
+    "tom's hardware",
+    "toms hardware",
+    "techpowerup",
+    "videocardz",
+    "bleepingcomputer",
+    "the register",
+    "register",
+    "9to5google",
+    "the decoder",
+    "decoder",
+    "testingcatalog",
+    "simon willison",
+    "simon willison's weblog",
+    "hacker news",
+    "korea economic daily",
+    "digitimes",
+    # Official mirror RSS feeds (verified=False in sources.py)
+    "anthropic news",
+    "anthropic research",
+    "anthropic engineering",
+})
+TRUSTED_NEWS_PUBLISHERS = TIER1_NEWS_PUBLISHERS | SPECIALIST_NEWS_PUBLISHERS
+TRUSTED_NEWS_PREFIXES = (
+    "reuters ",
+    "reuters:",
+    "reuters -",
+    "bloomberg ",
+    "bloomberg:",
+    "bloomberg -",
+    "cnbc ",
+    "cnbc:",
+    "cnbc -",
+    "wall street journal ",
+    "wsj ",
+    "financial times ",
+    "ft tech",
+    "ft markets",
+    "new york times ",
+    "nyt ",
+    "nikkei ",
+    "associated press ",
+    "scmp ",
+    "techcrunch ",
+    "verge ",
+    "wired ",
+    "bbc ",
+    "simon willison",
+)
+TIER1_PUBLISHER_PREFIXES = (
+    "reuters ",
+    "reuters:",
+    "reuters -",
+    "bloomberg ",
+    "bloomberg:",
+    "bloomberg -",
+    "cnbc ",
+    "cnbc:",
+    "cnbc -",
+    "wall street journal ",
+    "wsj ",
+    "financial times ",
+    "ft tech",
+    "ft markets",
+    "new york times ",
+    "nyt ",
+    "nikkei ",
+    "associated press ",
+    "scmp ",
+    "bbc ",
+)
+CONTROVERSY_PUBLISHERS = TIER1_NEWS_PUBLISHERS | frozenset({
+    "information",
+    "the information",
+    "theinformation",
+    "hacker news",
+    "the decoder",
+    "decoder",
+    "techcrunch",
+    "verge",
+    "the verge",
+    "theverge",
+    "ars technica",
+    "arstechnica",
+    "wired",
+    "bleepingcomputer",
+    "the register",
+    "register",
+})
+CONTROVERSY_PUBLISHER_PREFIXES = TIER1_PUBLISHER_PREFIXES + (
+    "techcrunch ",
+    "verge ",
+    "wired ",
+)
+CRAMER_TRUSTED_PUBLISHERS = frozenset({
+    "cnbc",
+    "reuters",
+    "bloomberg",
+    "bloomberg news",
+    "wall street journal",
+    "wsj",
+    "barron's",
+    "barrons",
+    "dow jones",
+    "dow jones newswires",
+})
+CRAMER_TRUSTED_PREFIXES = (
+    "cnbc ",
+    "cnbc:",
+    "cnbc -",
+    "reuters ",
+    "reuters:",
+    "reuters -",
+    "bloomberg ",
+    "bloomberg:",
+    "bloomberg -",
+    "wall street journal ",
+    "wsj ",
+    "barron's ",
+    "barrons ",
+    "dow jones ",
+)
+_AGGREGATOR_SIGNALS = (" via ", "yahoo", "msn", "aol", "flipboard", "newsbreak", "smartnews", "biztoc")
 LOW_QUALITY_PUBLISHERS = frozenset({
     "the motley fool",
     "motley fool",
@@ -374,7 +556,8 @@ MAJOR_NEWS = re.compile(
     r"(?:global|major|widespread|multi[- ]region) (?:service|cloud|network) disruption|"
     r"lays? off|layoffs?|cuts?\s+(?:\d[\d,]*|\d+%|thousands of|hundreds of)\s+(?:jobs?|workers?|employees?|staff|roles?)|"
     r"eliminat(?:es?|ing)\s+(?:\d[\d,]*|thousands of|hundreds of)\s+(?:jobs?|roles?)|job cuts?|workforce reduction|"
-    r"restructuring plan|sued (?:by|for|over)|faces? (?:a )?(?:class[- ]action |major |patent )?lawsuit|"
+    r"restructuring plan|(?:counter)?sued (?:by|for|over)|faces? (?:a )?(?:class[- ]action |major |patent )?lawsuit|"
+    r"(?:counter)?sues?\b.{0,55}\b(?:over|for)\b.{0,45}\b(?:trade[- ]secret|patent|copyright|antitrust|poaching|coercion|monopoly|infringement)\b|"
     r"files? (?:a )?(?:patent |copyright |trade secret )?lawsuit against|ordered to pay|"
     r"jury (?:orders?|awards?|finds?)|patent verdict|"
     rf"settles?\b.{{0,25}}\b(?:lawsuit|class action)\s+for\s+{_CURRENCY}\s*\d+|"
@@ -395,12 +578,21 @@ AI_EXPLICIT = re.compile(
     r"\b(?:(?:reset(?:s|ting)?|refresh(?:es|ed|ing)?|lift(?:s|ed|ing)?|rais(?:es|ed|ing)|increas(?:es|ed|ing)|"
     r"expand(?:s|ed|ing)?|doubl(?:es|ed|ing)|restor(?:es|ed|ing)|replenish(?:es|ed|ing)?|lower(?:s|ed|ing)?|"
     r"cut(?:s|ting)?|reduc(?:es|ed|ing)|slash(?:es|ed|ing)?|tighten(?:s|ed|ing)?|"
-    r"chang(?:es|ed|ing)|updat(?:es|ed|ing))\b.{0,60}\b"
-    r"(?:quotas?|usage (?:limits?|caps?|allowances?)|plan['’]?s usage|rate limits?|free[- ]tiers?)|"
-    r"(?:quotas?|usage (?:limits?|caps?|allowances?)|plan['’]?s usage|rate limits?|free[- ]tiers?)\b.{0,50}\b"
-    r"(?:reset(?:s|ting)?|refresh(?:es|ed|ing)?|replenish(?:es|ed|ing)?|doubled|changes?|increase[ds]?|"
-    r"updat(?:es?|ed|ing)|has expanded|will expand|now (?:free|available|higher|lower|includes)|"
-    r"raised|lowered|cut|reduced|slashed|tightened|rolling out))\b",
+    r"chang(?:es|ed|ing)|updat(?:es|ed|ing)|giv(?:e|es|ing)|grant(?:s|ed|ing)?|offer(?:s|ed|ing)?|"
+    r"unlock(?:s|ed|ing)?|add(?:s|ed|ing)?|provid(?:e|es|ed|ing)|mak(?:e|es|ing))\b[^.!?:;]{0,60}\b"
+    r"(?:quotas?|usage (?:limits?|caps?|allowances?)|plan['’]?s usage|rate limits?|free[- ]tiers?|"
+    r"extra usage|bonus credits?|free credits?|2x usage|message caps?|token limits?|"
+    r"unmetered|temporarily unlimited)|"
+    r"(?:quotas?|usage (?:limits?|caps?|allowances?)|plan['’]?s usage|rate limits?|free[- ]tiers?|"
+    r"message caps?|token limits?)\b[^.!?:;,]{0,45}\b"
+    r"(?:(?:have|has|are|is|were|was|will)\s+(?:been\s+|being\s+|now\s+)?"
+    r"(?:reset|refreshed|replenished|doubled|lifted|raised|increased|expanded|lowered|cut|reduced|"
+    r"slashed|tightened|changed|updated|unlimited|unmetered|free|available|higher|lower)|"
+    r"lifted|replenished|refreshed|doubled|raised|lowered|cut|reduced|slashed|tightened|"
+    r"has expanded|will expand|rolling out|now (?:free|available|higher|lower|includes|unlimited|unmetered))|"
+    r"reset given|limit lifted|quota replenished|2x usage\s+(?:is\s+)?(?:live|now|for|on|this)|"
+    r"(?:extra usage|bonus credits?|free credits?)\s+(?:is\s+|are\s+)?(?:live|now|available|granted|given|rolling out)|"
+    r"temporarily unlimited|unmetered (?:usage|access|tokens?))\b",
     re.I,
 )
 AI_USAGE_LIMIT_EFFECT = re.compile(
@@ -413,7 +605,7 @@ AI_ACCESS_GRANT = re.compile(
     re.I,
 )
 AI_ACCESS_GRANT_ACTION = re.compile(
-    r"\b(?:adds?|adding|grants?|granting|giv(?:e|es|ing)|offers?|offering|"
+    r"\b(?:adds?|adding|grants?|granting|giv(?:e|es|ing|en)|offers?|offering|"
     r"receiv(?:e|es|ed|ing)|gets?|went live|(?:now|is|are)\s+(?:live|online|available))\b",
     re.I,
 )
@@ -421,7 +613,9 @@ AI_ACCESS_NOISE = re.compile(
     r"^(?:how|when|faq|quick reminder|reminder|what time|why (?:is|does|did))\b|"
     r"\b(?:my (?:[\w-]+\s+){0,3}(?:quota|limit|reset)|"
     r"on my (?:account|plan)|(?:quota|limit)s?\s+(?:reset|refresh)(?:s|es)?\s+"
-    r"(?:automatically|every|each|daily|weekly|on (?:monday|mornings?)))\b",
+    r"(?:automatically|every|each|daily|weekly|on (?:monday|mornings?))|"
+    r"what to do|guide|explained|overview|how it works|limits,\s*resets|"
+    r"cheat sheet|tutorial|tips)\b",
     re.I,
 )
 ANTIGRAVITY_OCCASION = re.compile(r"\b(thanksgiving|christmas|new year(?:['’]s)?)\b", re.I)
@@ -432,8 +626,157 @@ ANTIGRAVITY_GEMINI_RESET = re.compile(
 )
 GPT_USAGE_MODEL = re.compile(r"\bgpt[- ](\d+(?:\.\d+)*)\b", re.I)
 AI_ACCESS_PRODUCT_ISSUERS = (
-    (re.compile(r"^antigravity\b", re.I), "Alphabet / Google"),
+    (re.compile(r"^(?:antigravity|gemini(?:\s+(?:cli|api|code))?|ai studio)\b", re.I), "Alphabet / Google"),
     (re.compile(r"^(?:codex|chatgpt)\b", re.I), "OpenAI"),
+    (re.compile(r"^claude(?:\s+code)?\b", re.I), "Anthropic"),
+    (re.compile(r"^copilot\b", re.I), "Microsoft"),
+    (re.compile(r"^deepseek\b", re.I), "DeepSeek"),
+    (re.compile(r"^qwen\b", re.I), "Alibaba"),
+    (re.compile(r"^kimi\b", re.I), "Moonshot AI"),
+)
+PRODUCT_ENTITY_PATTERNS = (
+    (re.compile(r"\b(?:antigravity|gemini(?:\s+(?:cli|api|code|live))?|ai studio|ironwood|trillium)\b", re.I), "Alphabet / Google"),
+    (re.compile(r"\b(?:codex|chatgpt|gpt[- ]\d+|gpt[- ]oss|openai)\b", re.I), "OpenAI"),
+    (re.compile(r"\b(?:claude(?:\s+code)?|opus\s+(?:next|\d+(?:\.\d+)*)|sonnet\s+(?:next|\d+(?:\.\d+)*)|haiku\s+(?:next|\d+(?:\.\d+)*)|fable\s+\d+|mythos\s+\d+)\b", re.I), "Anthropic"),
+    (re.compile(r"\b(?:copilot|azure(?:\s+ai)?)\b", re.I), "Microsoft"),
+    (re.compile(r"\b(?:inkling|tinker)\b", re.I), "Thinking Machines Lab"),
+    (re.compile(r"\b(?:deepseek)\b", re.I), "DeepSeek"),
+    (re.compile(r"\b(?:qwen)\b", re.I), "Alibaba"),
+    (re.compile(r"\b(?:kimi)\b", re.I), "Moonshot AI"),
+    (re.compile(r"\b(?:glm[- ]?\d+|z\.ai)\b", re.I), "Zhipu AI"),
+    (re.compile(r"\b(?:grok[- ]?\d*)\b", re.I), "xAI"),
+    (re.compile(r"\b(?:llama[- ]?\d+)\b", re.I), "Meta"),
+)
+CHIP_IDENTITY = re.compile(
+    r"\b("
+    r"vera[- ]?rubin|rubin(?:[- ]?ultra)?|blackwell(?:[- ]?ultra)?|hopper|"
+    r"gb300|gb200|b300|b200|h200|h100|"
+    r"mi4\d\d\w*|mi3\d\d\w*|"
+    r"trainium\d*|inferentia\d*|graviton\d*|"
+    r"ironwood|trillium|tpu[- ]?v\d+\w*|"
+    r"maia[- ]?\d+|mtia[- ]?\d*|"
+    r"hbm4e?|hbm3e?|gddr\d+|ddr\d+|"
+    r"nova[- ]?lake(?:-s)?|panther[- ]?lake|clearwater[- ]?forest|gaudi[- ]?\d+|"
+    r"core[- ]?ultra[- ]?\d+|xeon[- ]?\d+|epyc[- ]?\d+|ryzen[- ]?\d+|"
+    r"1\.8nm|2nm|1\.4nm|18a|14a|cowos|nvlink"
+    r")\b",
+    re.I,
+)
+LEAK_SIGNAL = re.compile(
+    r"\b(?:leak(?:s|ed|ing)?|unreleased|codenam(?:e|ed|es)|"
+    r"spotted\s+in\s+(?:code|api|lmarena|benchmarks?|sdk|cli|app|build|backend|docs|repo)|"
+    r"system\s+prompt(?:s)?|internal\s+(?:memo|roadmap|pricing|doc(?:ument)?s?)|"
+    r"preliminary\s+specs?)\b",
+    re.I,
+)
+LEAK_TRACKER_SIGNAL = re.compile(
+    r"\b(?:preparing\s+to\s+(?:release|launch|roll\s+out)|"
+    r"(?:found|discovered|uncovered|hidden)\s+in\s+(?:code|api|sdk|cli|app|build|backend)|"
+    r"(?:upcoming|unannounced)\s+(?:model|feature|tier|bundle|plan|release|chip))\b",
+    re.I,
+)
+LEAK_TARGET = re.compile(
+    r"\b(?:(?:ai|frontier|flagship|new|upcoming|unreleased|next[- ]gen)\s+(?:[\w-]+\s+){0,2}"
+    r"(?:models?|chips?|gpus?|tpus?|cpus?|accelerators?|bundles?|features?|plans?|tiers?)|"
+    r"models?|chips?|gpus?|tpus?|cpus?|accelerators?|specs?|specifications?|benchmarks?|"
+    r"pricing|roadmap|system\s+prompts?|weights|checkpoints?|codenames?|bundles?|architecture|silicon|"
+    r"rtx\s+\d+\w*|rx\s+\d+\w*|nova[- ]?lake(?:-s)?|panther[- ]?lake|zen\s+\d+|"
+    r"opus|sonnet|haiku|fable|mythos|gpt|gemini|claude|antigravity|codex|"
+    r"deepseek|qwen|kimi|glm|llama|grok|inkling|tinker|blackwell|rubin|hbm\d*\w*|trainium\d*|ironwood)\b",
+    re.I,
+)
+LEAK_BREACH_NOISE = re.compile(
+    r"\b(?:passwords?|credentials?|logins?|emails?|phone\s+numbers?|customer\s+data|user\s+data|"
+    r"credit\s+cards?|personal\s+data|database|ssn|social\s+security)\b.{0,35}"
+    r"\b(?:leak(?:s|ed|ing)?|exposed|breach|stolen|dumped)\b|"
+    r"\b(?:data|password|credential|privacy|security)\s+leak(?:s|ed|ing)?\b|"
+    r"\brumou?red\s+to\s+(?:release|unveil|launch|announce|ship)\b|"
+    r"^(?:opinion|editorial|review:|hands[- ]on)\b|"
+    r"\b(?:should you buy|stocks?\s+to\s+buy|black friday|cyber monday|on sale|\d+%\s+off)\b",
+    re.I,
+)
+LEAK_SUBMODEL_SLUG = re.compile(
+    r"\b((?:opus|sonnet|haiku|fable|mythos)[- ]?(?:next|\d+(?:\.\d+)*))\b",
+    re.I,
+)
+CONTROVERSY_NOISE = re.compile(
+    r"^(?:opinion|editorial|commentary|analysis|explainer|timeline|watch:|video:|podcast:|videocast)\b|"
+    r"\b(?:explainer|timeline|videocast|podcast|opinion\s+piece|op[- ]ed|editorial|"
+    r"what\s+you\s+need\s+to\s+know|here['’]?s\s+what|"
+    r"preliminary\s+benchmark(?:s|ing)?|benchmarking\b|research\s+paper|arxiv)\b",
+    re.I,
+)
+CONTROVERSY_BUCKETS = (
+    (
+        "safety",
+        "CRITICAL",
+        re.compile(
+            r"\b(?:safety|alignment)\s+(?:team\s+)?(?:walkout|exodus|revolt|dissolved|disbanded|resign\w*)\b|"
+            r"\b(?:resigns?|quits?|steps?\s+down|walks?\s+out)\s+(?:in\s+protest|over\s+(?:ai\s+)?(?:safety|alignment|ethics))\b|"
+            r"\btoo\s+(?:unsafe|dangerous)\s+to\s+release\b|"
+            r"\b(?:parliament|congress|senate|lawmakers?|regulators?|mps?|committee)\b[^.!?]{0,55}"
+            r"\b(?:demands?|subpoenas?|orders?|probes?|investigates?)\b[^.!?]{0,55}"
+            r"\b(?:unredacted|redacted|withheld|suppressed|hidden)?\s*(?:[\w-]+\s+){0,2}"
+            r"(?:safety|alignment|risk)\s+(?:report|eval(?:uation)?|audit|testing|evidence)\b|"
+            r"\b(?:redacts?|redacted|withholds?|withheld|suppress(?:es|ed))\b[^.!?]{0,45}"
+            r"\b(?:safety|alignment|risk)\s+(?:report|eval(?:uation)?|findings|evidence|results)\b|"
+            r"\b(?:caught|accused\s+of|found|employees?\s+(?:warn|allege|say)|internal\s+report)\b[^.!?]{0,45}"
+            r"\bsabotag(?:e|es|ed|ing)\b|"
+            r"\bsabotag(?:e|es|ed|ing)\b[^.!?]{0,45}\b(?:shutdown|safety|alignment|researchers?|engineers?|users?|whistleblower|allegations?|scandal|incident)\b|"
+            r"\b(?:deceptive|scheming|blackmail(?:s|ed|ing)?|extort(?:s|ed|ing)?)\s+"
+            r"(?:behavior|users?|engineers?|researchers?|shutdown)\b",
+            re.I,
+        ),
+    ),
+    (
+        "smuggling",
+        "CRITICAL",
+        re.compile(
+            r"\bbanned\b.{0,45}\b(?:chips?|gpus?|racks?|servers?|accelerators?|blackwell|hopper|h100|h200|b200)\b"
+            r".{0,55}\b(?:found|surface[ds]?|turn(?:s|ed)?\s+up|smuggl\w+|china|shanghai|beijing|russia|iran)\b|"
+            r"\b(?:smuggl(?:e|es|ed|ing)|black[- ]market|illicit\s+shipment)\b.{0,45}"
+            r"\b(?:chips?|gpus?|accelerators?|servers?|ai|semiconductors?)\b|"
+            r"\b(?:spy\s+agenc(?:y|ies)|espionage|intelligence\s+agenc(?:y|ies))\b|"
+            r"\bsanctions?\s+evasion\b|\bevading\s+(?:us\s+|u\.s\.\s+)?(?:sanctions?|export\s+controls?)\b",
+            re.I,
+        ),
+    ),
+    (
+        "whistleblower",
+        "CRITICAL",
+        re.compile(
+            r"\bwhistleblower(?:s)?\b|"
+            r"\b(?:gag\s+order|non[- ]disparagement|silencing\s+(?:former\s+)?employees?|restrictive\s+nda)\b",
+            re.I,
+        ),
+    ),
+    (
+        "scandal",
+        "CRITICAL",
+        re.compile(
+            r"\b(?:accounting\s+(?:fraud|scandal|irregularities)|securities\s+fraud|bribery|kickback(?:s)?|embezzlement)\b|"
+            r"\b(?:benchmark\s+(?:rigging|cheating|manipulation|fraud)|rigg(?:ed|ing)\s+(?:benchmarks?|evals?|leaderboard)|"
+            r"faked\s+(?:benchmarks?|demo|results))\b|"
+            r"\b(?:ceo\s+scandal|executive\s+scandal|misconduct\s+(?:probe|scandal|allegations)|"
+            r"ousted\s+over\s+(?:misconduct|scandal|affair))\b",
+            re.I,
+        ),
+    ),
+    (
+        "backlash",
+        "HIGH",
+        re.compile(
+            r"\b(?:bipartisan|congressional|senate|lawmaker(?:s)?|capitol\s+hill|pentagon|military|"
+            r"defense\s+department|employee|staff|developer|public)\s+backlash\b|"
+            r"\b(?:sparks?|triggers?|faces?|draws?)\s+(?:[\w-]+\s+){0,2}backlash\b|"
+            r"\b(?:mass\s+boycott|boycott\s+(?:of|against)|"
+            r"employees?\s+(?:revolt|protest|walk\s+out|sign\s+open\s+letter))\b|"
+            r"\b(?:pirated|unauthorized|stolen)\s+(?:books?|training\s+data|datasets?)\b|"
+            r"\b(?:pentagon|military|weapons?|surveillance)\s+(?:contract|deal|partnership)\s+"
+            r"(?:backlash|protest|revolt|controversy)\b",
+            re.I,
+        ),
+    ),
 )
 AI_API_PRICE = re.compile(
     r"\b(?:api|inference|(?:input|output) token(?:s)?|billing|pricing)\b.{0,50}"
@@ -572,16 +915,29 @@ MACRO_PREVIEW_NOISE = re.compile(
 )
 CRAMER_MENTION = re.compile(r"\bjim cramer\b", re.I)
 CRAMER_NOISE = re.compile(
-    r"\b(?:lightning round|mad money recap|investing club|squawk on the street|morning meeting|"
-    r"club meeting|stop trading|game plan|week ahead|homework|caller|weighs?\s+in|reacts?\s+to|"
-    r"explains?\s+why|here'?s\s+what)\b",
+    r"\b(?:lightning round|mad money recap|investing club|cramer['’]?s club|charitable trust|"
+    r"guide to investing|retiree|has a message|message for|"
+    r"these \d+ [\w\s-]{0,25}stocks?|another (?:chip|ai|tech|semiconductor) stock|"
+    r"top \d+|(?<!\w)\d+\s+stocks?\b|"
+    r"squawk on the street|morning meeting|club meeting|stop trading|game plan|"
+    r"week ahead|homework|caller|weighs?\s+in|reacts?\s+to|explains?\s+why|here['’]?s\s+what)\b",
     re.I,
 )
 CRAMER_EXPLICIT_CALL = re.compile(
-    r"(?<!best\s)\bbuy(?:s|ing)?\b|\b(?:sell|sells|selling|short|shorts|shorting|dump|dumps|"
-    r"avoid|avoids|stay away from|bullish|bearish|warns?\s+(?:on|about|against|of)|backs?|recommends?)\b",
+    r"\b(?:"
+    r"(?:says?\s+(?:to\s+)?|tells?\s+(?:investors?\s+)?to\s+|urges?\s+(?:investors?\s+)?to\s+)"
+    r"(?:buy|sell|hold|avoid|short|trim|dump|stay\s+away\s+from|stick\s+with|own)\b|"
+    r"(?:says?|believes?|thinks?)\b.{0,35}\b(?:is|remains?)\s+a\s+(?:buy|sell|hold|avoid)\b|"
+    r"(?:is\s+|turns?\s+|goes?\s+)?(?:bullish|bearish)\s+on\b|"
+    r"(?:calls?|rates?|labels?|names?)\b.{0,35}\b(?:a\s+)?(?:strong\s+)?(?:buy|sell|hold|avoid)\b|"
+    r"recommends?\s+(?:buying|selling|holding|avoiding|shorting|trimming)\b|"
+    r"warns?\s+(?:against|to\s+(?:avoid|sell)|investors?\s+(?:off|away\s+from|about|on))\b|"
+    r"sees?\s+(?:more\s+)?(?:upside|downside)\s+(?:for|in)\b|"
+    r"(?<!best\s)(?:buys?|sells?|shorts?|trims?|dumps?|avoids?)\b"
+    r")",
     re.I,
 )
+CRAMER_CLAUSE_SPLIT = re.compile(r"\s+(?:as|while)\s+|[;|]\s*|\s+[–—]\s+", re.I)
 CRAMER_CRASH_CALL = re.compile(
     r"\b(?:crash|recession|bear market|bubble|major sell[- ]?off|market collapse)\b",
     re.I,
@@ -757,6 +1113,46 @@ def _name(value: str) -> str:
     return ""
 
 
+def _normalize_publisher(source: str) -> str:
+    cleaned = _clean(source).replace("’", "'").replace("‘", "'").casefold().strip(" .")
+    if cleaned.startswith("www."):
+        cleaned = cleaned[4:]
+    for suffix in (".com", ".co.uk", ".org", ".net"):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)]
+            break
+    if cleaned.startswith("the "):
+        cleaned = cleaned[4:]
+    return cleaned.strip(" .")
+
+
+def _is_trusted_news_publisher(source: str) -> bool:
+    norm = _normalize_publisher(source)
+    if not norm or any(sig in norm for sig in _AGGREGATOR_SIGNALS):
+        return False
+    if norm in TRUSTED_NEWS_PUBLISHERS:
+        return True
+    return norm.startswith(TRUSTED_NEWS_PREFIXES)
+
+
+def _is_controversy_publisher(source: str) -> bool:
+    norm = _normalize_publisher(source)
+    if not norm or any(sig in norm for sig in _AGGREGATOR_SIGNALS):
+        return False
+    if norm in CONTROVERSY_PUBLISHERS:
+        return True
+    return norm.startswith(CONTROVERSY_PUBLISHER_PREFIXES)
+
+
+def _is_cramer_trusted_publisher(source: str) -> bool:
+    norm = _normalize_publisher(source)
+    if not norm or any(sig in norm for sig in _AGGREGATOR_SIGNALS):
+        return False
+    if norm in CRAMER_TRUSTED_PUBLISHERS:
+        return True
+    return norm.startswith(CRAMER_TRUSTED_PREFIXES)
+
+
 def _is_low_quality_publisher(source: str) -> bool:
     norm = " ".join(_clean(source).casefold().split()).strip(" .")
     if not norm:
@@ -770,7 +1166,12 @@ def _is_low_quality_publisher(source: str) -> bool:
     )
 
 
-def _issuer(title: str, hinted_entity: str, classification: str) -> str:
+def _issuer(
+    title: str,
+    hinted_entity: str,
+    classification: str,
+    allowed_entities: set[str] | frozenset[str] | tuple[str, ...] | None = None,
+) -> str:
     """Identify the issuer that performs or receives the action in a headline."""
     cleaned = LEADING_ISSUER.sub("", title)
     matches = sorted(
@@ -781,24 +1182,162 @@ def _issuer(title: str, hinted_entity: str, classification: str) -> str:
     if not matches:
         return hinted_entity
 
-    index, first_entity = matches[0]
-    prefix = cleaned[:index].rstrip()
-    if not prefix:
-        return first_entity
-    if classification in {"regulatory", "releases", "deal", "major_news"} and LEADING_ACTION.search(prefix + " "):
-        return first_entity if not NON_ISSUER_ACTION.search(prefix) else ""
-    if classification == "regulatory" and LEADING_REGULATORY_ACTION.search(prefix + " "):
-        return first_entity if not NON_ISSUER_ACTION.search(prefix) else ""
-    if classification == "regulatory" and not NON_ISSUER_ACTION.search(prefix):
-        if re.search(r"\b(?:sec|doj|ftc|regulators?|commission|export controls?)\b", prefix, re.I) and index <= 76:
-            return first_entity
-    if classification == "releases" and re.fullmatch(r"(?:introducing|meet|announcing|released)\s*", prefix, re.I):
-        return first_entity
-    if re.fullmatch(r"(?:china['’]s|taiwan['’]s|south korea['’]s|us chipmaker|chipmaker|memory maker|cloud giant|tech giant|ai startup|ai lab|the)\s*", prefix, re.I):
-        return first_entity
-    if hinted_entity and first_entity == hinted_entity and index < 45:
+    def _select(index: int, entity: str) -> str:
+        prefix = cleaned[:index].rstrip()
+        if not prefix:
+            return entity
+        if classification in {"regulatory", "releases", "deal", "major_news"} and LEADING_ACTION.search(prefix + " "):
+            return entity if not NON_ISSUER_ACTION.search(prefix) else ""
+        if classification == "regulatory" and LEADING_REGULATORY_ACTION.search(prefix + " "):
+            return entity if not NON_ISSUER_ACTION.search(prefix) else ""
+        if classification == "regulatory" and not NON_ISSUER_ACTION.search(prefix):
+            if re.search(r"\b(?:sec|doj|ftc|regulators?|commission|export controls?)\b", prefix, re.I) and index <= 76:
+                return entity
+        if classification == "releases" and re.fullmatch(r"(?:introducing|meet|announcing|released)\s*", prefix, re.I):
+            return entity
+        if re.fullmatch(r"(?:china['’]s|taiwan['’]s|south korea['’]s|us chipmaker|chipmaker|memory maker|cloud giant|tech giant|ai startup|ai lab|the)\s*", prefix, re.I):
+            return entity
+        if hinted_entity and entity == hinted_entity and index < 45:
+            return hinted_entity
+        return ""
+
+    first_index, first_entity = matches[0]
+    chosen = _select(first_index, first_entity)
+    if chosen:
+        if allowed_entities is None or chosen in allowed_entities:
+            return chosen
+        if classification not in {"earnings", "governance"}:
+            for idx, fallback_entity in matches[1:]:
+                if fallback_entity in allowed_entities and not NON_ISSUER_ACTION.search(cleaned[:idx]):
+                    if not re.search(r"\b(?:while|versus|vs\.?)\b", cleaned[first_index:idx], re.I):
+                        return fallback_entity
+        return chosen
+    if allowed_entities is not None and first_entity not in allowed_entities and classification not in {"earnings", "governance"}:
+        for idx, fallback_entity in matches[1:]:
+            if fallback_entity in allowed_entities and not NON_ISSUER_ACTION.search(cleaned[:idx]):
+                if not re.search(r"\b(?:while|versus|vs\.?)\b", cleaned[first_index:idx], re.I):
+                    return fallback_entity
+    return ""
+
+
+def _infer_entity_from_text(
+    text: str,
+    hinted_entity: str = "",
+    allowed_entities: set[str] | frozenset[str] | tuple[str, ...] | None = None,
+) -> str:
+    cleaned = LEADING_ISSUER.sub("", text)
+    matches = sorted(
+        (match.start(), entity)
+        for entity, pattern in ENTITY_PATTERNS.items()
+        if (match := pattern.search(cleaned))
+    )
+    for idx, entity in matches:
+        if NON_ISSUER_ACTION.search(cleaned[:idx]):
+            continue
+        if allowed_entities is None or entity in allowed_entities:
+            return entity
+    product_matches = sorted(
+        (match.start(), owner)
+        for pattern, owner in PRODUCT_ENTITY_PATTERNS
+        if (match := pattern.search(cleaned))
+    )
+    for _, owner in product_matches:
+        if allowed_entities is None or owner in allowed_entities:
+            return owner
+    if hinted_entity and (allowed_entities is None or hinted_entity in allowed_entities):
         return hinted_entity
     return ""
+
+
+def _chip_identity(text: str) -> str:
+    match = CHIP_IDENTITY.search(text)
+    if not match:
+        return ""
+    slug = re.sub(r"[\s-]+", "", match.group(1).casefold())
+    return f"chip:{slug}" if slug else ""
+
+
+def _leak_slug(title: str) -> str:
+    model = _model_identity(title)
+    if model:
+        return model
+    submodel = LEAK_SUBMODEL_SLUG.search(title)
+    if submodel:
+        return re.sub(r"[\s-]+", "", submodel.group(1).casefold())
+    chip = _chip_identity(title)
+    if chip:
+        return chip.split(":", 1)[1]
+    lower = title.casefold()
+    for phrase, slug in (
+        ("system prompt", "system-prompt"),
+        ("internal memo", "internal-memo"),
+        ("internal roadmap", "internal-roadmap"),
+        ("internal pricing", "internal-pricing"),
+    ):
+        if phrase in lower:
+            return slug
+    quoted = re.search(r"['\"‘“]([A-Za-z0-9][A-Za-z0-9 ._-]{2,32})['\"’”]", title)
+    if quoted:
+        slug = re.sub(r"[^a-z0-9]+", "-", quoted.group(1).casefold()).strip("-")
+        if len(slug) >= 3:
+            return slug
+    target = LEAK_TARGET.search(title)
+    if target:
+        slug = re.sub(r"[^a-z0-9]+", "-", target.group(0).casefold()).strip("-")
+        if len(slug) >= 3:
+            return slug
+    return "product"
+
+
+def _leak_match(
+    title: str,
+    hinted_entity: str,
+    source: str,
+    verified: bool,
+    *,
+    allowed_entities: set[str] | frozenset[str] | tuple[str, ...] | None = None,
+    tracker: bool = False,
+) -> tuple[str, str, str, str] | None:
+    if not (verified or _is_trusted_news_publisher(source)):
+        return None
+    if title.rstrip(" \"'”’").endswith("?") or LEAK_BREACH_NOISE.search(title):
+        return None
+    has_signal = bool(LEAK_SIGNAL.search(title) or (tracker and LEAK_TRACKER_SIGNAL.search(title)))
+    if not has_signal or not LEAK_TARGET.search(title):
+        return None
+    entity = (
+        _issuer(title, hinted_entity, "releases", allowed_entities=allowed_entities)
+        or _infer_entity_from_text(title, hinted_entity, allowed_entities=allowed_entities)
+    )
+    if not entity or (allowed_entities is not None and entity not in allowed_entities):
+        return None
+    return entity, "AI LEAK", "HIGH", f"leak:{_leak_slug(title)}"
+
+
+def _controversy_match(
+    title: str,
+    hinted_entity: str,
+    source: str,
+    verified: bool,
+    *,
+    allowed_entities: set[str] | frozenset[str] | tuple[str, ...] | None = None,
+) -> tuple[str, str, str, str] | None:
+    if not (verified or _is_controversy_publisher(source)):
+        return None
+    if title.rstrip(" \"'”’").endswith("?") or CONTROVERSY_NOISE.search(title):
+        return None
+    if NON_ISSUER_ACTION.search(title):
+        return None
+    for bucket, urgency, pattern in CONTROVERSY_BUCKETS:
+        if pattern.search(title):
+            entity = (
+                _issuer(title, hinted_entity, "major_news", allowed_entities=allowed_entities)
+                or _infer_entity_from_text(title, hinted_entity, allowed_entities=allowed_entities)
+            )
+            if not entity or (allowed_entities is not None and entity not in allowed_entities):
+                return None
+            return entity, "CONTROVERSY", urgency, f"controversy:{bucket}"
+    return None
 
 
 def _match(rules: tuple[tuple[str, str], ...], text: str) -> str:
@@ -897,7 +1436,7 @@ def _major_news_identity(text: str) -> str:
         text, re.I,
     ):
         return "layoffs"
-    if re.search(r"\b(?:lawsuit|lawsuits|sued|jury|verdict|ordered\s+to\s+pay|settle|settles?)\b", text, re.I):
+    if re.search(r"\b(?:lawsuit|lawsuits|(?:counter)?sued|(?:counter)?sues?|jury|verdict|ordered\s+to\s+pay|settle|settles?)\b", text, re.I):
         return "lawsuit"
     return "major-news"
 
@@ -943,11 +1482,17 @@ def _macro_or_voice_match(title: str, hinted_entity: str, verified: bool, source
             urgency = "CRITICAL" if BURRY_CRITICAL.search(title) else "HIGH"
             return "Michael Burry", "MICHAEL BURRY", urgency, "burry-disclosure"
     if CRAMER_MENTION.search(title) and not CRAMER_NOISE.search(title):
-        matched_entity = next((e for e, p in ENTITY_PATTERNS.items() if p.search(title)), "")
-        if matched_entity and CRAMER_EXPLICIT_CALL.search(title):
-            return "Jim Cramer", "JIM CRAMER", "HIGH", f"cramer-{matched_entity.casefold()}"
-        if CRAMER_CRASH_CALL.search(title) and re.search(r"\b(?:warns?|calls?|predicts?|says?|sees?|fears?)\b", title, re.I):
-            return "Jim Cramer", "JIM CRAMER", "HIGH", "cramer-market"
+        if verified or _is_cramer_trusted_publisher(source):
+            for clause in CRAMER_CLAUSE_SPLIT.split(title):
+                if not CRAMER_MENTION.search(clause):
+                    continue
+                matched_entity = next((e for e, p in ENTITY_PATTERNS.items() if p.search(clause)), "")
+                if matched_entity and CRAMER_EXPLICIT_CALL.search(clause):
+                    return "Jim Cramer", "JIM CRAMER", "HIGH", f"cramer-{matched_entity.casefold()}"
+                if CRAMER_CRASH_CALL.search(clause) and re.search(
+                    r"\b(?:warns?|calls?|predicts?|says?|sees?|fears?)\b", clause, re.I
+                ):
+                    return "Jim Cramer", "JIM CRAMER", "HIGH", "cramer-market"
     trump_match = TRUMP_MENTION.search(title)
     if (
         trump_match and trump_match.start() <= 30
@@ -1011,9 +1556,29 @@ def _macro_or_voice_match(title: str, hinted_entity: str, verified: bool, source
 
 
 def _news_match(
-    title: str, hinted_entity: str, *, verified: bool = False, source: str = "",
+    title: str,
+    hinted_entity: str,
+    *,
+    verified: bool = False,
+    source: str = "",
+    allowed_entities: set[str] | frozenset[str] | tuple[str, ...] | None = None,
 ) -> tuple[str, str, str, str] | None:
-    if title.rstrip(" \"'”’").endswith("?") or NOISE.search(title):
+    if title.rstrip(" \"'”’").endswith("?"):
+        return None
+
+    controversy = _controversy_match(
+        title, hinted_entity, source, verified, allowed_entities=allowed_entities,
+    )
+    if controversy is not None:
+        return controversy
+
+    leak = _leak_match(
+        title, hinted_entity, source, verified, allowed_entities=allowed_entities,
+    )
+    if leak is not None:
+        return leak
+
+    if NOISE.search(title):
         return None
 
     macro_match = _macro_or_voice_match(title, hinted_entity, verified, source)
@@ -1024,13 +1589,13 @@ def _news_match(
         return None
 
     regulatory = _match(REGULATORY, title)
-    if regulatory and (entity := _issuer(title, hinted_entity, "regulatory")):
+    if regulatory and (entity := _issuer(title, hinted_entity, "regulatory", allowed_entities=allowed_entities)):
         return entity, "REGULATORY", "CRITICAL", f"reg:{regulatory}"
 
     if not EARNINGS_DATE_ONLY.search(title):
         earnings_report = EARNINGS_REPORT.search(title)
         if earnings_report or EARNINGS_GUIDANCE.search(title):
-            entity = _issuer(title, hinted_entity, "earnings")
+            entity = _issuer(title, hinted_entity, "earnings", allowed_entities=allowed_entities)
             if entity in PUBLIC_ISSUERS:
                 if earnings_report:
                     if (
@@ -1045,13 +1610,15 @@ def _news_match(
                     return entity, "EARNINGS", "CRITICAL", "earnings-guidance"
 
     governance = _match(GOVERNANCE, title)
-    if governance and (entity := _issuer(title, hinted_entity, "governance")):
+    if governance and (entity := _issuer(title, hinted_entity, "governance", allowed_entities=allowed_entities)):
         return entity, "GOVERNANCE", "HIGH", _governance_identity(governance, title)
 
-    if not SPECULATIVE_EVENT.search(title) and FUNDING_IPO.search(title) and (entity := _issuer(title, hinted_entity, "deal")):
+    if not SPECULATIVE_EVENT.search(title) and FUNDING_IPO.search(title) and (
+        entity := _issuer(title, hinted_entity, "deal", allowed_entities=allowed_entities)
+    ):
         return entity, "FUNDING", "HIGH", "ipo"
 
-    entity = _issuer(title, hinted_entity, "releases")
+    entity = _issuer(title, hinted_entity, "releases", allowed_entities=allowed_entities)
     if entity and (ai_result := _ai_match(entity, title, verified=verified)):
         return ai_result
     if not entity:
@@ -1061,27 +1628,37 @@ def _news_match(
                 return owner, "AI ACCESS", "HIGH", _access_identity(owner, cleaned, access)
 
     if not SPECULATIVE_EVENT.search(title):
-        if DEAL_MA_ACQUISITION.search(title) and (entity := _issuer(title, hinted_entity, "deal")):
+        if DEAL_MA_ACQUISITION.search(title) and (
+            entity := _issuer(title, hinted_entity, "deal", allowed_entities=allowed_entities)
+        ):
             return entity, "DEAL / M&A", "HIGH", _deal_identity(title, entity)
 
-        if FUNDING.search(title) and (entity := _issuer(title, hinted_entity, "deal")):
+        if FUNDING.search(title) and (
+            entity := _issuer(title, hinted_entity, "deal", allowed_entities=allowed_entities)
+        ):
             return entity, "FUNDING", "HIGH", "funding-round"
 
-        if MAJOR_NEWS_CAPEX.search(title) and (entity := _issuer(title, hinted_entity, "major_news")):
+        if MAJOR_NEWS_CAPEX.search(title) and (
+            entity := _issuer(title, hinted_entity, "major_news", allowed_entities=allowed_entities)
+        ):
             return entity, "MAJOR NEWS", "HIGH", "capex"
 
-        if DEAL_MA.search(title) and (entity := _issuer(title, hinted_entity, "deal")):
+        if DEAL_MA.search(title) and (
+            entity := _issuer(title, hinted_entity, "deal", allowed_entities=allowed_entities)
+        ):
             return entity, "DEAL / M&A", "HIGH", _deal_identity(title, entity)
 
         if (
             not AI_DERIVATIVE.search(title)
             and PRODUCT_CHIP_VERB.search(title)
             and PRODUCT_CHIP_TERM.search(title)
-            and (entity := _issuer(title, hinted_entity, "releases"))
+            and (entity := _issuer(title, hinted_entity, "releases", allowed_entities=allowed_entities))
         ):
-            return entity, "PRODUCT / CHIP", "HIGH", ""
+            return entity, "PRODUCT / CHIP", "HIGH", _chip_identity(title)
 
-    if MAJOR_NEWS.search(title) and (entity := _issuer(title, hinted_entity, "major_news")):
+    if MAJOR_NEWS.search(title) and (
+        entity := _issuer(title, hinted_entity, "major_news", allowed_entities=allowed_entities)
+    ):
         return entity, "MAJOR NEWS", "HIGH", _major_news_identity(title)
 
     return None
@@ -1191,7 +1768,7 @@ def _filing_match(candidate: Candidate, title: str, entity: str) -> tuple[str, s
 
 def _policy_match(candidate: Candidate, title: str) -> tuple[str, str] | None:
     if candidate.kind not in {"news", "regulator"} or (
-        not candidate.verified and _is_low_quality_publisher(candidate.source)
+        not candidate.verified and not _is_trusted_news_publisher(candidate.source)
     ):
         return None
 
@@ -1202,6 +1779,8 @@ def _policy_match(candidate: Candidate, title: str) -> tuple[str, str] | None:
     for headline in candidates:
         statement = POLICY_ASIDE.split(LEADING_ISSUER.sub("", headline), maxsplit=1)[0]
         if not statement or statement.rstrip(" \"'”’").endswith("?") or NOISE.search(statement):
+            continue
+        if re.match(r"^(?:banned|smuggled|restricted|sanctioned)\b", statement, re.I):
             continue
         if POLICY_NOT_ACTION.search(statement) or LEADING_MARKET_MOVE.search(statement):
             continue
@@ -1236,77 +1815,170 @@ def _policy_match(candidate: Candidate, title: str) -> tuple[str, str] | None:
     return None
 
 
-def _classification(candidate: Candidate, title: str) -> tuple[str, str, str, str] | None:
+def _lead_summary_sentences(title: str, summary: str) -> list[str]:
+    cleaned_summary = _clean(summary)
+    if not cleaned_summary:
+        return []
+    title_words = _words(title)
+    results = []
+    for raw in re.split(r"(?<=[.!?])\s+", cleaned_summary)[:2]:
+        sentence = raw.strip(" •·-*—–")
+        if len(sentence) < 15:
+            continue
+        sentence_words = _words(sentence)
+        if not sentence_words or sentence_words == title_words or title_words.startswith(sentence_words):
+            continue
+        results.append(sentence)
+    return results
+
+
+def _classification_with_title(
+    candidate: Candidate,
+    title: str,
+    *,
+    allowed_entities: set[str] | frozenset[str] | tuple[str, ...] | None = None,
+) -> tuple[tuple[str, str, str, str] | None, str]:
     hinted_entity = _name(candidate.entity) if candidate.verified and candidate.entity != "AI Policy" else ""
     match candidate.kind:
         case "macro":
             identity, _, period = candidate.external_id.partition(":")
             if not candidate.verified or not re.fullmatch(r"20\d{2}-\d{2}(?:-\d{2})?", period):
-                return None
+                return None, ""
             if identity == "fomc" and hinted_entity == "Fed Rate":
-                return "Fed Rate", "FED RATE", "CRITICAL", "fomc-decision"
+                return ("Fed Rate", "FED RATE", "CRITICAL", "fomc-decision"), ""
             if identity in {"cpi", "pce"} and hinted_entity == "US Inflation":
-                return "US Inflation", "US INFLATION", "CRITICAL", f"us-{identity}"
+                return ("US Inflation", "US INFLATION", "CRITICAL", f"us-{identity}"), ""
         case "status":
             if candidate.verified and hinted_entity and candidate.summary in {"major", "critical"}:
                 urgency = "CRITICAL" if candidate.summary == "critical" else "HIGH"
-                return hinted_entity, "AI OUTAGE", urgency, ""
+                return (hinted_entity, "AI OUTAGE", urgency, ""), ""
         case "news":
-            if not candidate.verified and _is_low_quality_publisher(candidate.source):
-                return None
-            return _news_match(title, hinted_entity, verified=candidate.verified, source=candidate.source)
+            if not candidate.verified and not _is_trusted_news_publisher(candidate.source):
+                return None, ""
+            matched = _news_match(
+                title, hinted_entity, verified=candidate.verified, source=candidate.source,
+                allowed_entities=allowed_entities,
+            )
+            if matched is not None:
+                return matched, ""
+            if candidate.verified and candidate.summary:
+                for sentence in _lead_summary_sentences(title, candidate.summary):
+                    summary_match = _news_match(
+                        sentence, hinted_entity, verified=True, source=candidate.source,
+                        allowed_entities=allowed_entities,
+                    )
+                    if summary_match is not None:
+                        return summary_match, sentence
+            return None, ""
         case "filing":
-            return _filing_match(candidate, title, hinted_entity)
+            return _filing_match(candidate, title, hinted_entity), ""
         case "regulator":
             if not candidate.verified:
-                return None
+                return None, ""
             if NON_ISSUER_ACTION.search(title):
-                return None
-            entity = _issuer(title, hinted_entity, "regulatory")
+                return None, ""
+            entity = _issuer(title, hinted_entity, "regulatory", allowed_entities=allowed_entities)
             if not entity and not any(pattern.search(title) for pattern in ENTITY_PATTERNS.values()):
                 # Use only the lead passage, where official releases identify the respondent.
                 lead = _clean(candidate.summary).split(". ", 1)[0][:240]
                 if not NON_ISSUER_ACTION.search(lead):
-                    entity = _issuer(lead, "", "regulatory")
+                    entity = _issuer(lead, "", "regulatory", allowed_entities=allowed_entities)
             if entity:
-                return entity, "SEC ACTION", "CRITICAL", ""
+                return (entity, "SEC ACTION", "CRITICAL", ""), ""
         case "social":
             if not candidate.verified:
-                return None
-            accounts = {account.lstrip("@").casefold(): name for account, name in SOCIAL_ACCOUNTS.items()}
-            account = candidate.account.lstrip("@").casefold()
-            entity = _name(accounts.get(account, "")) if account else hinted_entity
-            if not entity:
-                return None
+                return None, ""
             if title.lstrip().startswith("@"):
-                return None
+                return None, ""
             story = _clean(f"{title} {candidate.summary}")
+            accounts = {account.lstrip("@").casefold(): name for account, name in SOCIAL_ACCOUNTS.items()}
+            trackers = _ai_tracker_accounts()
+            account = candidate.account.lstrip("@").casefold()
+            is_tracker = account in trackers
+            if account and not is_tracker and account not in accounts:
+                return None, ""
+            if is_tracker:
+                entity = _infer_entity_from_text(story, hinted_entity, allowed_entities=allowed_entities)
+            elif account:
+                entity = _name(accounts.get(account, ""))
+            else:
+                entity = hinted_entity or _infer_entity_from_text(story, "", allowed_entities=allowed_entities)
+            if not entity:
+                return None, ""
             if entity == "Donald Trump":
                 if account in {"", "realdonaldtrump"} and MARKET_POST.search(story):
-                    return entity, "TRUMP POST", "CRITICAL", ""
-                return None
+                    return (entity, "TRUMP POST", "CRITICAL", ""), ""
+                return None, ""
             if entity == "Michael Burry":
                 if not BURRY_SOCIAL_NOISE.search(story) and BURRY_SOCIAL_CALL.search(story):
                     urgency = "CRITICAL" if BURRY_CRITICAL.search(story) else "HIGH"
-                    return entity, "MICHAEL BURRY", urgency, ""
-                return None
+                    return (entity, "MICHAEL BURRY", urgency, ""), ""
+                return None, ""
             if entity == "Jim Cramer":
                 if CRAMER_NOISE.search(story):
-                    return None
+                    return None, ""
                 matched_entity = next((e for e, p in ENTITY_PATTERNS.items() if p.search(story)), "")
                 if (matched_entity and CRAMER_SOCIAL_CALL.search(story)) or CRAMER_CRASH_CALL.search(story):
-                    return entity, "JIM CRAMER", "HIGH", ""
-                return None
-            return _social_ai_match(entity, story)
+                    return (entity, "JIM CRAMER", "HIGH", ""), ""
+                return None, ""
+            noise = SOCIAL_NOISE.match(story)
+            if noise and not noise[0].strip().casefold().startswith("happy "):
+                return None, ""
+            if is_tracker:
+                if not noise:
+                    controversy = _controversy_match(
+                        story, entity, candidate.source, True, allowed_entities=allowed_entities,
+                    )
+                    if controversy is not None:
+                        return controversy, ""
+                    leak = _leak_match(
+                        story, entity, candidate.source, True,
+                        allowed_entities=allowed_entities, tracker=True,
+                    )
+                    if leak is not None:
+                        return leak, ""
+                if entity in AI_ENTITIES and (access := _access_evidence(story)):
+                    return (entity, "AI ACCESS", "HIGH", _access_identity(entity, story, access)), ""
+                if not noise and not SOCIAL_RETROSPECTIVE.search(story):
+                    named_model = _model_identity(story)
+                    if named_model and SOCIAL_RELEASE.search(story):
+                        return (entity, "AI RELEASE", "HIGH", f"model:{named_model}"), ""
+                return None, ""
+            if not noise:
+                controversy = _controversy_match(
+                    story, entity, candidate.source, True, allowed_entities=allowed_entities,
+                )
+                if controversy is not None:
+                    return controversy, ""
+            ai_social = _social_ai_match(entity, story)
+            if ai_social is not None:
+                return ai_social, ""
+            if not noise:
+                leak = _leak_match(
+                    story, entity, candidate.source, True, allowed_entities=allowed_entities,
+                )
+                if leak is not None:
+                    return leak, ""
+            return None, ""
         case "model":
             if not candidate.verified or not hinted_entity or AI_DERIVATIVE.search(title):
-                return None
+                return None, ""
             repo = candidate.external_id.split(":", 1)[-1].rsplit("/", 1)[-1]
             model = _model_identity(repo) or _model_identity(title)
             # Allow distinctive new names, but suppress arbitrary research uploads.
             if model or re.search(r"\b(?:flagship|frontier model|foundation model)\b", candidate.summary, re.I):
-                return hinted_entity, "AI RELEASE", "HIGH", f"model:{model}" if model else ""
-    return None
+                return (hinted_entity, "AI RELEASE", "HIGH", f"model:{model}" if model else ""), ""
+    return None, ""
+
+
+def _classification(
+    candidate: Candidate,
+    title: str,
+    *,
+    allowed_entities: set[str] | frozenset[str] | tuple[str, ...] | None = None,
+) -> tuple[str, str, str, str] | None:
+    matched, _ = _classification_with_title(candidate, title, allowed_entities=allowed_entities)
+    return matched
 
 
 ONELINER_PREFIX = re.compile(rf"^{_WIRE_PREFIX_CORE}", re.I)
@@ -1425,6 +2097,16 @@ def _display_title(candidate: Candidate, title: str, entity: str, category: str)
         body = _clean(candidate.summary)
         if category == "TRUMP POST" and body and not MARKET_POST.search(title):
             result = next((sentence for sentence in re.split(r"(?<=[.!?])\s+", body) if MARKET_POST.search(sentence)), title)
+        elif category == "AI LEAK":
+            for sentence in re.split(r"(?<=[.!?])\s+", _clean(f"{title} {body}")):
+                if _leak_match(sentence, entity, candidate.source, candidate.verified, tracker=True):
+                    result = sentence
+                    break
+        elif category == "CONTROVERSY":
+            for sentence in re.split(r"(?<=[.!?])\s+", _clean(f"{title} {body}")):
+                if _controversy_match(sentence, entity, candidate.source, candidate.verified):
+                    result = sentence
+                    break
         elif category.startswith("AI "):
             for sentence in re.split(r"(?<=[.!?])\s+", _clean(f"{title} {body}")):
                 if (match := _social_ai_match(entity, sentence)) and match[1] == category:
@@ -1472,18 +2154,29 @@ def classify(
         and _issuer(title, "", "major_news")
     )
     policy = None
+    title_override = ""
     if shipment:
         matched = (shipment, "SUPPLY CHAIN", "CRITICAL", "regional-shipment-halt")
     else:
         if allowed_entities is None or "AI Policy" in allowed_entities:
             policy = _policy_match(candidate, title)
-        matched = ("AI Policy", "AI POLICY", "CRITICAL", policy[1]) if policy else _classification(candidate, title)
+        if policy:
+            matched = ("AI Policy", "AI POLICY", "CRITICAL", policy[1])
+        else:
+            matched, title_override = _classification_with_title(
+                candidate, title, allowed_entities=allowed_entities,
+            )
     if not matched:
         return None
     entity, category, urgency, family = matched
     if allowed_entities is not None and entity not in allowed_entities:
         return None
-    display_title = _format_oneliner(policy[0]) if policy else _display_title(candidate, title, entity, category)
+    if policy:
+        display_title = _format_oneliner(policy[0])
+    elif title_override:
+        display_title = _format_oneliner(title_override)
+    else:
+        display_title = _display_title(candidate, title, entity, category)
     if shipment and not candidate.verified and not re.search(r"\b(?:reports?|reported|reportedly)\b", title, re.I):
         display_title = _format_oneliner(f"{display_title}, {candidate.source} reports")
     keys = [f"url:{_digest(url)}"]

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import logging
 import os
@@ -13,10 +13,12 @@ from urllib.parse import urlsplit
 
 import requests
 
-from config import ConfigurationError, MAJOR_NEWS_MAX_AGE_MINUTES, Settings
-from filters import ImportanceFilter, classify
+import config as _config
+from config import ConfigurationError, MAJOR_NEWS_MAX_AGE_MINUTES, SOCIAL_ACCOUNTS, Settings
+from filters import ImportanceFilter, _clean_url, _digest, classify
 from models import Alert, Candidate, EarningsEvent
 from notifier import DeliveryDeferred, DeliveryError, Notifier, _ntfy_body, _ntfy_title
+import sources as _sources
 from sources import get_sources
 from state import AlertState, SIMILAR_MIN_SHARED, tokens_similar
 
@@ -253,6 +255,9 @@ _ENTITY_EXTRA_TOKENS: dict[str, frozenset[str]] = {
     "Amazon": frozenset({"amzn", "aws"}),
     "Alphabet / Google": frozenset({"googl", "goog", "deepmind"}),
     "Microsoft": frozenset({"msft"}),
+    "OpenAI": frozenset({"chatgpt", "gpt"}),
+    "Anthropic": frozenset({"claude"}),
+    "Thinking Machines Lab": frozenset({"mira", "murati", "inkling", "tinker"}),
     "AMD": frozenset({"advanced", "micro", "device"}),
     "Intel": frozenset({"intc"}),
     "Micron": frozenset({"mu"}),
@@ -261,10 +266,34 @@ _ENTITY_EXTRA_TOKENS: dict[str, frozenset[str]] = {
     "Western Digital": frozenset({"wdc"}),
     "TSMC": frozenset({"tsm", "taiwan", "semiconductor"}),
     "Broadcom": frozenset({"avgo"}),
-    "Alibaba": frozenset({"baba"}),
+    "Alibaba": frozenset({"baba", "qwen"}),
+    "Moonshot AI": frozenset({"kimi"}),
+    "Zhipu AI": frozenset({"zhipu", "glm", "zai"}),
     "Michael Burry": frozenset({"scion"}),
+    "US Inflation": frozenset({"cpi", "pce", "ppi"}),
     "Fed Rate": frozenset({"federal", "reserve", "fomc"}),
 }
+MAX_ENRICH_DECODES_PER_RUN = 15
+MAX_SOCIAL_DECODES_PER_RUN = 10
+MAX_MATCHED_DECODES_PER_RUN = 10
+_SPEAKER_PREFIX_RE = re.compile(r"^@[A-Za-z0-9_]{1,15}:\s*")
+_X_STATUS_RE = re.compile(r"^/([A-Za-z0-9_]{1,15})/status/(\d+)/?", re.I)
+_X_HOSTS = frozenset({"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"})
+_TRUTH_HOSTS = frozenset({"truthsocial.com", "www.truthsocial.com"})
+_DEFAULT_AI_TRACKER_ACCOUNTS = frozenset({
+    "testingcatalog", "legit_api", "btibor91", "scaling01", "kimmonismus",
+})
+_SOCIAL_SIGNAL_HINT_RE = re.compile(
+    r"\b(?:launch(?:es|ed|ing)?|releas(?:e|es|ed|ing)|unveil(?:s|ed|ing)?|introduc(?:e|es|ed|ing)|"
+    r"ship(?:s|ped|ping)?|roll(?:s|ing)?\s+out|now\s+(?:available|live)|available\s+now|out\s+now|"
+    r"quotas?|resets?|usage|limits?|credits?|billing|pric(?:e|es|ing)|outage|incident|degraded|"
+    r"leak(?:s|ed|ing)?|unreleased|codenam(?:e|ed|es)|spotted|preparing\s+to|"
+    r"whistleblower|backlash|scandal|sabotag(?:e|ed|ing)|smuggl\w+|"
+    r"tariff|short(?:s|ing)?|puts?|13f|buy(?:s|ing)?|sell(?:s|ing)?|bullish|bearish|crash|bubble|"
+    r"antigravity|codex|claude|gemini|gpt|opus|sonnet|haiku|fable|mythos|"
+    r"qwen|deepseek|kimi|glm|inkling|tinker|blackwell|rubin|hbm4|trainium|ironwood)\b",
+    re.I,
+)
 
 
 def _normalize_publisher(source: str) -> str:
@@ -317,7 +346,7 @@ def _story_tokens(entity: str, title: str) -> frozenset[str]:
     for extra in _ENTITY_EXTRA_TOKENS.get(entity, ()):
         excluded.add(extra)
         excluded.add(_normalize_story_token(extra))
-    title_text = (title or "").replace("’", "'").replace("‘", "'").casefold()
+    title_text = _SPEAKER_PREFIX_RE.sub("", (title or "")).replace("’", "'").replace("‘", "'").casefold()
     tokens = set()
     for raw in _STORY_TOKEN_RE.findall(title_text):
         if raw in excluded:
@@ -402,6 +431,254 @@ def reminder_alerts(
     return alerts
 
 
+def _ai_tracker_accounts() -> frozenset[str]:
+    return frozenset(
+        handle.lstrip("@").casefold()
+        for handle in getattr(_config, "AI_TRACKER_ACCOUNTS", _DEFAULT_AI_TRACKER_ACCOUNTS)
+    )
+
+
+def _is_google_news_article_url(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    return (
+        parsed.scheme in {"http", "https"}
+        and (parsed.hostname or "").lower() == "news.google.com"
+        and parsed.path.startswith(("/rss/articles/", "/articles/"))
+    )
+
+
+def _extract_x_status(url: str) -> tuple[str, str] | None:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"} or (parsed.hostname or "").lower() not in _X_HOSTS:
+        return None
+    match = _X_STATUS_RE.match(parsed.path)
+    if not match:
+        return None
+    return match.group(1).lower(), match.group(2)
+
+
+def _decode_google_news_url(url: str, timeout: float = 10.0) -> str:
+    decoder = getattr(_sources, "decode_google_news_url", None)
+    if decoder is None:
+        return url
+    try:
+        decoded = decoder(url, timeout=timeout)
+    except Exception as error:
+        LOG.debug("Google News URL decode failed (%s).", type(error).__name__)
+        return url
+    return decoded if isinstance(decoded, str) and _valid_link(decoded) else url
+
+
+def _enrich_x_post(url: str, timeout: float = 10.0) -> dict | None:
+    enricher = getattr(_sources, "enrich_x_post", None)
+    if enricher is None:
+        return None
+    try:
+        data = enricher(url, timeout=timeout)
+    except Exception as error:
+        LOG.debug("X post enrichment failed (%s).", type(error).__name__)
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _format_x_speaker_title(alert: Alert, candidate: Candidate) -> Alert:
+    if candidate.kind != "social":
+        return alert
+    try:
+        host = (urlsplit(alert.url).hostname or "").lower()
+    except ValueError:
+        host = ""
+    if host in _TRUTH_HOSTS or candidate.source.startswith("Truth Social"):
+        return alert
+    handle = candidate.account.lstrip("@").strip()
+    if not handle:
+        extracted = _extract_x_status(alert.url)
+        if extracted:
+            handle = extracted[0]
+    if not handle or handle.lower() == "realdonaldtrump":
+        return alert
+    if alert.title.casefold().startswith(f"@{handle.casefold()}:"):
+        return alert
+    return replace(alert, title=f"@{handle}: {alert.title}")
+
+
+def _social_pre_decode_priority(candidate: Candidate) -> int:
+    text = f"{candidate.title} {candidate.summary}"
+    if _SOCIAL_SIGNAL_HINT_RE.search(text):
+        return 0
+    return 1
+
+
+def _decode_and_enrich_social_candidate(
+    current: Candidate,
+    *,
+    cutoff: datetime,
+    latest: datetime,
+    timeout: float,
+    trackers: frozenset[str],
+    social_accounts: dict[str, str],
+) -> Candidate | None:
+    decoded_url = _decode_google_news_url(current.url, timeout=timeout)
+    x_status = _extract_x_status(decoded_url)
+    if x_status is None:
+        return current
+    handle, post_id = x_status
+    canonical_x_url = f"https://x.com/{handle}/status/{post_id}"
+    enriched = _enrich_x_post(decoded_url, timeout=timeout)
+    if enriched is not None:
+        created_at = enriched.get("created_at")
+        if isinstance(created_at, datetime) and created_at.utcoffset() is not None:
+            if created_at < cutoff or created_at > latest:
+                return None
+        resolved_handle = str(enriched.get("handle") or handle).lstrip("@").strip().lower()
+        canonical_url = enriched.get("url")
+        if not isinstance(canonical_url, str) or not _valid_link(canonical_url):
+            canonical_url = f"https://x.com/{resolved_handle}/status/{post_id}"
+        full_text = str(enriched.get("text") or "").strip()
+        if resolved_handle in trackers:
+            resolved_entity = ""
+        elif resolved_handle in social_accounts:
+            resolved_entity = social_accounts[resolved_handle]
+        else:
+            resolved_entity = current.entity
+        return replace(
+            current,
+            url=canonical_url,
+            account=resolved_handle,
+            entity=resolved_entity,
+            title=full_text or current.title,
+            summary="" if full_text else current.summary,
+            published_at=created_at if isinstance(created_at, datetime) and created_at.utcoffset() is not None else current.published_at,
+            external_id=f"x:{post_id}",
+        )
+    if handle in trackers:
+        resolved_entity = ""
+    elif handle in social_accounts:
+        resolved_entity = social_accounts[handle]
+    else:
+        resolved_entity = current.entity
+    return replace(
+        current,
+        url=canonical_x_url,
+        account=handle or current.account,
+        entity=resolved_entity,
+        external_id=f"x:{post_id}",
+    )
+
+
+def _resolve_and_enrich_social_and_links(
+    ordered: list[Candidate],
+    settings: Settings,
+    *,
+    cutoff: datetime,
+    latest: datetime,
+    allowed_entities: frozenset[str],
+) -> list[Alert]:
+    timeout = min(float(settings.http_timeout), 8.0)
+    trackers = _ai_tracker_accounts()
+    social_accounts = {k.lstrip("@").casefold(): v for k, v in SOCIAL_ACCOUNTS.items()}
+    social_indices = [
+        idx for idx, item in enumerate(ordered)
+        if item.kind == "social"
+        and item.published_at is not None
+        and item.published_at >= cutoff
+        and _is_google_news_article_url(item.url)
+    ]
+    prioritized_social = sorted(
+        social_indices,
+        key=lambda idx: (_social_pre_decode_priority(ordered[idx]), idx),
+    )
+    pre_decode_indices = set(prioritized_social[:MAX_SOCIAL_DECODES_PER_RUN])
+    matched_decodes_used = 0
+    alerts: list[Alert] = []
+
+    for idx, candidate in enumerate(ordered):
+        current = candidate
+        if idx in pre_decode_indices:
+            enriched_candidate = _decode_and_enrich_social_candidate(
+                current,
+                cutoff=cutoff,
+                latest=latest,
+                timeout=timeout,
+                trackers=trackers,
+                social_accounts=social_accounts,
+            )
+            if enriched_candidate is None:
+                continue
+            current = enriched_candidate
+
+        try:
+            alert = classify(current, allowed_entities=allowed_entities)
+        except Exception as error:
+            LOG.warning("A candidate from %s failed filtering (%s).", current.source, type(error).__name__)
+            continue
+        if alert is None:
+            continue
+
+        # Always decode + enrich matched social alerts that still point to news.google.com
+        # so matched X posts never leak Google News URLs or lose @handle: attribution.
+        if (
+            current.kind == "social"
+            and _is_google_news_article_url(alert.url)
+            and matched_decodes_used < MAX_MATCHED_DECODES_PER_RUN
+        ):
+            matched_decodes_used += 1
+            enriched_candidate = _decode_and_enrich_social_candidate(
+                current,
+                cutoff=cutoff,
+                latest=latest,
+                timeout=timeout,
+                trackers=trackers,
+                social_accounts=social_accounts,
+            )
+            if enriched_candidate is None:
+                continue
+            if enriched_candidate is not current:
+                current = enriched_candidate
+                try:
+                    reclassified = classify(current, allowed_entities=allowed_entities)
+                except Exception as error:
+                    LOG.warning("Enriched candidate from %s failed filtering (%s).", current.source, type(error).__name__)
+                    continue
+                if reclassified is None:
+                    continue
+                alert = reclassified
+
+        if current.published_at < cutoff:
+            official_event = (
+                current.verified and alert.category in {
+                    "FED RATE", "US INFLATION", "SEC ACTION", "SEC 8-K", "REGULATORY", "EARNINGS",
+                    "AI ACCESS", "AI PRICING", "AI RELEASE", "PRODUCT / CHIP", "DEAL / M&A",
+                    "FUNDING", "GOVERNANCE", "MAJOR NEWS", "CONTROVERSY", "AI LEAK",
+                }
+            )
+            if not (official_event or alert.category in {"AI POLICY", "SUPPLY CHAIN"}):
+                continue
+
+        if current.kind == "social":
+            alert = _format_x_speaker_title(alert, current)
+        elif _is_google_news_article_url(alert.url) and matched_decodes_used < MAX_MATCHED_DECODES_PER_RUN:
+            decoded_url = _decode_google_news_url(alert.url, timeout=timeout)
+            matched_decodes_used += 1
+            if _valid_link(decoded_url) and not _is_google_news_article_url(decoded_url):
+                cleaned_decoded = _clean_url(decoded_url)
+                extra_keys = (f"url:{_digest(cleaned_decoded)}",) if cleaned_decoded else ()
+                alert = replace(
+                    alert,
+                    url=decoded_url,
+                    keys=tuple(dict.fromkeys((*alert.keys, *extra_keys))),
+                )
+
+        alerts.append(alert)
+    return alerts
+
+
 def _candidate_alerts(candidates: list[Candidate], settings: Settings, now: datetime) -> list[Alert]:
     cutoff = now - timedelta(minutes=settings.news_max_age_minutes)
     catch_up_cutoff = now - timedelta(minutes=max(settings.news_max_age_minutes, MAJOR_NEWS_MAX_AGE_MINUTES))
@@ -426,27 +703,9 @@ def _candidate_alerts(candidates: list[Candidate], settings: Settings, now: date
         item.source,
         item.url,
     ))
-    alerts = []
-    for candidate in ordered:
-        try:
-            alert = classify(candidate, allowed_entities=allowed_entities)
-        except Exception as error:
-            LOG.warning("A candidate from %s failed filtering (%s).", candidate.source, type(error).__name__)
-            continue
-        if alert is None:
-            continue
-        if candidate.published_at < cutoff:
-            official_event = (
-                candidate.verified and alert.category in {
-                    "FED RATE", "US INFLATION", "SEC ACTION", "SEC 8-K", "REGULATORY", "EARNINGS",
-                    "AI ACCESS", "AI PRICING", "AI RELEASE", "PRODUCT / CHIP", "DEAL / M&A",
-                    "FUNDING", "GOVERNANCE", "MAJOR NEWS",
-                }
-            )
-            if not (official_event or alert.category in {"AI POLICY", "SUPPLY CHAIN"}):
-                continue
-        alerts.append(alert)
-    return alerts
+    return _resolve_and_enrich_social_and_links(
+        ordered, settings, cutoff=cutoff, latest=latest, allowed_entities=allowed_entities,
+    )
 
 
 def _valid_link(url: str) -> bool:
