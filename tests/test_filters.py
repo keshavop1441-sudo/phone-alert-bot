@@ -1347,6 +1347,165 @@ class RuleTests(unittest.TestCase):
         self.assertIsNotNone(status_alert)
         self.assertEqual(status_alert.summary, "")
 
+    def test_non_news_teaser_rejection_preserves_concrete_leaks_and_launches(self):
+        # Live Run #75 exact non-news teaser MUST be rejected.
+        self.assertIsNone(classify(candidate(
+            "A 21-member cryptography panel is preparing a statement as signs mount that AI labs cracked a theoretical barrier",
+            summary=(
+                'Anthropic engineer Steve Weis shared a link to the Cryptography Incident Review Group, '
+                'whose website lists a "Forthcoming statement" that hasn\'t been published yet.'
+            ),
+            source="The Decoder",
+        )))
+
+        # Additional non-news teaser phrasings (in title or summary) MUST be rejected.
+        teasers = [
+            ("Anthropic panel is preparing a statement after AI breakthrough", "", "The Decoder"),
+            (
+                "Cryptography panel links Anthropic engineer to AI milestone",
+                'The panel website lists a "Forthcoming statement" that is not yet published.',
+                "The Decoder",
+            ),
+            ("OpenAI teases a big announcement for AI developers", "", "TechCrunch"),
+            ("Anthropic teases mystery announcement on its homepage", "", "The Verge"),
+            ("OpenAI says something big is coming for ChatGPT users", "", "TechCrunch"),
+            ("Anthropic shares mysterious countdown on website ahead of launch", "", "The Decoder"),
+            ("OpenAI GPT-6 model coming soon without release details", "", "TechCrunch"),
+        ]
+        for title, summary, source in teasers:
+            with self.subTest(teaser=title):
+                self.assertIsNone(classify(candidate(title, summary=summary, source=source)))
+
+        # Genuine concrete leaks and launches MUST still pass cleanly.
+        opus_leak = classify(candidate(
+            "Anthropic has added a new Opus Next ckpt in stealth testing",
+            summary=(
+                "unlike the previous ckpt which has a JV of 30 on xhigh, this one has double that (60) "
+                "so it is likely to think longer they usually raise these effort levels for the final ckpts before a public release"
+            ),
+            kind="social", account="@legit_api", source="X: AI Trackers", verified=True,
+        ))
+        self.assertIsNotNone(opus_leak)
+        self.assertEqual((opus_leak.entity, opus_leak.category), ("Anthropic", "AI LEAK"))
+
+        openclaw_leak = classify(candidate(
+            "Google AI subscription support is coming to OpenClaw from December 2, it seems.",
+            summary=(
+                '> Earlier this month, we\'ve got some teasers, ponting to December 2 as a "starting point". '
+                '> Besides that, we know that Google AI sub support is in the works on Hermes as well.'
+            ),
+            kind="social", account="@testingcatalog", source="X: AI Trackers", verified=True,
+        ))
+        self.assertIsNotNone(openclaw_leak)
+        self.assertEqual((openclaw_leak.entity, openclaw_leak.category), ("Alphabet / Google", "AI LEAK"))
+
+        samsung_robot = classify(candidate(
+            "Samsung Electronics gears up for debut of its first humanoid robot",
+            source="Reuters",
+        ))
+        self.assertIsNotNone(samsung_robot)
+        self.assertEqual((samsung_robot.entity, samsung_robot.category), ("Samsung", "PRODUCT / CHIP"))
+
+        # Concrete launch / acquisition mentioning "coming soon" for secondary features MUST still pass.
+        launch_with_coming_soon = classify(candidate(
+            "OpenAI launches GPT-6, with voice mode coming soon",
+            source="Reuters",
+        ))
+        self.assertIsNotNone(launch_with_coming_soon)
+        self.assertEqual((launch_with_coming_soon.entity, launch_with_coming_soon.category), ("OpenAI", "AI RELEASE"))
+
+        deal_with_coming_soon_summary = classify(candidate(
+            "Nvidia acquires Run:ai to expand AI cluster orchestration",
+            summary="Full cloud integration is coming soon.",
+            source="Reuters",
+        ))
+        self.assertIsNotNone(deal_with_coming_soon_summary)
+        self.assertEqual((deal_with_coming_soon_summary.entity, deal_with_coming_soon_summary.category), ("Nvidia", "DEAL / M&A"))
+
+    def test_plain_english_sec_8k_headlines(self):
+        fields = dict(kind="filing", entity="Nvidia", verified=True)
+        expected_cases = [
+            ("Item 2.02, Item 9.01", "EARNINGS", "Nvidia reported quarterly financial results in an SEC filing"),
+            ("Item 5.02", "GOVERNANCE", "Nvidia disclosed a leadership or board change in an SEC filing"),
+            ("Item 1.01", "SEC 8-K", "Nvidia signed a major new business agreement (SEC filing)"),
+            ("Item 1.02", "SEC 8-K", "Nvidia ended a major business agreement (SEC filing)"),
+            ("Item 1.03", "SEC 8-K", "Nvidia filed a bankruptcy or receivership notice (SEC filing)"),
+            ("Item 1.05", "SEC 8-K", "Nvidia disclosed a major cybersecurity incident (SEC filing)"),
+            ("Item 2.01", "SEC 8-K", "Nvidia completed a major acquisition or asset sale (SEC filing)"),
+            ("Item 2.03", "SEC 8-K", "Nvidia took on a major new debt or financial obligation (SEC filing)"),
+            ("Item 2.04", "SEC 8-K", "Nvidia triggered an early debt repayment event (SEC filing)"),
+            ("Item 2.05", "SEC 8-K", "Nvidia reported restructuring or exit costs (SEC filing)"),
+            ("Item 2.06", "SEC 8-K", "Nvidia recorded a major asset write-down (SEC filing)"),
+            ("Item 3.01", "SEC 8-K", "Nvidia received a stock exchange listing or compliance notice (SEC filing)"),
+            ("Item 4.01", "SEC 8-K", "Nvidia changed its external auditor (SEC filing)"),
+            ("Item 4.02", "SEC 8-K", "Nvidia warned that past financial statements must be restated (SEC filing)"),
+            ("Item 5.01", "SEC 8-K", "Nvidia reported a change in company control (SEC filing)"),
+            ("Item 1.01, Item 8.01", "SEC 8-K", "Nvidia signed a major new business agreement (SEC filing)"),
+            (
+                "Item 1.01, Item 2.03",
+                "SEC 8-K",
+                "Nvidia signed a major new business agreement and took on a major new debt or financial obligation (SEC filing)",
+            ),
+            ("Item 8.01", "SEC 8-K", "Nvidia reported a major corporate event in an SEC filing"),
+        ]
+        for idx, (summary, expected_cat, expected_title) in enumerate(expected_cases):
+            with self.subTest(summary=summary):
+                alert = classify(candidate(
+                    "Nvidia files Form 8-K",
+                    url=f"https://www.sec.gov/Archives/edgar/data/1045810/8k-{idx}",
+                    summary=summary,
+                    **fields,
+                ))
+                self.assertIsNotNone(alert)
+                self.assertEqual(alert.category, expected_cat)
+                self.assertEqual(alert.title, expected_title)
+                self.assertNotIn("Form 8-K", alert.title)
+                self.assertNotIn("furnishes", alert.title.lower())
+
+    def test_semiconductor_memory_supply_chain_and_asian_ai_recall(self):
+        chip_and_memory_cases = [
+            ("Samsung preliminary Q4 operating profit jumps 120%", "Korea Economic Daily", ("Samsung", "EARNINGS", "CRITICAL")),
+            ("SK Hynix preliminary quarterly operating profit surges 95%", "Reuters", ("SK Hynix", "EARNINGS", "CRITICAL")),
+            ("Samsung Electronics preliminary operating profit falls 18%", "Bloomberg", ("Samsung", "EARNINGS", "CRITICAL")),
+            ("SK Hynix HBM4 memory sold out for 2027", "Korea Economic Daily", ("SK Hynix", "PRODUCT / CHIP", "HIGH")),
+            ("Nvidia Rubin AI chip faces 3-month packaging delay", "Reuters", ("Nvidia", "PRODUCT / CHIP", "HIGH")),
+            ("Micron DRAM prices surge 25% amid AI server shortage", "Bloomberg", ("Micron", "PRODUCT / CHIP", "HIGH")),
+            ("SanDisk raises NAND flash prices 15% on enterprise SSD demand", "DigiTimes", ("SanDisk", "PRODUCT / CHIP", "HIGH")),
+            ("Intel 18A wafer yield hits 65% ahead of volume ramp", "SemiAnalysis", ("Intel", "PRODUCT / CHIP", "HIGH")),
+            ("Samsung passes Nvidia HBM4 qualification", "Reuters", ("Samsung", "PRODUCT / CHIP", "HIGH")),
+            ("AMD Instinct MI400 faces CoWoS packaging bottleneck", "DigiTimes", ("AMD", "PRODUCT / CHIP", "HIGH")),
+        ]
+        for title, source, expected in chip_and_memory_cases:
+            with self.subTest(chip_supply=title):
+                alert = classify(candidate(title, source=source))
+                self.assertIsNotNone(alert)
+                self.assertEqual((alert.entity, alert.category, alert.urgency), expected)
+
+        # Untrusted sources and speculative rumors on supply chain MUST still be rejected.
+        self.assertIsNone(classify(candidate("SK Hynix HBM4 memory sold out for 2027", source="RandomSpamBlog")))
+        self.assertIsNone(classify(candidate("Samsung preliminary Q4 operating profit jumps 120%", source="RandomSpamBlog")))
+        self.assertIsNone(classify(candidate("Nvidia Rubin AI chip could face packaging delay", source="Reuters")))
+
+        # Chinese AI lab launches & benchmark wins across DeepSeek, Qwen, Kimi, GLM, Z.ai.
+        asian_ai_cases = [
+            ("DeepSeek open-sources FlashMLA inference engine for AI clusters", "South China Morning Post", ("DeepSeek", "AI RELEASE")),
+            ("DeepSeek open-sources DeepSeek-R2 reasoning model", "Reuters", ("DeepSeek", "AI RELEASE")),
+            ("Alibaba's Qwen beats GPT-5 on coding benchmarks", "South China Morning Post", ("Alibaba", "AI RESEARCH")),
+            ("Qwen3 tops SWE-bench coding leaderboard", "The Decoder", ("Alibaba", "AI RESEARCH")),
+            ("Moonshot AI's Kimi K3 outperforms Claude on reasoning benchmarks", "South China Morning Post", ("Moonshot AI", "AI RESEARCH")),
+            ("Moonshot AI's Kimi launches deep research coding agent", "TechCrunch", ("Moonshot AI", "AI RELEASE")),
+            ("Z.ai open-sources GLM-5 reasoning model", "The Decoder", ("Zhipu AI", "AI RELEASE")),
+            ("GLM-5 beats OpenAI on math benchmarks", "South China Morning Post", ("Zhipu AI", "AI RESEARCH")),
+        ]
+        for title, source, expected in asian_ai_cases:
+            with self.subTest(asian_ai=title):
+                alert = classify(candidate(title, source=source))
+                self.assertIsNotNone(alert)
+                self.assertEqual((alert.entity, alert.category), expected)
+
+        # Untracked rival beating a tracked entity must NOT be misattributed to the rivaled entity.
+        self.assertIsNone(classify(candidate("RandomStartup beats OpenAI on coding benchmarks", source="TechCrunch")))
+
 
 class ScoreTests(unittest.TestCase):
     def setUp(self):
@@ -1419,6 +1578,58 @@ class ScoreTests(unittest.TestCase):
         with self.assertLogs("filters", level="WARNING"):
             self.assertEqual(self.scorer.evaluate(self.alert), (True, ""))
             self.assertTrue(self.scorer.allows(self.alert))
+
+    @patch("filters.requests.post")
+    def test_evaluate_v3_plain_english_headline_detail_and_prompt(self, post):
+        reply = Mock(status_code=200)
+        post.return_value = reply
+
+        # New v3 JSON {"score", "headline", "detail"} combines into headline + "\n" + detail (<= 360c).
+        reply.json.return_value = {"choices": [{"message": {"content": (
+            '{"score": 9, '
+            '"headline": "Anthropic is stealth-testing a stronger Claude Opus model", '
+            '"detail": "The new test version uses double the maximum reasoning budget, a step that usually precedes a public launch."}'
+        )}}]}
+        keep, brief = self.scorer.evaluate(self.alert)
+        self.assertTrue(keep)
+        self.assertEqual(
+            brief,
+            "Anthropic is stealth-testing a stronger Claude Opus model\n"
+            "The new test version uses double the maximum reasoning budget, a step that usually precedes a public launch.",
+        )
+        self.assertLessEqual(len(brief), 360)
+
+        # System prompt instructs Plain-English News Editor, jargon translation, and teaser scoring <=5.
+        sent_system = post.call_args.kwargs["json"]["messages"][0]["content"]
+        self.assertIn("Plain-English News Editor", sent_system)
+        for token in ("headline", "detail", "ckpt", "bps", "13F", "ACP", "xhigh", "SOTA", "<=5"):
+            self.assertIn(token, sent_system)
+
+        # Overlong headline (>120c) and detail (>200c) are cleanly truncated within caps.
+        long_headline = "Nvidia reports record quarterly earnings " + ("driven by hyperscale AI demand " * 5)
+        long_detail = "Data center revenue jumped sharply across every major cloud customer " + ("with Blackwell ramps accelerating worldwide " * 6)
+        reply.json.return_value = {"choices": [{"message": {"content": (
+            f'```json\n{{"score": 8, "headline": "{long_headline}", "detail": "{long_detail}"}}\n```'
+        )}}]}
+        keep, brief = self.scorer.evaluate(self.alert)
+        self.assertTrue(keep)
+        self.assertIn("\n", brief)
+        line1, line2 = brief.split("\n", 1)
+        self.assertLessEqual(len(line1), 120)
+        self.assertLessEqual(len(line2), 200)
+        self.assertLessEqual(len(brief), 360)
+
+        # Teaser / unpublished statement scored <= 5 is rejected.
+        reply.json.return_value = {"choices": [{"message": {"content": (
+            '{"score": 4, "headline": "Panel preparing statement", "detail": "Nothing has been published yet."}'
+        )}}]}
+        self.assertEqual(self.scorer.evaluate(self.alert), (False, ""))
+
+        # Identical headline and detail collapses to single line without duplication.
+        reply.json.return_value = {"choices": [{"message": {"content": (
+            '{"score": 8, "headline": "Nvidia reports record earnings", "detail": "Nvidia reports record earnings."}'
+        )}}]}
+        self.assertEqual(self.scorer.evaluate(self.alert), (True, "Nvidia reports record earnings"))
 
 
 if __name__ == "__main__":

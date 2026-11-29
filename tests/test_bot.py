@@ -26,7 +26,7 @@ from bot import (
 )
 from config import Settings
 from models import Alert, Candidate, EarningsEvent
-from notifier import DeliveryDeferred, DeliveryError, Notifier
+from notifier import DeliveryDeferred, DeliveryError, Notifier, _ntfy_body
 from state import AlertState, tokens_similar
 
 
@@ -315,7 +315,13 @@ class BotTests(unittest.TestCase):
                 (0, 0),
             )
         lines = output.getvalue().strip().splitlines()
-        self.assertEqual(lines, [f"Michael Burry · SEC FILING | {burry_critical.title}"])
+        self.assertEqual(
+            lines,
+            [
+                "Michael Burry · SEC FILING | "
+                "Scion Asset Management quarterly portfolio filing (13F) discloses new short position"
+            ],
+        )
 
         self.assertEqual(
             deliver([burry_high_1, burry_critical, burry_high_2], self.settings, self.notifier, NOW, False),
@@ -897,12 +903,12 @@ class BotTests(unittest.TestCase):
 
         openai_alert = by_entity[("OpenAI", "AI ACCESS")]
         self.assertEqual(openai_alert.url, "https://x.com/thsottiaux/status/2125784147889393806")
-        self.assertTrue(openai_alert.title.startswith("@thsottiaux: "))
+        self.assertTrue(openai_alert.title.startswith("Tibo (OpenAI): "))
         self.assertIn("40% faster", openai_alert.title)
 
         tracker_alert = by_entity[("Alphabet / Google", "AI LEAK")]
         self.assertEqual(tracker_alert.url, "https://x.com/testingcatalog/status/2125999999999999999")
-        self.assertTrue(tracker_alert.title.startswith("@testingcatalog: "))
+        self.assertFalse(tracker_alert.title.startswith("@testingcatalog:"))
         self.assertIn("Antigravity Bundles", tracker_alert.title)
 
         reuters_alert = by_entity[("Nvidia", "DEAL / M&A")]
@@ -1006,18 +1012,21 @@ class BotTests(unittest.TestCase):
         self.assertEqual(len(alerts_casual), 1)
         self.assertEqual(alerts_casual[0].url, "https://x.com/_mohansolo/status/2126500000000000001")
         self.assertNotIn("news.google.com", alerts_casual[0].url)
-        self.assertTrue(alerts_casual[0].title.startswith("@_mohansolo: "))
+        self.assertTrue(alerts_casual[0].title.startswith("Varun Mohan: "))
 
         self.assertEqual(len(alerts_post_match), 1)
         self.assertEqual(alerts_post_match[0].url, "https://x.com/bcherny/status/2126500000000000002")
         self.assertNotIn("news.google.com", alerts_post_match[0].url)
-        self.assertTrue(alerts_post_match[0].title.startswith("@bcherny: "))
+        self.assertTrue(alerts_post_match[0].title.startswith("Boris Cherny: "))
 
     def test_entity_extra_tokens_and_speaker_prefix_semantic_dedup(self):
-        # Speaker prefix @handle: is ignored by _story_tokens so X & Reuters deduplicate.
+        # Both legacy @handle: and plain-English Speaker: prefixes are ignored by _story_tokens so X & Reuters deduplicate.
         x_tokens = _story_tokens("OpenAI", "@thsottiaux: OpenAI lowers API pricing for GPT-6 models")
+        speaker_tokens = _story_tokens("OpenAI", "Tibo (OpenAI): OpenAI lowers API pricing for GPT-6 models")
         wire_tokens = _story_tokens("OpenAI", "OpenAI lowers API pricing for ChatGPT models")
         self.assertEqual(x_tokens, wire_tokens)
+        self.assertEqual(speaker_tokens, wire_tokens)
+        self.assertNotIn("tibo", speaker_tokens)
         self.assertNotIn("thsottiaux", x_tokens)
         self.assertNotIn("chatgpt", wire_tokens)
         self.assertNotIn("gpt", x_tokens)
@@ -1244,32 +1253,56 @@ class BotTests(unittest.TestCase):
         alert = alerts[0]
         self.assertEqual(
             alert.title,
-            "@bcherny: We just shipped Claude Code remote team workspaces for all Pro and Max plans.",
+            "Boris Cherny: We just shipped Claude Code remote team workspaces for all Pro and Max plans.",
         )
         self.assertIn("share MCP server configs and audit trails", alert.summary)
-        self.assertIn("(Re @devlead: Our team has been waiting for shared Claude Code MCP configs all quarter.)", alert.summary)
+        self.assertIn("(Re: Our team has been waiting for shared Claude Code MCP configs all quarter.)", alert.summary)
+        self.assertNotIn("@devlead", alert.summary)
 
     def test_news_summary_enrichment_preserves_rss_and_caps_article_fetches_at_eight(self):
-        # 1. Rich RSS summary (>= 40 chars) is cleaned and kept with zero HTTP fetches.
+        # 1. Rich multi-sentence RSS summary (>= 180 chars) is cleaned and kept with zero HTTP fetches.
         rich = Candidate(
             title="Nvidia acquires Run:ai to expand AI cluster orchestration",
             url="https://techcrunch.example/nvidia-runai",
             source="TechCrunch",
             kind="news",
             published_at=NOW - timedelta(minutes=5),
-            summary="The $700M acquisition strengthens Nvidia's GPU scheduling stack for hyperscalers. The post Nvidia appeared first on TechCrunch",
+            summary=(
+                "The $700M acquisition strengthens Nvidia's GPU scheduling stack for hyperscalers and enterprise "
+                "cloud operators. Run:ai's Kubernetes orchestration layer boosts cluster utilization by up to 2x "
+                "across multi-tenant inference workloads. The post Nvidia appeared first on TechCrunch"
+            ),
             verified=False,
         )
         with patch("bot._sources.fetch_article_summary") as mock_fetch:
             alerts = _candidate_alerts([rich], self.settings, NOW)
         mock_fetch.assert_not_called()
         self.assertEqual(len(alerts), 1)
-        self.assertEqual(
-            alerts[0].summary,
-            "The $700M acquisition strengthens Nvidia's GPU scheduling stack for hyperscalers.",
-        )
+        self.assertIn("The $700M acquisition strengthens Nvidia's GPU scheduling stack", alerts[0].summary)
+        self.assertNotIn("appeared first on", alerts[0].summary)
 
-        # 2. Ten thin Hacker News / bare news matches trigger at most 8 article summary HTTP fetches.
+        # 2. Short vague TechCrunch RSS blurb (< 180 chars) fetches richer article pool so Line 2 picks concrete facts.
+        vague_tc = Candidate(
+            title="Anthropic denies that Claude is 'trained to sabotage work'",
+            url="https://techcrunch.com/2026/11/29/anthropic-denies-claude-sabotage/",
+            source="TechCrunch",
+            kind="news",
+            published_at=NOW - timedelta(minutes=4),
+            summary="Anthropic has been trying to address accusations that its Claude AI models are sabotaging user work.",
+            verified=False,
+        )
+        fetched_pool = (
+            "Anthropic has been trying to address accusations that its Claude AI models are sabotaging user work. "
+            "An independent evaluation across 295 coding test sessions found no evidence of sabotage, and Claude completed more tasks with AI context."
+        )
+        with patch("bot._sources.fetch_article_summary", return_value=fetched_pool) as mock_fetch:
+            tc_alerts = _candidate_alerts([vague_tc], self.settings, NOW)
+        mock_fetch.assert_called_once()
+        tc_body = _ntfy_body(tc_alerts[0])
+        self.assertIn("295 coding test sessions found no evidence of sabotage", tc_body)
+        self.assertNotIn("has been trying to address", tc_body)
+
+        # 3. Ten thin Hacker News / bare news matches trigger at most 8 article summary HTTP fetches.
         thin_candidates = [
             Candidate(
                 title=f"Nvidia unveils Rubin Ultra GPU variant {i}",
@@ -1353,3 +1386,256 @@ class BotTests(unittest.TestCase):
             delivered, errors = deliver([legacy_alert], llm_settings, self.notifier, NOW, False)
         self.assertEqual((delivered, errors), (1, 0))
         legacy_judge.allows.assert_called_once_with(legacy_alert)
+
+    def test_plain_english_end_to_end_social_and_github_issue_notifications(self):
+        mohan_gnews = "https://news.google.com/rss/articles/CBMiMOHANBAN"
+        legit_gnews = "https://news.google.com/rss/articles/CBMiLEGITOPUS"
+        nvidia_gnews = "https://news.google.com/rss/articles/CBMiNVIDIANEMOTRON"
+        tc_gnews = "https://news.google.com/rss/articles/CBMiTCOPENCLAW"
+
+        candidates = [
+            Candidate(
+                title="Just to make clear what happened here: the account ban...",
+                url=mohan_gnews,
+                source="X: Google & DeepMind",
+                kind="social",
+                published_at=NOW - timedelta(minutes=10),
+                entity="Alphabet / Google",
+                verified=True,
+            ),
+            Candidate(
+                title="Anthropic has added a new Opus Next ckpt in stealth testing",
+                url=legit_gnews,
+                source="X: AI Leak & Release Trackers",
+                kind="social",
+                published_at=NOW - timedelta(minutes=9),
+                entity="",
+                verified=True,
+            ),
+            Candidate(
+                title="Nemotron-Labs-VisualCreation pairs a new image model...",
+                url=nvidia_gnews,
+                source="X: Chips, Asia AI & Voices",
+                kind="social",
+                published_at=NOW - timedelta(minutes=8),
+                entity="",
+                verified=True,
+            ),
+            Candidate(
+                title="Google AI subscription support is coming to OpenClaw from December 2...",
+                url=tc_gnews,
+                source="X: AI Leak & Release Trackers",
+                kind="social",
+                published_at=NOW - timedelta(minutes=7),
+                entity="",
+                verified=True,
+            ),
+            Candidate(
+                title='Google Antigravity ACP using "custom-agent" consumes 4x quota per token',
+                url="https://github.com/google-antigravity/antigravity-cli/issues/1890",
+                source="Hacker News",
+                kind="news",
+                published_at=NOW - timedelta(minutes=6),
+                summary="Hacker News (240 points)",
+                entity="",
+                verified=False,
+            ),
+        ]
+
+        decoded_map = {
+            mohan_gnews: "https://x.com/_mohansolo/status/2127000000000000001",
+            legit_gnews: "https://x.com/legit_api/status/2127000000000000002",
+            nvidia_gnews: "https://x.com/nvidiaai/status/2127000000000000003",
+            tc_gnews: "https://x.com/testingcatalog/status/2127000000000000004",
+        }
+        enriched_map = {
+            decoded_map[mohan_gnews]: {
+                "handle": "_mohansolo",
+                "author": "Varun Mohan",
+                "text": (
+                    "Just to make clear what happened here: the account ban was related to account inactivity "
+                    "and trial activation after a long time and not Antigravity usage.\n"
+                    "Will continue to take these cases very seriously and hope the clarification clears up the narrative!"
+                ),
+                "created_at": NOW - timedelta(minutes=10),
+                "url": decoded_map[mohan_gnews],
+            },
+            decoded_map[legit_gnews]: {
+                "handle": "legit_api",
+                "author": "Legit API",
+                "text": (
+                    "Anthropic has added a new Opus Next ckpt in stealth testing\n"
+                    "unlike the previous ckpt which has a JV of 30 on xhigh, this one has double that (60) "
+                    "so it is likely to think longer they usually raise these effort levels for the final ckpts before a public release"
+                ),
+                "created_at": NOW - timedelta(minutes=9),
+                "url": decoded_map[legit_gnews],
+            },
+            decoded_map[nvidia_gnews]: {
+                "handle": "nvidiaai",
+                "author": "NVIDIA AI",
+                "text": (
+                    "Nemotron-Labs-VisualCreation pairs a new image model with an agent that uses visual tokens "
+                    "and code to create images and editable visual artifacts.\n"
+                    "Visual creation has joined the Nemotron family!"
+                ),
+                "created_at": NOW - timedelta(minutes=8),
+                "url": decoded_map[nvidia_gnews],
+            },
+            decoded_map[tc_gnews]: {
+                "handle": "testingcatalog",
+                "author": "TestingCatalog",
+                "text": (
+                    "Google AI subscription support is coming to OpenClaw from December 2, it seems.\n"
+                    "> Earlier this month, we've got some teasers, ponting to December 2 as a \"starting point\".\n"
+                    "> Besides that, we know that Google AI sub support is in the works on Hermes as well."
+                ),
+                "created_at": NOW - timedelta(minutes=7),
+                "url": decoded_map[tc_gnews],
+            },
+        }
+        gh_prose = (
+            "When running Google Antigravity via ACP with a custom-agent profile, each tool call is billed four times, "
+            "exhausting user quota 4x faster than normal CLI sessions."
+        )
+
+        with (
+            patch("bot._sources.decode_google_news_url", side_effect=lambda url, timeout=10.0: decoded_map.get(url, url), create=True),
+            patch("bot._sources.enrich_x_post", side_effect=lambda url, timeout=10.0: enriched_map.get(url), create=True),
+            patch("bot._sources.fetch_article_summary", return_value=gh_prose),
+        ):
+            alerts = _candidate_alerts(candidates, self.settings, NOW)
+
+        by_url = {alert.url: alert for alert in alerts}
+        self.assertEqual(len(by_url), 5)
+
+        mohan_body = _ntfy_body(by_url[decoded_map[mohan_gnews]])
+        self.assertEqual(
+            mohan_body,
+            "Varun Mohan: The account ban was related to account inactivity and trial activation after a long time and not Antigravity usage.",
+        )
+        self.assertNotIn("Will continue to take", mohan_body)
+        self.assertNotIn("@_mohansolo", mohan_body)
+
+        legit_body = _ntfy_body(by_url[decoded_map[legit_gnews]])
+        legit_lines = legit_body.splitlines()
+        self.assertEqual(len(legit_lines), 2)
+        self.assertEqual(legit_lines[0], "Anthropic has added a new Opus Next test checkpoint in stealth testing")
+        self.assertNotIn("@legit_api", legit_body)
+        self.assertNotIn("ckpt", legit_body.lower())
+        self.assertNotIn("xhigh", legit_body.lower())
+        self.assertIn("thinking budget of 30 on max-effort mode", legit_lines[1])
+
+        nvidia_body = _ntfy_body(by_url[decoded_map[nvidia_gnews]])
+        self.assertEqual(
+            nvidia_body,
+            "Nemotron-Labs-VisualCreation pairs a new image model with an agent that uses visual tokens "
+            "and code to create images and editable visual artifacts.",
+        )
+        self.assertNotIn("@nvidiaai", nvidia_body)
+        self.assertNotIn("joined the Nemotron family", nvidia_body)
+
+        tc_body = _ntfy_body(by_url[decoded_map[tc_gnews]])
+        tc_lines = tc_body.splitlines()
+        self.assertEqual(len(tc_lines), 2)
+        self.assertEqual(tc_lines[0], "Google AI subscription support is coming to OpenClaw from December 2, it seems.")
+        self.assertEqual(tc_lines[1], "Besides that, we know that Google AI sub support is in the works on Hermes as well.")
+        self.assertNotIn("@testingcatalog", tc_body)
+        self.assertNotIn("> ", tc_body)
+
+        gh_body = _ntfy_body(by_url["https://github.com/google-antigravity/antigravity-cli/issues/1890"])
+        gh_lines = gh_body.splitlines()
+        self.assertEqual(len(gh_lines), 2)
+        self.assertEqual(gh_lines[0], 'Google Antigravity ACP using "custom-agent" consumes 4x quota per token')
+        self.assertIn("billed four times, exhausting user quota 4x faster", gh_lines[1])
+
+    def test_social_quote_extraction_drops_raw_handles_chatter_and_promo_repeats(self):
+        mohan_url = "https://news.google.com/rss/articles/CBMiMOHANQUOTE"
+        nvidia_url = "https://news.google.com/rss/articles/CBMiNVIDIAQUOTE"
+        candidates = [
+            Candidate(
+                title="Just to make clear what happened here: the account ban...",
+                url=mohan_url,
+                source="X: Google & DeepMind",
+                kind="social",
+                published_at=NOW - timedelta(minutes=5),
+                entity="Alphabet / Google",
+                verified=True,
+            ),
+            Candidate(
+                title="Nemotron-Labs-VisualCreation pairs a new image model...",
+                url=nvidia_url,
+                source="X: Chips, Asia AI & Voices",
+                kind="social",
+                published_at=NOW - timedelta(minutes=4),
+                entity="",
+                verified=True,
+            ),
+        ]
+        decoded = {
+            mohan_url: "https://x.com/_mohansolo/status/2127000000000000011",
+            nvidia_url: "https://x.com/nvidiaai/status/2127000000000000012",
+        }
+        enriched = {
+            decoded[mohan_url]: {
+                "handle": "_mohansolo",
+                "author": "Varun Mohan",
+                "text": (
+                    "Just to make clear what happened here: the account ban was related to account inactivity "
+                    "and trial activation after a long time and not Antigravity usage.\n"
+                    "Will continue to take these cases very seriously and hope the clarification clears up the narrative!"
+                ),
+                "created_at": NOW - timedelta(minutes=5),
+                "url": decoded[mohan_url],
+                "quote_author": "itsnoahd",
+                "quote_text": (
+                    "Update on this: This account has since been unbanned and I am back in action.\n"
+                    "I did not expect so many people to see this.\n"
+                    "And as such, I want to be careful about how I handle things."
+                ),
+            },
+            decoded[nvidia_url]: {
+                "handle": "nvidiaai",
+                "author": "NVIDIA AI",
+                "text": (
+                    "Nemotron-Labs-VisualCreation pairs a new image model with an agent that uses visual tokens "
+                    "and code to create images and editable visual artifacts.\n"
+                    "Visual creation has joined the Nemotron family!"
+                ),
+                "created_at": NOW - timedelta(minutes=4),
+                "url": decoded[nvidia_url],
+                "quote_author": "Kongkong",
+                "quote_text": (
+                    "Pixel as Code.\n"
+                    "Powered entirely by Nemotron.\n"
+                    "🎨 Meet Nemotron-Labs-VisualCreation: visual tokens + programs for images, editable webpages, and more.\n"
+                    "Today we're sharing our first Nemotron image model for non-commercial research and evaluation."
+                ),
+            },
+        }
+        with (
+            patch("bot._sources.decode_google_news_url", side_effect=lambda url, timeout=10.0: decoded.get(url, url), create=True),
+            patch("bot._sources.enrich_x_post", side_effect=lambda url, timeout=10.0: enriched.get(url), create=True),
+        ):
+            alerts = _candidate_alerts(candidates, self.settings, NOW)
+
+        by_url = {alert.url: alert for alert in alerts}
+
+        mohan_body = _ntfy_body(by_url[decoded[mohan_url]])
+        mohan_lines = mohan_body.splitlines()
+        self.assertEqual(len(mohan_lines), 2)
+        self.assertNotIn("@itsnoahd", mohan_body)
+        self.assertNotIn("Update on this", mohan_body)
+        self.assertNotIn("did not expect", mohan_body.lower())
+        self.assertNotIn("And as such", mohan_body)
+        self.assertEqual(mohan_lines[1], "(Re: This account has since been unbanned and I am back in action.)")
+
+        nvidia_body = _ntfy_body(by_url[decoded[nvidia_url]])
+        nvidia_lines = nvidia_body.splitlines()
+        self.assertEqual(len(nvidia_lines), 2)
+        self.assertNotIn("@Kongkong", nvidia_body)
+        self.assertNotIn("🎨", nvidia_body)
+        self.assertEqual(
+            nvidia_lines[1],
+            "(Re: Today we're sharing our first Nemotron image model for non-commercial research and evaluation.)",
+        )

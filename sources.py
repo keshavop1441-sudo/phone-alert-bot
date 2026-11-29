@@ -887,8 +887,11 @@ ARTICLE_SUMMARY_SKIP_HOSTS = frozenset({
     "truthsocial.com",
     "news.google.com",
 })
-ARTICLE_SUMMARY_MAX_BYTES = 150_000
+ARTICLE_SUMMARY_MAX_BYTES = 300_000
+ARTICLE_SUMMARY_POOL_MAX_CHARS = 1200
+ARTICLE_SUMMARY_MAX_PARAGRAPHS = 5
 _ARTICLE_LD_TYPES = frozenset({"newsarticle", "article", "blogposting"})
+_X_MARKDOWN_QUOTE_RE = re.compile(r"^\s*(?:>\s*)+(?=[A-Za-z\"'“‘(\[])|^\s*>\s*$")
 _ARTICLE_SUMMARY_URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+")
 _ARTICLE_SUMMARY_WP_TAIL_RE = re.compile(r"(?i)\bthe\s+post\b.*?\bappeared\s+first\s+on\b.*$")
 _ARTICLE_SUMMARY_TRAILING_NOISE_RE = re.compile(
@@ -947,6 +950,96 @@ _ARTICLE_ISSUE_TEMPLATE_RE = re.compile(
     re.I,
 )
 _GITHUB_ISSUE_PATH_RE = re.compile(r"^/[^/]+/[^/]+/(?:issues|pull)/\d+(?:/|$)", re.I)
+_GITHUB_UI_CHROME_RE = re.compile(
+    r"(?:"
+    r"we\s+read\s+every\s+piece\s+of\s+feedback|"
+    r"to\s+see\s+all\s+available\s+qualifiers|"
+    r"use\s+saved\s+searches\s+to\s+filter|"
+    r"you\s+(?:signed\s+(?:in|out)|switched\s+accounts)\s+(?:with|in|on)\s+another\s+tab|"
+    r"reload\s+to\s+refresh\s+your\s+session|"
+    r"have\s+a\s+question\s+about\s+this\s+project|"
+    r"sign\s+up\s+for\s+a\s+free\s+github\s+account|"
+    r"already\s+on\s+github|"
+    r"uh\s+oh!\s+there\s+was\s+an\s+error|"
+    r"cancel\s+submit\s+feedback|"
+    r"contribute\s+to\s+\S+\s+development\s+by\s+creating\s+an\s+account\s+on\s+github"
+    r")",
+    re.I,
+)
+_GITHUB_SKIP_HEADING_RE = re.compile(
+    r"(?:"
+    r"\benvironment(?:\s+context)?\b|"
+    r"\bsystem\s+info(?:rmation)?\b|"
+    r"\b(?:cli\s+|app\s+|client\s+)?versions?\b|"
+    r"\boperating\s+system\b|"
+    r"\bsteps\s+to\s+reproduce\b|"
+    r"\b(?:to\s+)?reproduce\b|"
+    r"\breproduction(?:\s+steps)?\b|"
+    r"\bchecklist\b|"
+    r"\bprerequisites\b|"
+    r"\bscreenshots?\b|"
+    r"\b(?:relevant\s+)?logs?(?:\s*/\s*output)?\b|"
+    r"\bstack\s+trace\b|"
+    r"\bexpected\s+behaviou?r\b"
+    r")",
+    re.I,
+)
+_GITHUB_EXPLANATORY_HEADING_RE = re.compile(
+    r"(?:"
+    r"\bactual\s+behaviou?r\b|"
+    r"\bsummary\b|"
+    r"\b(?:bug\s+|issue\s+)?description\b|"
+    r"\bdescribe\s+the\s+bug\b|"
+    r"\bproblem(?:\s+statement)?\b|"
+    r"\bwhat\s+happened\b|"
+    r"\broot\s+cause\b|"
+    r"\bimpact\b|"
+    r"\boverview\b"
+    r")",
+    re.I,
+)
+_GITHUB_BOLD_SUBHEADING_RE = re.compile(r"^\*\*([^*]{2,60})\*\*:?\s*(.*)$")
+_GITHUB_HTML_TAG_NAMES = frozenset({
+    "a", "b", "blockquote", "br", "code", "details", "div", "em", "h1", "h2", "h3", "h4", "h5", "h6",
+    "hr", "i", "img", "li", "ol", "p", "pre", "span", "strong", "sub", "summary", "sup", "table",
+    "tbody", "td", "th", "thead", "tr", "ul",
+})
+_GITHUB_PLACEHOLDER_TAG_RE = re.compile(r"<([A-Za-z][A-Za-z0-9_-]{1,30})>")
+_GITHUB_INLINE_LABEL_RE = re.compile(
+    r"^(?:describe\s+the\s+bug|bug\s+description|description|summary|"
+    r"actual\s+behaviou?r|problem(?:\s+statement)?|issue(?:\s+description)?|"
+    r"details|what\s+happened|root\s+cause)\s*[:\-–—]\s*",
+    re.I,
+)
+_GITHUB_METADATA_LINE_RE = re.compile(
+    r"^(?:os|operating\s+system|shell|terminal(?:\s+emulator)?|version|cli\s+version|"
+    r"platform|node|python|commit|model|provider|arch|cpu|gpu|browser)\s*:",
+    re.I,
+)
+_GITHUB_OG_PROSE_SPLIT_RE = re.compile(
+    r"\b(?:describe\s+the\s+bug|bug\s+description|description|summary|"
+    r"actual\s+behaviou?r|what\s+happened|root\s+cause)\s*[:\-–—]\s*",
+    re.I,
+)
+_GITHUB_TRAILING_SECTION_RE = re.compile(
+    r"\b(?:steps\s+to\s+reproduce|environment\s+context|expected\s+behaviou?r|"
+    r"system\s+info(?:rmation)?|additional\s+context)\s*[:\-–—]?.*$",
+    re.I,
+)
+
+
+def _clean_x_post_text(text: str) -> str:
+    """Clean Markdown quote prefixes and normalize stray newlines/tabs in X post text."""
+    if not isinstance(text, str) or not text:
+        return ""
+    normalized = unescape(text).replace("\r\n", "\n").replace("\r", "\n")
+    cleaned_lines: list[str] = []
+    for raw_line in normalized.split("\n"):
+        line = _X_MARKDOWN_QUOTE_RE.sub("", raw_line)
+        line = re.sub(r"[ \t\f\v]+", " ", line).strip()
+        if line:
+            cleaned_lines.append(line)
+    return "\n".join(cleaned_lines)
 
 
 def enrich_x_post(url: str, timeout: float = 10.0) -> dict | None:
@@ -969,20 +1062,20 @@ def enrich_x_post(url: str, timeout: float = 10.0) -> dict | None:
         payload = _get(f"https://api.fxtwitter.com/{handle}/status/{post_id}", timeout).json()
         tweet = payload.get("tweet") if isinstance(payload, dict) else None
         if isinstance(tweet, dict):
-            text = str(tweet.get("text") or "").strip()
+            text = _clean_x_post_text(str(tweet.get("text") or ""))
             if not text and isinstance(tweet.get("raw_text"), dict):
-                text = str(tweet["raw_text"].get("text") or "").strip()
+                text = _clean_x_post_text(str(tweet["raw_text"].get("text") or ""))
             author_obj = tweet.get("author") if isinstance(tweet.get("author"), dict) else {}
             screen_name = str(author_obj.get("screen_name") or handle).strip().lstrip("@")
             author_name = str(author_obj.get("name") or screen_name).strip()
             quote_obj = tweet.get("quote") if isinstance(tweet.get("quote"), dict) else {}
             quote_author_obj = quote_obj.get("author") if isinstance(quote_obj.get("author"), dict) else {}
             quote_author = str(quote_author_obj.get("screen_name") or "").strip().lstrip("@")
-            quote_text = str(quote_obj.get("text") or "").strip()
+            quote_text = _clean_x_post_text(str(quote_obj.get("text") or ""))
             if not quote_text and isinstance(quote_obj.get("raw_text"), dict):
-                quote_text = str(quote_obj["raw_text"].get("text") or "").strip()
+                quote_text = _clean_x_post_text(str(quote_obj["raw_text"].get("text") or ""))
             article_obj = tweet.get("article") if isinstance(tweet.get("article"), dict) else {}
-            article_preview = str(article_obj.get("preview_text") or "").strip()
+            article_preview = _clean_x_post_text(str(article_obj.get("preview_text") or ""))
             if text and screen_name:
                 return {
                     "handle": screen_name.lower(),
@@ -1015,7 +1108,7 @@ def enrich_x_post(url: str, timeout: float = 10.0) -> dict | None:
                 oembed_handle = path_parts[0].lstrip("@")
         raw_html = str(oembed.get("html") or "")
         para = OEMBED_PARAGRAPH.search(raw_html)
-        text = _plain(para.group(1)) if para else _plain(raw_html)
+        text = _clean_x_post_text(_plain(para.group(1)) if para else _plain(raw_html))
         if not text:
             return None
         return {
@@ -1044,7 +1137,7 @@ def _is_article_summary_skipped_host(url: str) -> bool:
     return any(host == skip or host.endswith(f".{skip}") for skip in ARTICLE_SUMMARY_SKIP_HOSTS)
 
 
-def _clean_article_summary(text: str) -> str:
+def _clean_article_summary(text: str, *, max_len: int = ARTICLE_SUMMARY_POOL_MAX_CHARS) -> str:
     if not text:
         return ""
     cleaned = _plain(text)
@@ -1052,7 +1145,7 @@ def _clean_article_summary(text: str) -> str:
     cleaned = _ARTICLE_SUMMARY_WP_TAIL_RE.sub("", cleaned)
     cleaned = _ARTICLE_SUMMARY_TRAILING_NOISE_RE.sub("", cleaned)
     cleaned = " ".join(cleaned.split()).strip(" -–—|")
-    return cleaned[:800]
+    return cleaned[:max_len]
 
 
 def _is_github_issue_url(url: str) -> bool:
@@ -1080,8 +1173,9 @@ def _is_boilerplate_summary(text: str) -> bool:
 
 class _ArticleMetaParser(HTMLParser):
     _SKIP_CONTAINERS = frozenset({
-        "script", "style", "noscript", "nav", "header", "footer", "aside", "figcaption", "template",
+        "script", "style", "noscript", "nav", "header", "footer", "aside", "figcaption", "template", "pre",
     })
+    _HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -1089,9 +1183,13 @@ class _ArticleMetaParser(HTMLParser):
         self.meta_description = ""
         self.json_ld_blocks: list[str] = []
         self.paragraphs: list[str] = []
+        self.paragraph_entries: list[tuple[str, str]] = []
         self._skip_depth = 0
         self._in_json_ld = False
         self._json_ld_parts: list[str] = []
+        self._in_heading = False
+        self._heading_parts: list[str] = []
+        self._current_heading = ""
         self._in_paragraph = False
         self._paragraph_parts: list[str] = []
 
@@ -1118,7 +1216,10 @@ class _ArticleMetaParser(HTMLParser):
         if lower in self._SKIP_CONTAINERS:
             self._skip_depth += 1
             return
-        if lower == "p" and self._skip_depth == 0 and not self._in_paragraph and len(self.paragraphs) < 20:
+        if lower in self._HEADING_TAGS and self._skip_depth == 0:
+            self._in_heading = True
+            self._heading_parts = []
+        elif lower == "p" and self._skip_depth == 0 and not self._in_paragraph and len(self.paragraphs) < 60:
             self._in_paragraph = True
             self._paragraph_parts = []
         elif lower == "br" and self._in_paragraph:
@@ -1140,16 +1241,23 @@ class _ArticleMetaParser(HTMLParser):
             if self._skip_depth > 0:
                 self._skip_depth -= 1
             return
-        if lower == "p" and self._in_paragraph:
+        if lower in self._HEADING_TAGS and self._in_heading:
+            self._current_heading = " ".join("".join(self._heading_parts).split())
+            self._in_heading = False
+            self._heading_parts = []
+        elif lower == "p" and self._in_paragraph:
             text = " ".join("".join(self._paragraph_parts).split())
             if text:
                 self.paragraphs.append(text)
+                self.paragraph_entries.append((self._current_heading, text))
             self._in_paragraph = False
             self._paragraph_parts = []
 
     def handle_data(self, data: str) -> None:
         if self._in_json_ld:
             self._json_ld_parts.append(data)
+        elif self._in_heading and self._skip_depth == 0:
+            self._heading_parts.append(data)
         elif self._in_paragraph and self._skip_depth == 0:
             self._paragraph_parts.append(data)
 
@@ -1193,8 +1301,218 @@ def _extract_json_ld_article_description(blocks: list[str]) -> str:
     return ""
 
 
+def _summary_tokens(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]{3,}", text.casefold()))
+
+
+def _merge_summary_pool(segments: list[str], *, max_chars: int = ARTICLE_SUMMARY_POOL_MAX_CHARS) -> str:
+    selected: list[str] = []
+    for raw in segments:
+        seg = raw.strip()
+        if not seg:
+            continue
+        seg_fold = seg.casefold()
+        replaced = False
+        duplicate = False
+        seg_words = _summary_tokens(seg)
+        for idx, existing in enumerate(selected):
+            existing_fold = existing.casefold()
+            existing_core = existing_fold.rstrip(".… ")
+            if existing.endswith(("...", "…")) and len(existing_core) >= 25 and seg_fold.startswith(existing_core):
+                selected[idx] = seg
+                replaced = True
+                break
+            if seg_fold in existing_fold:
+                duplicate = True
+                break
+            if existing_fold in seg_fold:
+                selected[idx] = seg
+                replaced = True
+                break
+            existing_words = _summary_tokens(existing)
+            if seg_words and existing_words:
+                overlap = len(seg_words & existing_words) / min(len(seg_words), len(existing_words))
+                if overlap >= 0.78:
+                    if len(seg) > len(existing):
+                        selected[idx] = seg
+                        replaced = True
+                    else:
+                        duplicate = True
+                    break
+        if not replaced and not duplicate:
+            selected.append(seg)
+
+    if not selected:
+        return ""
+    pool = ""
+    for seg in selected:
+        if not pool:
+            if len(seg) <= max_chars:
+                pool = seg
+            else:
+                prefix = seg[: max_chars - 1]
+                if not seg[max_chars - 1].isspace():
+                    prefix = prefix.rpartition(" ")[0] or prefix
+                pool = prefix.rstrip(" ,;:-–—") + "…"
+            continue
+        base = pool if pool[-1] in ".!?" or pool.endswith(('."', '.”', '!"', '!”', '?"', '?”', '.)')) else f"{pool}."
+        candidate = f"{base} {seg}"
+        if len(candidate) <= max_chars:
+            pool = candidate
+        else:
+            break
+    return pool
+
+
+def _clean_github_issue_prose(raw_text: str) -> str:
+    cleaned = _clean_article_summary(_preserve_markdown_placeholders(raw_text), max_len=ARTICLE_SUMMARY_POOL_MAX_CHARS)
+    if not cleaned:
+        return ""
+    cleaned = _GITHUB_INLINE_LABEL_RE.sub("", cleaned).strip()
+    if len(cleaned) < 45:
+        return ""
+    if _GITHUB_UI_CHROME_RE.search(cleaned):
+        return ""
+    if _GITHUB_METADATA_LINE_RE.match(cleaned):
+        return ""
+    if _is_boilerplate_summary(cleaned):
+        return ""
+    if len(re.findall(r"[A-Za-z]{2,}", cleaned)) < 6:
+        return ""
+    return cleaned
+
+
+_GITHUB_EMBEDDED_BODY_HTML_RE = re.compile(r'"bodyHTML"\s*:\s*("(?:\\.|[^"\\]){40,40000}")')
+_GITHUB_EMBEDDED_BODY_MD_RE = re.compile(r'"body"\s*:\s*("(?:\\.|[^"\\]){40,40000}")')
+_GITHUB_CODE_FENCE_RE = re.compile(r"```.*?```", re.S)
+
+
+def _is_skipped_github_heading(heading: str) -> bool:
+    if not heading:
+        return False
+    if _GITHUB_EXPLANATORY_HEADING_RE.search(heading):
+        return False
+    return bool(_GITHUB_SKIP_HEADING_RE.search(heading))
+
+
+def _preserve_markdown_placeholders(text: str) -> str:
+    return _GITHUB_PLACEHOLDER_TAG_RE.sub(
+        lambda m: m.group(0) if m.group(1).lower() in _GITHUB_HTML_TAG_NAMES else m.group(1),
+        text,
+    )
+
+
+def _extract_github_markdown_prose(markdown_text: str) -> str:
+    stripped = _GITHUB_CODE_FENCE_RE.sub("\n", markdown_text.replace("\r\n", "\n").replace("\r", "\n"))
+    current_heading = ""
+    prose_segments: list[str] = []
+    for raw_block in re.split(r"\n\s*\n+", stripped):
+        lines = [line.strip() for line in raw_block.split("\n") if line.strip()]
+        if not lines:
+            continue
+        body_lines: list[str] = []
+        for line in lines:
+            heading_match = re.match(r"^#{1,6}\s+(.*)$", line)
+            if heading_match:
+                current_heading = heading_match.group(1).strip()
+                continue
+            bold_match = _GITHUB_BOLD_SUBHEADING_RE.match(line)
+            if bold_match:
+                subheading = bold_match.group(1).strip()
+                remainder = bold_match.group(2).strip()
+                if not remainder and not subheading.endswith((".", "!", "?")):
+                    current_heading = subheading
+                    continue
+                if _GITHUB_EXPLANATORY_HEADING_RE.search(subheading) or _GITHUB_SKIP_HEADING_RE.search(subheading):
+                    current_heading = subheading
+                    if not remainder:
+                        continue
+                    line = remainder
+            if _is_skipped_github_heading(current_heading):
+                continue
+            if re.match(r"^(?:[-*+]|\d+\.)\s+\[[ xX]\]", line):
+                continue
+            if _GITHUB_METADATA_LINE_RE.match(re.sub(r"^[-*+]\s+", "", line)):
+                continue
+            body_lines.append(re.sub(r"^[-*+]\s+", "", line))
+        if not body_lines:
+            continue
+        cleaned_md = _preserve_markdown_placeholders(_clean_markdown(" ".join(body_lines)))
+        cleaned = _clean_github_issue_prose(cleaned_md)
+        if cleaned:
+            prose_segments.append(cleaned)
+            if len(prose_segments) >= ARTICLE_SUMMARY_MAX_PARAGRAPHS:
+                break
+    return _merge_summary_pool(prose_segments, max_chars=ARTICLE_SUMMARY_POOL_MAX_CHARS)
+
+
+def _extract_github_issue_summary(parser: _ArticleMetaParser, html: str = "") -> str:
+    prose_segments: list[str] = []
+    active_heading = ""
+    last_tag_heading = ""
+    for heading, paragraph in parser.paragraph_entries:
+        if heading != last_tag_heading:
+            active_heading = heading
+            last_tag_heading = heading
+        stripped_para = paragraph.strip()
+        if len(stripped_para) <= 60 and not stripped_para.endswith((".", "!", "?")):
+            label = stripped_para.rstrip(":").strip()
+            if _GITHUB_EXPLANATORY_HEADING_RE.fullmatch(label) or _GITHUB_SKIP_HEADING_RE.search(label):
+                active_heading = label
+                continue
+        if _is_skipped_github_heading(active_heading):
+            continue
+        cleaned = _clean_github_issue_prose(paragraph)
+        if not cleaned:
+            continue
+        prose_segments.append(cleaned)
+        if len(prose_segments) >= ARTICLE_SUMMARY_MAX_PARAGRAPHS:
+            break
+    if prose_segments:
+        return _merge_summary_pool(prose_segments, max_chars=ARTICLE_SUMMARY_POOL_MAX_CHARS)
+
+    if html:
+        for html_match in _GITHUB_EMBEDDED_BODY_HTML_RE.finditer(html):
+            try:
+                body_html = json.loads(html_match.group(1))
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(body_html, str) or "<" not in body_html:
+                continue
+            sub_parser = _ArticleMetaParser()
+            sub_parser.feed(body_html)
+            sub_parser.close()
+            extracted = _extract_github_issue_summary(sub_parser)
+            if extracted:
+                return extracted
+        for md_match in _GITHUB_EMBEDDED_BODY_MD_RE.finditer(html):
+            try:
+                body_md = json.loads(md_match.group(1))
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(body_md, str):
+                continue
+            extracted = _extract_github_markdown_prose(body_md)
+            if extracted:
+                return extracted
+
+    for raw_meta in (parser.og_description, parser.meta_description):
+        if not raw_meta:
+            continue
+        split_match = _GITHUB_OG_PROSE_SPLIT_RE.search(raw_meta)
+        if split_match:
+            tail = _GITHUB_TRAILING_SECTION_RE.sub("", raw_meta[split_match.end():]).strip()
+            cleaned = _clean_github_issue_prose(tail)
+            if cleaned:
+                return cleaned
+        cleaned_direct = _clean_github_issue_prose(raw_meta)
+        if cleaned_direct:
+            return cleaned_direct
+    return ""
+
+
 def fetch_article_summary(url: str, timeout: float = 4.0) -> str:
-    """Fetch a lightweight explanatory snippet from an open article HTML page."""
+    """Fetch a clean multi-paragraph explanatory pool from an open article or GitHub issue HTML page."""
     if _is_article_summary_skipped_host(url):
         return ""
     response = None
@@ -1252,18 +1570,30 @@ def fetch_article_summary(url: str, timeout: float = 4.0) -> str:
         parser.feed(html)
         parser.close()
         final_url = response.url if response is not None and response.url else url
-        if not _is_github_issue_url(url) and not _is_github_issue_url(final_url):
-            for raw_meta in (parser.og_description, parser.meta_description):
-                cleaned = _clean_article_summary(raw_meta)
-                if len(cleaned) >= 45 and not _is_boilerplate_summary(cleaned):
-                    return cleaned
-        ld_description = _extract_json_ld_article_description(parser.json_ld_blocks)
-        if ld_description:
-            return ld_description
+        if _is_github_issue_url(url) or _is_github_issue_url(final_url):
+            return _extract_github_issue_summary(parser, html)
+
+        segments: list[str] = []
+        meta_lead = ""
+        for raw_meta in (parser.og_description, parser.meta_description):
+            cleaned = _clean_article_summary(raw_meta)
+            if len(cleaned) >= 45 and not _is_boilerplate_summary(cleaned):
+                meta_lead = cleaned
+                break
+        if not meta_lead:
+            meta_lead = _extract_json_ld_article_description(parser.json_ld_blocks)
+        if meta_lead:
+            segments.append(meta_lead)
+
+        para_count = 0
         for paragraph in parser.paragraphs:
             cleaned = _clean_article_summary(paragraph)
             if len(cleaned) >= 50 and not _is_boilerplate_summary(cleaned):
-                return cleaned
+                segments.append(cleaned)
+                para_count += 1
+                if para_count >= ARTICLE_SUMMARY_MAX_PARAGRAPHS:
+                    break
+        return _merge_summary_pool(segments, max_chars=ARTICLE_SUMMARY_POOL_MAX_CHARS)
     except Exception:
         return ""
     return ""

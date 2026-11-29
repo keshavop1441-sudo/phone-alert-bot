@@ -11,10 +11,12 @@ from requests import Response
 
 from config import (
     AI_TRACKER_ACCOUNTS,
+    BRAND_SOCIAL_ACCOUNTS,
     DEFAULT_ENABLED_ENTITIES,
     ENTITIES,
     ENTITY_INPUT_ALIASES,
     SOCIAL_ACCOUNTS,
+    SPEAKER_LABELS,
     ConfigurationError,
     Settings,
 )
@@ -924,15 +926,23 @@ class SourceTests(unittest.TestCase):
             "A third-party safety audit on DeepSeek V4 Pro flagged autonomous replication risks prior to launch.",
         )
 
-        # 4. Enforces 150,000-byte read cap (including chunked streaming) and fails safely to "" on network/HTTP errors.
-        huge_prefix = "<html><body>" + ("x" * 160_000) + "<p>Past cap paragraph that should never be read at all.</p></body></html>"
+        # 4. Enforces 300,000-byte read cap (allowing large 240KB articles like TechCrunch while stopping past 300KB).
+        mid_240k = (
+            "<html><body>" + ("x" * 235_000)
+            + "<p>An independent study across 295 test sessions found no evidence of Claude sabotaging AI coding tasks.</p>"
+            + "</body></html>"
+        )
+        with patch.object(session, "get", return_value=response(mid_240k, "https://techcrunch.example/story", "text/html")):
+            self.assertIn("295 test sessions", fetch_article_summary("https://techcrunch.example/story"))
+
+        huge_prefix = "<html><body>" + ("x" * 310_000) + "<p>Past cap paragraph that should never be read at all.</p></body></html>"
         with patch.object(session, "get", return_value=response(huge_prefix, "https://opennews.example/huge", "text/html")):
             self.assertEqual(fetch_article_summary("https://opennews.example/huge"), "")
 
         streamed_chunks = [
             b'<html><head><meta property="og:description" content="Streamed article summary explaining Gemini 4 Pro reasoning upgrades across enterprise clouds."></head><body>',
-            b"a" * 100_000,
-            b"b" * 100_000,
+            b"a" * 200_000,
+            b"b" * 200_000,
         ]
         stream_resp = Response()
         stream_resp.status_code = 200
@@ -1178,6 +1188,143 @@ class SourceTests(unittest.TestCase):
         session_get.assert_called_once()
         self.assertFalse(session_get.call_args.kwargs["allow_redirects"])
         self.assertEqual(session_get.call_args.kwargs["timeout"], 5.0)
+
+    def test_speaker_labels_and_brand_social_accounts_partition_social_accounts(self):
+        self.assertEqual(set(SPEAKER_LABELS) & set(BRAND_SOCIAL_ACCOUNTS), set())
+        self.assertEqual(set(SPEAKER_LABELS) | set(BRAND_SOCIAL_ACCOUNTS), set(SOCIAL_ACCOUNTS))
+        self.assertEqual(SPEAKER_LABELS["_mohansolo"], "Varun Mohan")
+        self.assertEqual(SPEAKER_LABELS["thsottiaux"], "Tibo (OpenAI)")
+        self.assertEqual(SPEAKER_LABELS["bcherny"], "Boris Cherny")
+        self.assertEqual(SPEAKER_LABELS["officiallogank"], "Logan Kilpatrick")
+        self.assertIn("nvidiaai", BRAND_SOCIAL_ACCOUNTS)
+        self.assertIn("openai", BRAND_SOCIAL_ACCOUNTS)
+        self.assertIn("anthropicai", BRAND_SOCIAL_ACCOUNTS)
+
+    def test_enrich_x_post_cleans_markdown_quote_prefixes_and_stray_tabs(self):
+        fx_payload = {
+            "tweet": {
+                "id": "2126600000000000100",
+                "text": (
+                    "Google AI subscription support is coming to OpenClaw from December 2, it seems.\r\n\r\n"
+                    "> Earlier this month, we've got some teasers, pointing to December 2 as a \"starting point\".\n"
+                    ">\tBesides that,\twe know that Google AI sub support is in the works on Hermes as well."
+                ),
+                "created_at": "Sun Nov 29 14:00:00 +0000 2026",
+                "author": {"screen_name": "testingcatalog", "name": "TestingCatalog"},
+                "quote": {
+                    "author": {"screen_name": "hermes_dev"},
+                    "text": "&gt; Native\tGoogle AI subscription billing lands next week.",
+                },
+            }
+        }
+        with patch("sources._get", return_value=json_response(fx_payload)):
+            info = enrich_x_post("https://x.com/testingcatalog/status/2126600000000000100", timeout=5.0)
+        self.assertIsNotNone(info)
+        self.assertNotIn("> ", info["text"])
+        self.assertNotIn("\t", info["text"])
+        self.assertNotIn("\r", info["text"])
+        self.assertEqual(
+            info["text"].splitlines(),
+            [
+                "Google AI subscription support is coming to OpenClaw from December 2, it seems.",
+                "Earlier this month, we've got some teasers, pointing to December 2 as a \"starting point\".",
+                "Besides that, we know that Google AI sub support is in the works on Hermes as well.",
+            ],
+        )
+        self.assertEqual(info["quote_text"], "Native Google AI subscription billing lands next week.")
+
+    def test_fetch_article_summary_collects_multi_paragraph_pool_and_github_issue_prose(self):
+        import sources as src
+
+        session = src._session()
+
+        # 1. Multi-paragraph open article returns a richer clean pool (og + clean <p> paragraphs, <= 900c).
+        multi_para_html = (
+            "<html><head>"
+            '<meta property="og:description" content="A major developer quota change is rolling out across Gemini API tiers this week.">'
+            "</head><body>"
+            "<p>By Staff Reporter</p>"
+            "<p>Stay tuned for our upcoming developer livestream next month with more announcements.</p>"
+            "<p>Google doubled the free daily request allowance from 1,000 to 2,000 requests after developers hit rate limits during peak workloads.</p>"
+            "<p>The higher ceiling applies automatically to existing API keys without requiring paid billing activation.</p>"
+            "</body></html>"
+        )
+        with patch.object(session, "get", return_value=response(multi_para_html, "https://openblog.example/gemini-quota", "text/html")):
+            pool = fetch_article_summary("https://openblog.example/gemini-quota")
+        self.assertLessEqual(len(pool), 1200)
+        self.assertNotIn("By Staff Reporter", pool)
+        self.assertIn("doubled the free daily request allowance from 1,000 to 2,000 requests", pool)
+        self.assertIn("existing API keys without requiring paid billing activation", pool)
+
+        # 2. GitHub issue HTML with template headers + real bug prose underneath extracts the real prose!
+        gh_url = "https://github.com/google-antigravity/antigravity-cli/issues/1890"
+        gh_prose_html = (
+            "<html><head>"
+            '<meta property="og:description" content="Antigravity CLI Version 1.5.17 Environment Context OS: Linux x86_64 Shell: bash">'
+            "</head><body>"
+            "<p>We read every piece of feedback, and take your input very seriously.</p>"
+            "<h2>Environment Context</h2>"
+            "<p>OS: Linux x86_64 (Fedora 45)<br>Shell: bash<br>CLI Version: 1.5.17</p>"
+            "<h2>Steps to Reproduce</h2>"
+            "<p>Run agy acp with custom-agent enabled in headless stdio mode.</p>"
+            "<h2>Describe the bug</h2>"
+            "<p>When running Google Antigravity via ACP with a custom-agent profile, each tool call is billed four times, exhausting user quota 4x faster than normal CLI sessions.</p>"
+            "</body></html>"
+        )
+        with patch.object(session, "get", return_value=response(gh_prose_html, gh_url, "text/html; charset=utf-8")):
+            gh_summary = fetch_article_summary(gh_url)
+        self.assertNotIn("Environment Context", gh_summary)
+        self.assertNotIn("Fedora 45", gh_summary)
+        self.assertNotIn("We read every piece of feedback", gh_summary)
+        self.assertIn("each tool call is billed four times, exhausting user quota 4x faster", gh_summary)
+
+        # 3. GitHub React SSR embedded JSON markdown body also extracts clean prose under template headings.
+        gh_react_md = (
+            "## Environment Context\n"
+            "OS: Linux x86_64\n"
+            "Shell: bash\n\n"
+            "## Actual Behavior\n"
+            "The ACP custom-agent adapter counts cached prompt tokens four times per request, draining daily token limits 4x faster than expected.\n\n"
+            "## Steps to Reproduce\n"
+            "```bash\nagy acp --custom-agent test\n```"
+        )
+        gh_react_html = (
+            "<html><head>"
+            '<meta property="og:description" content="Environment Context OS: Linux x86_64 Shell: bash">'
+            "</head><body>"
+            f'<script type="application/json">{json.dumps({"payload": {"issue": {"body": gh_react_md}}})}</script>'
+            "</body></html>"
+        )
+        with patch.object(session, "get", return_value=response(gh_react_html, gh_url, "text/html; charset=utf-8")):
+            gh_react_summary = fetch_article_summary(gh_url)
+        self.assertNotIn("Environment Context", gh_react_summary)
+        self.assertIn("counts cached prompt tokens four times per request, draining daily token limits 4x faster", gh_react_summary)
+
+        # 4. Bold **Summary** under "### Steps to Reproduce" AND "### Actual Behavior / Error Screenshots" both extract cleanly.
+        gh_issue_1890_md = (
+            "### Environment Context\n"
+            "OS: Linux x86_64 (Fedora 45)\n"
+            "Shell: bash\n\n"
+            "### Steps to Reproduce\n\n"
+            "**Summary**\n\n"
+            "Starting in agy 1.5.17, running `agy acp --agent <custom-agent>` consumes exactly 4.00× "
+            "Gemini weekly and 5-hour quota per token compared to default sessions.\n\n"
+            "### Actual Behavior / Error Screenshots\n\n"
+            "The ACP custom-agent bridge bills cached input tokens four times per turn even on short prompts.\n"
+        )
+        gh_issue_1890_html = (
+            "<html><head>"
+            '<meta property="og:description" content="Antigravity CLI Version 1.5.17 Environment Context OS: Linux x86_64 Shell: bash">'
+            "</head><body>"
+            f'<script type="application/json">{json.dumps({"payload": {"issue": {"body": gh_issue_1890_md}}})}</script>'
+            "</body></html>"
+        )
+        with patch.object(session, "get", return_value=response(gh_issue_1890_html, gh_url, "text/html; charset=utf-8")):
+            gh_1890_summary = fetch_article_summary(gh_url)
+        self.assertNotIn("Fedora 45", gh_1890_summary)
+        self.assertIn("consumes exactly 4.00× Gemini weekly and 5-hour quota per token", gh_1890_summary)
+        self.assertIn("custom-agent", gh_1890_summary)
+        self.assertIn("bills cached input tokens four times per turn", gh_1890_summary)
 
 
 if __name__ == "__main__":

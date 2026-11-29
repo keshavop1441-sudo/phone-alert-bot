@@ -14,10 +14,25 @@ from urllib.parse import urlsplit
 import requests
 
 import config as _config
-from config import ConfigurationError, MAJOR_NEWS_MAX_AGE_MINUTES, SOCIAL_ACCOUNTS, Settings
+from config import (
+    BRAND_SOCIAL_ACCOUNTS,
+    ConfigurationError,
+    MAJOR_NEWS_MAX_AGE_MINUTES,
+    SOCIAL_ACCOUNTS,
+    SPEAKER_LABELS,
+    Settings,
+)
 from filters import ImportanceFilter, _clean_url, _digest, classify
 from models import Alert, Candidate, EarningsEvent
-from notifier import DeliveryDeferred, DeliveryError, Notifier, _ntfy_body, _ntfy_title
+from notifier import (
+    DeliveryDeferred,
+    DeliveryError,
+    Notifier,
+    _ntfy_body,
+    _ntfy_title,
+    _plain_english,
+    _select_best_detail,
+)
 import sources as _sources
 from sources import get_sources
 from state import AlertState, SIMILAR_MIN_SHARED, tokens_similar
@@ -277,7 +292,14 @@ MAX_ENRICH_DECODES_PER_RUN = 15
 MAX_SOCIAL_DECODES_PER_RUN = 10
 MAX_MATCHED_DECODES_PER_RUN = 10
 MAX_ARTICLE_SUMMARY_FETCHES_PER_RUN = 8
-_SPEAKER_PREFIX_RE = re.compile(r"^@[A-Za-z0-9_]{1,15}:\s*")
+_SPEAKER_PREFIX_RE = re.compile(
+    r"^(?:@[A-Za-z0-9_]{1,15}|(?:"
+    + "|".join(re.escape(label) for label in sorted(set(SPEAKER_LABELS.values()), key=len, reverse=True))
+    + r")(?:\s*\([^)]{1,30}\))?):\s*",
+    re.I,
+)
+_DETAIL_MD_LINE_QUOTE_RE = re.compile(r"(?m)^\s*(?:>\s*)+(?=[A-Za-z\"'“‘(\[])|^\s*>\s*$")
+_DETAIL_MD_INLINE_QUOTE_RE = re.compile(r'(?<=[.!?:"”’)\]])\s+(?:>\s*)+(?=[A-Za-z"\'“‘(\[])')
 _DETAIL_URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+")
 _DETAIL_HN_PREFIX_RE = re.compile(r"(?i)^hacker\s+news(?:\s*\(\d+\s+points?\))?\.?\s*")
 _DETAIL_WP_TAIL_RE = re.compile(r"(?i)\bthe\s+post\b.*?\bappeared\s+first\s+on\b.*$")
@@ -503,10 +525,14 @@ def _enrich_x_post(url: str, timeout: float = 10.0) -> dict | None:
 def _clean_detail_text(text: str) -> str:
     if not isinstance(text, str) or not text:
         return ""
-    cleaned = _DETAIL_URL_RE.sub("", text)
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _DETAIL_MD_LINE_QUOTE_RE.sub("", cleaned)
+    cleaned = _DETAIL_URL_RE.sub("", cleaned)
     cleaned = _DETAIL_WP_TAIL_RE.sub("", cleaned)
     cleaned = _DETAIL_HN_PREFIX_RE.sub("", cleaned)
     cleaned = _DETAIL_TRAILING_NOISE_RE.sub("", cleaned)
+    cleaned = " ".join(cleaned.split())
+    cleaned = _DETAIL_MD_INLINE_QUOTE_RE.sub(" ", cleaned)
     return " ".join(cleaned.split()).strip(" -–—|")
 
 
@@ -531,13 +557,22 @@ def _split_detail_sentences(text: str) -> list[str]:
         if not cleaned:
             continue
         start = 0
-        for match in re.finditer(r"[.!?](?=\s|$)", cleaned):
+        for match in re.finditer(r'[.!?]["”’\')]*(?=\s|$)', cleaned):
             end = match.end()
+            segment = cleaned[start:end]
+            depth = 0
+            for ch in segment:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")" and depth > 0:
+                    depth -= 1
+            if depth > 0:
+                continue
             if end < len(cleaned):
-                last_token = cleaned[start:end].rsplit(None, 1)[-1].lstrip("\"'([“‘").casefold()
+                last_token = segment.rsplit(None, 1)[-1].lstrip("\"'([“‘").rstrip("\"'”’)]").casefold()
                 if last_token in _SENTENCE_ABBREVIATIONS or re.fullmatch(r"[a-z]\.", last_token):
                     continue
-            piece = cleaned[start:end].strip()
+            piece = segment.strip()
             if piece:
                 sentences.append(piece)
             start = end
@@ -590,11 +625,18 @@ def _format_x_speaker_title(alert: Alert, candidate: Candidate) -> Alert:
         extracted = _extract_x_status(alert.url)
         if extracted:
             handle = extracted[0]
-    if not handle or handle.lower() == "realdonaldtrump":
-        return alert
-    if alert.title.casefold().startswith(f"@{handle.casefold()}:"):
-        return alert
-    return replace(alert, title=f"@{handle}: {alert.title}")
+    clean_title = re.sub(r"^@[A-Za-z0-9_]{1,15}:\s*", "", alert.title).strip()
+    if not handle:
+        return replace(alert, title=clean_title) if clean_title != alert.title else alert
+    handle_key = handle.casefold()
+    if handle_key in BRAND_SOCIAL_ACCOUNTS or handle_key in _ai_tracker_accounts():
+        return replace(alert, title=clean_title) if clean_title != alert.title else alert
+    speaker_label = SPEAKER_LABELS.get(handle_key)
+    if speaker_label:
+        if clean_title.casefold().startswith(speaker_label.casefold()):
+            return replace(alert, title=clean_title) if clean_title != alert.title else alert
+        return replace(alert, title=f"{speaker_label}: {clean_title}")
+    return replace(alert, title=clean_title) if clean_title != alert.title else alert
 
 
 def _apply_social_alert_details(alert: Alert, candidate: Candidate, enriched: dict | None) -> Alert:
@@ -603,19 +645,19 @@ def _apply_social_alert_details(alert: Alert, candidate: Candidate, enriched: di
         raw_full = candidate.summary.strip()
     sentences = _split_detail_sentences(raw_full)
     quote_author = str((enriched or {}).get("quote_author") or "").strip().lstrip("@")
-    quote_text = _clean_detail_text(str((enriched or {}).get("quote_text") or ""))
+    raw_quote_text = str((enriched or {}).get("quote_text") or "").strip()
     article_preview = _clean_detail_text(str((enriched or {}).get("article_preview") or ""))
 
     base_title = _SPEAKER_PREFIX_RE.sub("", alert.title).strip()
     headline = base_title
-    detail = ""
+    raw_detail = ""
 
     if alert.category == "AI ACCESS":
         extra_sentences = [
             s for s in sentences
             if len(s) >= 20 and _detail_word_overlap(base_title, s) < 0.70
         ]
-        detail = " ".join(extra_sentences[:2])
+        raw_detail = "\n".join(extra_sentences[:6])
     elif len(sentences) >= 2:
         lead_sentence = sentences[0]
         rest_sentences = sentences[1:]
@@ -630,22 +672,30 @@ def _apply_social_alert_details(alert: Alert, candidate: Candidate, enriched: di
             or _detail_word_overlap(lead_sentence, base_title) >= 0.70
         ):
             headline = lead_sentence
-            detail = " ".join(rest_sentences[:2])
+            raw_detail = "\n".join(rest_sentences[:6])
         else:
             extra_sentences = [
                 s for s in sentences
                 if len(s) >= 20 and _detail_word_overlap(base_title, s) < 0.70
             ]
-            detail = " ".join(extra_sentences[:2])
+            raw_detail = "\n".join(extra_sentences[:6])
 
-    if not detail and article_preview and _detail_word_overlap(headline, article_preview) < 0.70:
-        detail = article_preview
+    headline = _plain_english(headline) or base_title
 
-    if quote_text and len(quote_text) >= 15:
-        quote_snippet = _trim_snippet(quote_text, 140)
-        quote_note = f"(Re @{quote_author}: {quote_snippet})" if quote_author else f"(Re: {quote_snippet})"
-        detail = f"{detail} {quote_note}".strip() if detail else quote_note
+    if not raw_detail and article_preview and _detail_word_overlap(headline, article_preview) < 0.70:
+        raw_detail = article_preview
 
+    if raw_quote_text:
+        selected_quote = _select_best_detail(headline, raw_quote_text, max_chars=180)
+        if selected_quote:
+            quote_label = SPEAKER_LABELS.get(quote_author.casefold()) if quote_author else ""
+            if quote_label:
+                quote_note = f"(Re {quote_label}: {selected_quote})"
+            else:
+                quote_note = f"(Re: {selected_quote})"
+            raw_detail = f"{raw_detail}\n{quote_note}".strip() if raw_detail else quote_note
+
+    detail = _select_best_detail(headline, raw_detail, max_chars=500) if raw_detail else ""
     updated = replace(alert, title=headline or alert.title, summary=detail)
     return _format_x_speaker_title(updated, candidate)
 
@@ -825,17 +875,22 @@ def _resolve_and_enrich_social_and_links(
             summary = _clean_detail_text(alert.summary or current.summary)
             if current.kind == "status" and summary.casefold() in {"major", "critical"}:
                 summary = ""
+            summary_is_redundant = bool(summary) and _detail_word_overlap(alert.title, summary) >= 0.70
             if (
                 current.kind == "news"
-                and len(summary) < 40
+                and (len(summary) < 180 or summary_is_redundant)
                 and article_fetches_used < MAX_ARTICLE_SUMMARY_FETCHES_PER_RUN
                 and not _is_google_news_article_url(alert.url)
                 and not (callable(skip_host_check) and skip_host_check(alert.url))
             ):
                 article_fetches_used += 1
                 fetched = _fetch_article_summary(alert.url, timeout=min(timeout, 4.0))
-                if len(fetched) > len(summary):
-                    summary = fetched
+                if fetched:
+                    if summary_is_redundant or not summary or summary.casefold() in fetched.casefold():
+                        summary = fetched
+                    elif fetched.casefold() not in summary.casefold():
+                        base = summary if summary[-1] in ".!?…" else f"{summary}."
+                        summary = f"{base} {fetched}"
             if summary != alert.summary:
                 alert = replace(alert, summary=summary)
 

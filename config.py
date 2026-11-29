@@ -156,6 +156,50 @@ AI_TRACKER_ACCOUNTS = frozenset({
     "kimmonismus",
 })
 
+SPEAKER_LABELS: dict[str, str] = {
+    "officiallogank": "Logan Kilpatrick",
+    "_mohansolo": "Varun Mohan",
+    "demishassabis": "Demis Hassabis",
+    "jeffdean": "Jeff Dean",
+    "joshwoodward": "Josh Woodward",
+    "tulseedoshi": "Tulsee Doshi",
+    "barret_zoph": "Barret Zoph",
+    "sama": "Sam Altman",
+    "gdb": "Greg Brockman",
+    "thsottiaux": "Tibo (OpenAI)",
+    "markchen90": "Mark Chen",
+    "_catwu": "Cat Wu",
+    "trq212": "Thariq Shihipar",
+    "miramurati": "Mira Murati",
+    "johnschulman2": "John Schulman",
+    "bcherny": "Boris Cherny",
+    "alexalbert__": "Alex Albert",
+    "mikeyk": "Mike Krieger",
+    "jimcramer": "Jim Cramer",
+    "michaeljburry": "Michael Burry",
+    "realdonaldtrump": "Donald Trump",
+}
+
+BRAND_SOCIAL_ACCOUNTS: frozenset[str] = frozenset({
+    "googledeepmind",
+    "googleaistudio",
+    "geminiapp",
+    "openai",
+    "openaidevs",
+    "thinkymachines",
+    "anthropicai",
+    "claudeai",
+    "nvidia",
+    "nvidiaai",
+    "deepseek_ai",
+    "alibaba_qwen",
+    "kimi_moonshot",
+    "zai_org",
+    "aiatmeta",
+    "microsoft",
+    "msftresearch",
+})
+
 
 class ConfigurationError(ValueError):
     pass
