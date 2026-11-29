@@ -24,7 +24,8 @@ if TYPE_CHECKING:
 
 
 LOG = logging.getLogger("phone-alerts")
-NTFY_BODY_MAX_CHARS = 160
+NTFY_HEADLINE_MAX_CHARS = 180
+NTFY_BODY_MAX_CHARS = 360
 NTFY_SH_DAILY_LIMIT = 250
 
 
@@ -114,15 +115,180 @@ def _ntfy_title(alert: Alert) -> str:
     return _one_line(f"{alert.entity} · {alert.category}", 180)
 
 
-def _ntfy_body(alert: Alert) -> str:
-    cleaned = re.sub(r"(?i)\b(?:https?://|www\.)\S+", "", alert.title)
-    line = " ".join(cleaned.split()) or f"{alert.entity} {alert.category} update"
-    if len(line) <= NTFY_BODY_MAX_CHARS:
-        return line
-    prefix = line[:NTFY_BODY_MAX_CHARS - 1]
-    if not line[NTFY_BODY_MAX_CHARS - 1].isspace():
+_NTFY_URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+")
+_NTFY_SPEAKER_PREFIX_RE = re.compile(r"^@[A-Za-z0-9_]{1,15}:\s*")
+_NTFY_HN_PREFIX_RE = re.compile(r"(?i)^hacker\s+news(?:\s*\(\d+\s+points?\))?\.?\s*")
+_NTFY_WP_TAIL_RE = re.compile(r"(?i)\bthe\s+post\b.*?\bappeared\s+first\s+on\b.*$")
+_NTFY_TRAILING_NOISE_RE = re.compile(
+    r"(?i)(?:\s*(?:\[\.{3}\]|\[…\]|\b(?:read\s+more|continue\s+reading|more)\s*(?:\.{3}|…)))+\s*$"
+)
+_NTFY_ABBREVIATIONS = frozenset({
+    "u.s.", "u.k.", "u.n.", "e.u.", "mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.",
+    "inc.", "corp.", "ltd.", "co.", "vs.", "no.", "st.", "jan.", "feb.", "mar.", "apr.",
+    "jun.", "jul.", "aug.", "sep.", "sept.", "oct.", "nov.", "dec.", "etc.", "e.g.", "i.e.",
+    "approx.", "fig.", "al.",
+})
+_NTFY_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "into", "over", "under",
+    "after", "before", "about", "amid", "says", "said", "will", "would", "could",
+    "should", "has", "have", "had", "was", "were", "are", "been", "being", "its",
+    "their", "his", "her", "our", "your", "they", "them", "who", "what", "when",
+    "where", "why", "how", "more", "most", "new", "now", "out", "off", "all",
+    "but", "not", "can", "may", "than", "then", "also", "just", "only", "still",
+    "here", "there", "some", "any", "each", "both", "few", "via", "per",
+})
+
+
+def _clean_ntfy_headline(value: str) -> str:
+    cleaned = _NTFY_URL_RE.sub("", value or "")
+    cleaned = _NTFY_TRAILING_NOISE_RE.sub("", cleaned)
+    return " ".join(cleaned.split())
+
+
+def _clean_ntfy_summary(value: str) -> str:
+    cleaned = _NTFY_URL_RE.sub("", value or "")
+    cleaned = _NTFY_WP_TAIL_RE.sub("", cleaned)
+    cleaned = _NTFY_HN_PREFIX_RE.sub("", cleaned)
+    cleaned = _NTFY_TRAILING_NOISE_RE.sub("", cleaned)
+    return " ".join(cleaned.split()).strip(" -–—|")
+
+
+def _split_sentences(text: str) -> list[str]:
+    normalized = " ".join((text or "").split())
+    if not normalized:
+        return []
+    sentences: list[str] = []
+    start = 0
+    for match in re.finditer(r"[.!?](?=\s|$)", normalized):
+        end = match.end()
+        segment = normalized[start:end]
+        depth = 0
+        for ch in segment:
+            if ch == "(":
+                depth += 1
+            elif ch == ")" and depth > 0:
+                depth -= 1
+        if depth > 0:
+            continue
+        if end < len(normalized):
+            last_token = segment.rsplit(None, 1)[-1].lstrip("\"'([“‘").casefold()
+            if last_token in _NTFY_ABBREVIATIONS or re.fullmatch(r"[a-z]\.", last_token):
+                continue
+        piece = segment.strip()
+        if piece:
+            sentences.append(piece)
+        start = end
+        while start < len(normalized) and normalized[start].isspace():
+            start += 1
+    tail = normalized[start:].strip()
+    if tail:
+        sentences.append(tail)
+    return sentences
+
+
+def _trim_at_boundary(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return text[:limit]
+    sentences = _split_sentences(text)
+    if sentences:
+        accumulated = ""
+        for sentence in sentences:
+            candidate = f"{accumulated} {sentence}".strip() if accumulated else sentence
+            if len(candidate) <= limit:
+                accumulated = candidate
+            else:
+                break
+        if accumulated and len(accumulated) >= min(45, limit // 2):
+            return accumulated
+    prefix = text[: limit - 1]
+    if not text[limit - 1].isspace():
         prefix = prefix.rpartition(" ")[0] or prefix
-    return prefix.rstrip(" ,;:-") + "…"
+    prefix = prefix.rstrip(" ,;:-–—")
+    open_parens = prefix.count("(") - prefix.count(")")
+    if open_parens > 0:
+        last_open = prefix.rfind("(")
+        if last_open != -1:
+            after_open = prefix[last_open + 1 :].strip()
+            before_open = prefix[:last_open].rstrip(" ,;:-–—")
+            if len(after_open) < 15 and before_open:
+                if before_open[-1] in ".!?":
+                    return before_open
+                return before_open[: limit - 1].rstrip(" ,;:-–—") + "…"
+            # Close the open parenthetical cleanly within limit ("…)").
+            max_content = max(1, limit - 2)
+            if len(prefix) > max_content:
+                trimmed = text[:max_content]
+                if not text[max_content].isspace():
+                    trimmed = trimmed.rpartition(" ")[0] or trimmed
+                prefix = trimmed.rstrip(" ,;:-–—")
+            return (prefix + "…)") if prefix.count("(") > prefix.count(")") else (prefix + "…")
+    return prefix + "…"
+
+
+def _ntfy_content_words(text: str) -> set[str]:
+    stripped = _NTFY_SPEAKER_PREFIX_RE.sub("", text or "").casefold()
+    words: set[str] = set()
+    for token in re.findall(r"[a-z0-9]{3,}", stripped):
+        if token in _NTFY_STOPWORDS:
+            continue
+        if len(token) > 4 and token.endswith("s") and not token.endswith(("ss", "us", "is")):
+            token = token[:-1]
+        if token not in _NTFY_STOPWORDS:
+            words.add(token)
+    return words
+
+
+def _detail_overlap(headline_words: set[str], detail: str) -> float:
+    detail_words = _ntfy_content_words(detail)
+    if not detail_words:
+        return 1.0
+    if not headline_words:
+        return 0.0
+    return len(headline_words & detail_words) / len(detail_words)
+
+
+def _strip_repeated_headline_prefix(headline: str, detail: str) -> str:
+    base_headline = _NTFY_SPEAKER_PREFIX_RE.sub("", headline).strip().rstrip(".…!?:;—–- ")
+    if not base_headline:
+        return detail
+    if detail.casefold().startswith(base_headline.casefold()):
+        remainder = detail[len(base_headline):].lstrip(" .,:;—–-!?")
+        return remainder
+    return detail
+
+
+def _ntfy_body(alert: Alert) -> str:
+    headline = _clean_ntfy_headline(alert.title) or f"{alert.entity} {alert.category} update"
+    headline = _trim_at_boundary(headline, NTFY_HEADLINE_MAX_CHARS)
+
+    raw_summary = getattr(alert, "summary", "") or ""
+    detail = _clean_ntfy_summary(raw_summary)
+    if not detail:
+        return headline
+
+    detail = _strip_repeated_headline_prefix(headline, detail)
+    if not detail:
+        return headline
+
+    headline_words = _ntfy_content_words(headline)
+    sentences = _split_sentences(detail)
+    if len(sentences) >= 2 and _detail_overlap(headline_words, sentences[0]) >= 0.70:
+        sentences = sentences[1:]
+    if sentences:
+        detail = " ".join(sentences[:2])
+
+    if len(detail) < 25 or _detail_overlap(headline_words, detail) >= 0.70:
+        return headline
+
+    remaining = NTFY_BODY_MAX_CHARS - len(headline) - 1
+    if remaining < 25:
+        return headline
+    trimmed_detail = _trim_at_boundary(detail, remaining)
+    if len(trimmed_detail) < 25:
+        return headline
+    return f"{headline}\n{trimmed_detail}"
 
 
 def _telegram_chunks(text: str, limit: int = 4096) -> list[str]:

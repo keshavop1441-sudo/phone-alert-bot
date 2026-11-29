@@ -875,6 +875,80 @@ def _parse_x_timestamp(tweet: dict) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
+ARTICLE_SUMMARY_SKIP_HOSTS = frozenset({
+    "reuters.com",
+    "wsj.com",
+    "ft.com",
+    "bloomberg.com",
+    "scmp.com",
+    "barrons.com",
+    "x.com",
+    "twitter.com",
+    "truthsocial.com",
+    "news.google.com",
+})
+ARTICLE_SUMMARY_MAX_BYTES = 150_000
+_ARTICLE_LD_TYPES = frozenset({"newsarticle", "article", "blogposting"})
+_ARTICLE_SUMMARY_URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+")
+_ARTICLE_SUMMARY_WP_TAIL_RE = re.compile(r"(?i)\bthe\s+post\b.*?\bappeared\s+first\s+on\b.*$")
+_ARTICLE_SUMMARY_TRAILING_NOISE_RE = re.compile(
+    r"(?i)(?:\s*(?:\[\.{3}\]|\[…\]|\b(?:read\s+more|continue\s+reading|more)\s*(?:\.{3}|…)))+\s*$"
+)
+_ARTICLE_SUMMARY_BOILERPLATE_RE = re.compile(
+    r"^(?:"
+    r"read\s+the\s+latest\b|"
+    r"breaking\s+news\b|"
+    r"get\s+the\s+latest\b|"
+    r"latest\s+(?:news|tech\s+news|technology\s+news|updates)\b|"
+    r"sign\s+up\s+(?:for|to)\b|"
+    r"subscribe\s+to\b|"
+    r"log\s*in\s+or\s+sign\s+up\b|"
+    r"please\s+(?:enable\s+javascript|verify\s+you\s+are\s+a\s+human|sign\s+in|log\s+in)\b|"
+    r"enable\s+javascript\b|"
+    r"javascript\s+is\s+(?:disabled|required)\b|"
+    r"we\s+use\s+cookies\b|"
+    r"this\s+(?:site|website)\s+uses\s+cookies\b|"
+    r"your\s+privacy\s+(?:matters|is\s+important)\b|"
+    r"access\s+denied\b|"
+    r"just\s+a\s+moment\b|"
+    r"403\s+forbidden\b|"
+    r"all\s+rights\s+reserved\b|"
+    r"follow\s+us\s+on\b|"
+    r"share\s+this\s+(?:article|post|story)\b|"
+    r"contribute\s+to\s+\S+\s+development\s+by\s+creating\s+an\s+account\s+on\s+github\b"
+    r")",
+    re.I,
+)
+_ARTICLE_BYLINE_PREFIX_RE = re.compile(
+    r"^(?:by|posted\s+by|written\s+by|authored\s+by|author\s*:)\s+",
+    re.I,
+)
+_ARTICLE_BYLINE_ROLE_RE = re.compile(
+    r"\b(?:(?:staff|senior|principal|lead|chief|associate|distinguished|software|ml|ai)\s+)?"
+    r"(?:research\s+scientist|research\s+engineer|software\s+engineer|principal\s+engineer|"
+    r"staff\s+engineer|engineer|researcher|editor|correspondent|reporter|columnist|"
+    r"contributor|analyst|professor|fellow)\b",
+    re.I,
+)
+_ARTICLE_SENTENCE_END_RE = re.compile(r"[.!?](?:\s|$)")
+_ARTICLE_ISSUE_TEMPLATE_RE = re.compile(
+    r"(?:"
+    r"\benvironment\s+context\b|"
+    r"\bsteps\s+to\s+reproduce\b|"
+    r"\bexpected\s+behaviou?r\b|"
+    r"\bactual\s+behaviou?r\b|"
+    r"\bdescribe\s+the\s+bug\b|"
+    r"\bsystem\s+info(?:rmation)?\s*:|"
+    r"\bterminal\s+emulator\s*:|"
+    r"\boperating\s+system\s*:|"
+    r"\bOS\s*:\s*\S|"
+    r"\bShell\s*:\s*\S"
+    r")",
+    re.I,
+)
+_GITHUB_ISSUE_PATH_RE = re.compile(r"^/[^/]+/[^/]+/(?:issues|pull)/\d+(?:/|$)", re.I)
+
+
 def enrich_x_post(url: str, timeout: float = 10.0) -> dict | None:
     """Fetch full text and author metadata for an x.com / twitter.com status URL."""
     if not isinstance(url, str) or not _http_url(url):
@@ -901,6 +975,14 @@ def enrich_x_post(url: str, timeout: float = 10.0) -> dict | None:
             author_obj = tweet.get("author") if isinstance(tweet.get("author"), dict) else {}
             screen_name = str(author_obj.get("screen_name") or handle).strip().lstrip("@")
             author_name = str(author_obj.get("name") or screen_name).strip()
+            quote_obj = tweet.get("quote") if isinstance(tweet.get("quote"), dict) else {}
+            quote_author_obj = quote_obj.get("author") if isinstance(quote_obj.get("author"), dict) else {}
+            quote_author = str(quote_author_obj.get("screen_name") or "").strip().lstrip("@")
+            quote_text = str(quote_obj.get("text") or "").strip()
+            if not quote_text and isinstance(quote_obj.get("raw_text"), dict):
+                quote_text = str(quote_obj["raw_text"].get("text") or "").strip()
+            article_obj = tweet.get("article") if isinstance(tweet.get("article"), dict) else {}
+            article_preview = str(article_obj.get("preview_text") or "").strip()
             if text and screen_name:
                 return {
                     "handle": screen_name.lower(),
@@ -908,6 +990,9 @@ def enrich_x_post(url: str, timeout: float = 10.0) -> dict | None:
                     "text": text,
                     "created_at": _parse_x_timestamp(tweet),
                     "url": f"https://x.com/{screen_name}/status/{post_id}",
+                    "quote_author": quote_author,
+                    "quote_text": quote_text,
+                    "article_preview": article_preview,
                 }
     except Exception:
         pass
@@ -939,9 +1024,249 @@ def enrich_x_post(url: str, timeout: float = 10.0) -> dict | None:
             "text": text,
             "created_at": None,
             "url": f"https://x.com/{oembed_handle}/status/{post_id}",
+            "quote_author": "",
+            "quote_text": "",
+            "article_preview": "",
         }
     except Exception:
         return None
+
+
+def _is_article_summary_skipped_host(url: str) -> bool:
+    if not isinstance(url, str) or not _http_url(url):
+        return True
+    try:
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return True
+    if not host:
+        return True
+    return any(host == skip or host.endswith(f".{skip}") for skip in ARTICLE_SUMMARY_SKIP_HOSTS)
+
+
+def _clean_article_summary(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = _plain(text)
+    cleaned = _ARTICLE_SUMMARY_URL_RE.sub("", cleaned)
+    cleaned = _ARTICLE_SUMMARY_WP_TAIL_RE.sub("", cleaned)
+    cleaned = _ARTICLE_SUMMARY_TRAILING_NOISE_RE.sub("", cleaned)
+    cleaned = " ".join(cleaned.split()).strip(" -–—|")
+    return cleaned[:800]
+
+
+def _is_github_issue_url(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return host in {"github.com", "www.github.com"} and bool(_GITHUB_ISSUE_PATH_RE.match(parsed.path))
+
+
+def _is_boilerplate_summary(text: str) -> bool:
+    if not text:
+        return True
+    if _ARTICLE_SUMMARY_BOILERPLATE_RE.match(text):
+        return True
+    if _ARTICLE_ISSUE_TEMPLATE_RE.search(text):
+        return True
+    if _ARTICLE_BYLINE_PREFIX_RE.match(text):
+        return True
+    if not _ARTICLE_SENTENCE_END_RE.search(text) and _ARTICLE_BYLINE_ROLE_RE.search(text):
+        return True
+    return False
+
+
+class _ArticleMetaParser(HTMLParser):
+    _SKIP_CONTAINERS = frozenset({
+        "script", "style", "noscript", "nav", "header", "footer", "aside", "figcaption", "template",
+    })
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.og_description = ""
+        self.meta_description = ""
+        self.json_ld_blocks: list[str] = []
+        self.paragraphs: list[str] = []
+        self._skip_depth = 0
+        self._in_json_ld = False
+        self._json_ld_parts: list[str] = []
+        self._in_paragraph = False
+        self._paragraph_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lower = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs if k}
+        if lower == "meta":
+            content = attr_map.get("content", "").strip()
+            if content:
+                prop = attr_map.get("property", "").strip().lower()
+                name = attr_map.get("name", "").strip().lower()
+                if prop == "og:description" and not self.og_description:
+                    self.og_description = content
+                elif name == "description" and not self.meta_description:
+                    self.meta_description = content
+            return
+        if lower == "script":
+            self._skip_depth += 1
+            script_type = attr_map.get("type", "").lower()
+            if "application/ld+json" in script_type:
+                self._in_json_ld = True
+                self._json_ld_parts = []
+            return
+        if lower in self._SKIP_CONTAINERS:
+            self._skip_depth += 1
+            return
+        if lower == "p" and self._skip_depth == 0 and not self._in_paragraph and len(self.paragraphs) < 20:
+            self._in_paragraph = True
+            self._paragraph_parts = []
+        elif lower == "br" and self._in_paragraph:
+            self._paragraph_parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        lower = tag.lower()
+        if lower == "script":
+            if self._in_json_ld:
+                block = "".join(self._json_ld_parts).strip()
+                if block:
+                    self.json_ld_blocks.append(block)
+                self._in_json_ld = False
+                self._json_ld_parts = []
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if lower in self._SKIP_CONTAINERS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if lower == "p" and self._in_paragraph:
+            text = " ".join("".join(self._paragraph_parts).split())
+            if text:
+                self.paragraphs.append(text)
+            self._in_paragraph = False
+            self._paragraph_parts = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_json_ld:
+            self._json_ld_parts.append(data)
+        elif self._in_paragraph and self._skip_depth == 0:
+            self._paragraph_parts.append(data)
+
+
+def _ld_node_types(node: dict) -> set[str]:
+    raw_type = node.get("@type")
+    values = [raw_type] if isinstance(raw_type, str) else (raw_type if isinstance(raw_type, list) else [])
+    normalized: set[str] = set()
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        token = value.rsplit("/", 1)[-1].rsplit(":", 1)[-1].strip().lower()
+        if token:
+            normalized.add(token)
+    return normalized
+
+
+def _extract_json_ld_article_description(blocks: list[str]) -> str:
+    for block in blocks:
+        try:
+            payload = json.loads(block)
+        except (ValueError, TypeError):
+            continue
+        queue: list[object] = [payload]
+        while queue:
+            item = queue.pop(0)
+            if isinstance(item, list):
+                queue.extend(item)
+                continue
+            if not isinstance(item, dict):
+                continue
+            if _ld_node_types(item) & _ARTICLE_LD_TYPES:
+                raw_desc = item.get("description")
+                if isinstance(raw_desc, str):
+                    cleaned = _clean_article_summary(raw_desc)
+                    if len(cleaned) >= 45 and not _is_boilerplate_summary(cleaned):
+                        return cleaned
+            graph = item.get("@graph")
+            if isinstance(graph, list):
+                queue.extend(graph)
+    return ""
+
+
+def fetch_article_summary(url: str, timeout: float = 4.0) -> str:
+    """Fetch a lightweight explanatory snippet from an open article HTML page."""
+    if _is_article_summary_skipped_host(url):
+        return ""
+    response = None
+    try:
+        response = _session().get(
+            url,
+            timeout=timeout,
+            headers={
+                "User-Agent": GNEWS_BROWSER_HEADERS["User-Agent"],
+                "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+            allow_redirects=True,
+            stream=True,
+        )
+        if not (200 <= response.status_code < 300):
+            return ""
+        if response.url and _is_article_summary_skipped_host(response.url):
+            return ""
+        content_type = str(response.headers.get("Content-Type") or "")
+        media_type = content_type.split(";", 1)[0].strip().lower()
+        if media_type and media_type not in {"text/html", "application/xhtml+xml"} and not media_type.startswith("text/"):
+            return ""
+        if getattr(response, "raw", None) is not None or getattr(response, "_content_consumed", False):
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in response.iter_content(chunk_size=16384):
+                if not chunk:
+                    continue
+                remaining = ARTICLE_SUMMARY_MAX_BYTES - total
+                if remaining <= 0:
+                    break
+                chunks.append(chunk[:remaining])
+                total += min(len(chunk), remaining)
+                if total >= ARTICLE_SUMMARY_MAX_BYTES:
+                    break
+            raw_bytes = b"".join(chunks)
+        else:
+            raw_bytes = (response.content or b"")[:ARTICLE_SUMMARY_MAX_BYTES]
+        if not raw_bytes:
+            return ""
+        encoding = response.encoding if "charset=" in content_type.lower() and response.encoding else "utf-8"
+        html = raw_bytes.decode(encoding, errors="replace")
+    except Exception:
+        return ""
+    finally:
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
+
+    try:
+        parser = _ArticleMetaParser()
+        parser.feed(html)
+        parser.close()
+        final_url = response.url if response is not None and response.url else url
+        if not _is_github_issue_url(url) and not _is_github_issue_url(final_url):
+            for raw_meta in (parser.og_description, parser.meta_description):
+                cleaned = _clean_article_summary(raw_meta)
+                if len(cleaned) >= 45 and not _is_boilerplate_summary(cleaned):
+                    return cleaned
+        ld_description = _extract_json_ld_article_description(parser.json_ld_blocks)
+        if ld_description:
+            return ld_description
+        for paragraph in parser.paragraphs:
+            cleaned = _clean_article_summary(paragraph)
+            if len(cleaned) >= 50 and not _is_boilerplate_summary(cleaned):
+                return cleaned
+    except Exception:
+        return ""
+    return ""
 
 
 def _gnews_get(timeout: float, params: dict) -> requests.Response:

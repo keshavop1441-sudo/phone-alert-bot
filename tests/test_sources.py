@@ -35,6 +35,7 @@ from sources import (
     TIER1_DIRECT_FEEDS,
     decode_google_news_url,
     enrich_x_post,
+    fetch_article_summary,
     fetch_earnings_schedule,
     fetch_finnhub_earnings,
     fetch_gcp_status,
@@ -779,6 +780,253 @@ class SourceTests(unittest.TestCase):
         # Total failure returns None without raising.
         with patch("sources._get", side_effect=[requests.Timeout(), requests.ConnectionError()]):
             self.assertIsNone(enrich_x_post("https://x.com/thsottiaux/status/2125784147889393806"))
+
+    def test_enrich_x_post_preserves_quote_and_article_preview_fields(self):
+        fx_payload = {
+            "tweet": {
+                "id": "2126500000000000099",
+                "text": "Visual creation has joined the Nemotron family! It pairs a new image model with reasoning controls.",
+                "created_at": "Sun Nov 29 12:00:00 +0000 2026",
+                "author": {"screen_name": "nvidiaai", "name": "NVIDIA AI"},
+                "quote": {
+                    "author": {"screen_name": "Kongkong"},
+                    "text": "Demo of Nemotron-Labs-VisualCreation generating architectural schematics in real time.",
+                },
+                "article": {
+                    "preview_text": "Read the full technical overview of Nemotron-Labs-VisualCreation benchmarks.",
+                },
+            }
+        }
+        with patch("sources._get", return_value=json_response(fx_payload)):
+            info = enrich_x_post("https://x.com/nvidiaai/status/2126500000000000099", timeout=5.0)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["quote_author"], "Kongkong")
+        self.assertIn("generating architectural schematics", info["quote_text"])
+        self.assertIn("technical overview", info["article_preview"])
+
+        # Missing quote/article and oEmbed fallback both default new keys to "".
+        oembed_payload = {
+            "author_name": "NVIDIA AI",
+            "author_url": "https://x.com/nvidiaai",
+            "html": '<blockquote class="twitter-tweet"><p>Nemotron update launched.</p></blockquote>',
+        }
+        with patch("sources._get", side_effect=[requests.Timeout(), json_response(oembed_payload)]):
+            fallback = enrich_x_post("https://x.com/nvidiaai/status/2126500000000000099", timeout=5.0)
+        self.assertEqual(fallback["quote_author"], "")
+        self.assertEqual(fallback["quote_text"], "")
+        self.assertEqual(fallback["article_preview"], "")
+
+    def test_fetch_article_summary_priority_jsonld_guard_paywall_skip_and_cap(self):
+        import sources as src
+
+        session = src._session()
+
+        # 1. Paywall / social / wrapper hosts are skipped immediately with zero HTTP calls.
+        with patch.object(session, "get") as mock_get:
+            for skipped in (
+                "https://www.reuters.com/technology/story-1",
+                "https://www.wsj.com/tech/story-2",
+                "https://www.ft.com/content/story-3",
+                "https://www.bloomberg.com/news/story-4",
+                "https://www.scmp.com/tech/story-5",
+                "https://www.barrons.com/articles/story-6",
+                "https://x.com/openai/status/12345",
+                "https://twitter.com/openai/status/12345",
+                "https://truthsocial.com/@realDonaldTrump/posts/123",
+                "https://news.google.com/rss/articles/CBMiTEST",
+            ):
+                with self.subTest(skipped=skipped):
+                    self.assertEqual(fetch_article_summary(skipped), "")
+        mock_get.assert_not_called()
+
+        # 2. og:description wins, strips URLs/boilerplate; boilerplate og falls back to meta description.
+        og_html = (
+            '<html><head>'
+            '<meta property="og:description" content="OpenAI countersuit accuses Apple of pressuring hardware vendors to block rival AI apps. https://t.co/xyz The post OpenAI countersues appeared first on TechSite">'
+            '<meta name="description" content="Fallback description that should not be used when og is valid.">'
+            '</head><body><p>Body paragraph.</p></body></html>'
+        )
+        with patch.object(session, "get", return_value=response(og_html, "https://techsite.example/story", "text/html; charset=utf-8")) as mock_get:
+            summary = fetch_article_summary("https://techsite.example/story", timeout=3.5)
+        self.assertEqual(
+            summary,
+            "OpenAI countersuit accuses Apple of pressuring hardware vendors to block rival AI apps.",
+        )
+        self.assertTrue(mock_get.call_args.kwargs["stream"])
+        self.assertIn("text/html", mock_get.call_args.kwargs["headers"]["Accept"])
+        self.assertEqual(mock_get.call_args.kwargs["timeout"], 3.5)
+
+        boilerplate_og_html = (
+            '<html><head>'
+            '<meta property="og:description" content="Read the latest tech news and breaking stories from TechSite.">'
+            '<meta name="description" content="Google DeepCrossAttention delivers comparable model quality while running up to 3x faster in training. more…">'
+            '</head></html>'
+        )
+        with patch.object(session, "get", return_value=response(boilerplate_og_html, "https://techsite.example/dca", "text/html")):
+            summary = fetch_article_summary("https://techsite.example/dca")
+        self.assertEqual(
+            summary,
+            "Google DeepCrossAttention delivers comparable model quality while running up to 3x faster in training.",
+        )
+
+        # 3. JSON-LD: NEVER extracts Person author bio; DOES extract NewsArticle/Article/BlogPosting.
+        ld_person_only_html = (
+            '<html><head><script type="application/ld+json">'
+            + json.dumps({
+                "@context": "https://schema.org",
+                "@graph": [
+                    {
+                        "@type": "Person",
+                        "name": "Jane Reporter",
+                        "description": "Jane Reporter is a senior AI journalist covering Silicon Valley startups since 2018.",
+                    },
+                    {
+                        "@type": "WebSite",
+                        "description": "Independent news site covering artificial intelligence and chips daily.",
+                    },
+                ],
+            })
+            + '</script></head><body>'
+            '<nav><p>Subscribe to our daily newsletter for exclusive AI coverage and events.</p></nav>'
+            '<article><p>Anthropic denied allegations that Claude models intentionally sabotage benchmark evaluations during testing. [...]</p></article>'
+            '</body></html>'
+        )
+        with patch.object(session, "get", return_value=response(ld_person_only_html, "https://the-decoder.example/a", "text/html")):
+            summary = fetch_article_summary("https://the-decoder.example/a")
+        self.assertNotIn("senior AI journalist", summary)
+        self.assertNotIn("daily newsletter", summary)
+        self.assertEqual(
+            summary,
+            "Anthropic denied allegations that Claude models intentionally sabotage benchmark evaluations during testing.",
+        )
+
+        ld_article_html = (
+            '<html><head><script type="application/ld+json">'
+            + json.dumps({
+                "@context": "https://schema.org",
+                "@graph": [
+                    {
+                        "@type": "Person",
+                        "description": "Author bio that must never be returned as an article summary.",
+                    },
+                    {
+                        "@type": ["Article", "NewsArticle"],
+                        "description": "A third-party safety audit on DeepSeek V4 Pro flagged autonomous replication risks prior to launch.",
+                    },
+                ],
+            })
+            + '</script></head><body><p>Should not need paragraph fallback here.</p></body></html>'
+        )
+        with patch.object(session, "get", return_value=response(ld_article_html, "https://opennews.example/ds", "text/html")):
+            summary = fetch_article_summary("https://opennews.example/ds")
+        self.assertEqual(
+            summary,
+            "A third-party safety audit on DeepSeek V4 Pro flagged autonomous replication risks prior to launch.",
+        )
+
+        # 4. Enforces 150,000-byte read cap (including chunked streaming) and fails safely to "" on network/HTTP errors.
+        huge_prefix = "<html><body>" + ("x" * 160_000) + "<p>Past cap paragraph that should never be read at all.</p></body></html>"
+        with patch.object(session, "get", return_value=response(huge_prefix, "https://opennews.example/huge", "text/html")):
+            self.assertEqual(fetch_article_summary("https://opennews.example/huge"), "")
+
+        streamed_chunks = [
+            b'<html><head><meta property="og:description" content="Streamed article summary explaining Gemini 4 Pro reasoning upgrades across enterprise clouds."></head><body>',
+            b"a" * 100_000,
+            b"b" * 100_000,
+        ]
+        stream_resp = Response()
+        stream_resp.status_code = 200
+        stream_resp.url = "https://opennews.example/stream"
+        stream_resp.headers["Content-Type"] = "text/html; charset=utf-8"
+        stream_resp._content_consumed = True
+        with (
+            patch.object(stream_resp, "iter_content", return_value=iter(streamed_chunks)),
+            patch.object(session, "get", return_value=stream_resp),
+        ):
+            self.assertEqual(
+                fetch_article_summary("https://opennews.example/stream"),
+                "Streamed article summary explaining Gemini 4 Pro reasoning upgrades across enterprise clouds.",
+            )
+
+        with patch.object(session, "get", side_effect=requests.Timeout()):
+            self.assertEqual(fetch_article_summary("https://opennews.example/timeout"), "")
+
+        err_resp = Response()
+        err_resp.status_code = 403
+        err_resp.url = "https://opennews.example/blocked"
+        with patch.object(session, "get", return_value=err_resp):
+            self.assertEqual(fetch_article_summary("https://opennews.example/blocked"), "")
+
+    def test_fetch_article_summary_rejects_author_bylines_and_github_issue_templates(self):
+        import sources as src
+
+        session = src._session()
+
+        # 1. Author byline paragraphs (job-title list without sentence punctuation, or "By ...") are skipped
+        # so fetch_article_summary advances to the real prose paragraph.
+        research_blog_html = (
+            "<html><body>"
+            "<p>By Google Research AI Systems Team and Contributors</p>"
+            "<p>Kyriakos Axiotis, Staff Research Scientist, and Thomas Fu, Principal Engineer, Google Research</p>"
+            "<p>We present DeepCrossAttention (DCA), an architecture that enhances transformer networks "
+            "to match quality up to 3x faster.</p>"
+            "</body></html>"
+        )
+        with patch.object(
+            session,
+            "get",
+            return_value=response(
+                research_blog_html,
+                "https://research.google/blog/supercharging-transformer-residual-connections/",
+                "text/html; charset=utf-8",
+            ),
+        ):
+            summary = fetch_article_summary(
+                "https://research.google/blog/supercharging-transformer-residual-connections/"
+            )
+        self.assertNotIn("Staff Research Scientist", summary)
+        self.assertNotIn("By Google Research", summary)
+        self.assertEqual(
+            summary,
+            "We present DeepCrossAttention (DCA), an architecture that enhances transformer networks "
+            "to match quality up to 3x faster.",
+        )
+
+        # 2. GitHub issue raw og:description stubs & issue-template metadata are rejected cleanly.
+        gh_issue_url = "https://github.com/google-antigravity/antigravity-cli/issues/1890"
+        gh_issue_html = (
+            '<html><head>'
+            '<meta property="og:description" content="Antigravity CLI Version 1.5.17 (regressed vs 1.5.16) '
+            'Environment Context OS: Linux x86_64 (Fedora 45) Shell: bash Terminal Emulator: not applicable '
+            '(reproduced via headless agy acp stdio client) Ru...">'
+            '</head><body>'
+            '<p>Environment Context OS: Linux x86_64 Shell: bash Steps to Reproduce: run agy acp.</p>'
+            '</body></html>'
+        )
+        with patch.object(
+            session,
+            "get",
+            return_value=response(gh_issue_html, gh_issue_url, "text/html; charset=utf-8"),
+        ):
+            self.assertEqual(fetch_article_summary(gh_issue_url), "")
+
+        # Non-GitHub page with bug-report template og:description also falls back to clean prose.
+        bug_report_html = (
+            '<html><head>'
+            '<meta property="og:description" content="Steps to Reproduce: OS: Linux x86_64 Shell: bash Terminal Emulator: kitty">'
+            '</head><body>'
+            '<p>A regression in the custom-agent handler caused quota metering to multiply token usage by four.</p>'
+            '</body></html>'
+        )
+        with patch.object(
+            session,
+            "get",
+            return_value=response(bug_report_html, "https://bugs.example/report/1", "text/html"),
+        ):
+            self.assertEqual(
+                fetch_article_summary("https://bugs.example/report/1"),
+                "A regression in the custom-agent handler caused quota metering to multiply token usage by four.",
+            )
 
     def test_fetch_gemini_changelog_parses_markdown_sections(self):
         md = """# Release notes

@@ -178,10 +178,120 @@ class NotifierTests(unittest.TestCase):
         self.assertEqual(post.call_args.kwargs["headers"]["X-Click"], ALERT.url)
 
     def test_ntfy_bounds_direct_alerts_without_cutting_a_word(self):
-        title = "A" * 150 + " confirmed update with more detail"
+        title = "A" * 170 + " confirmed update with more detail"
         body = _ntfy_body(replace(ALERT, title=title))
-        self.assertEqual(body, "A" * 150 + "…")
-        self.assertLessEqual(len(body), 160)
+        self.assertEqual(body, "A" * 170 + "…")
+        self.assertLessEqual(len(body), 180)
+
+    @patch("notifier.requests.post")
+    def test_ntfy_body_two_line_explanatory_and_redundancy_suppression(self, post):
+        post.return_value = Mock(status_code=200, json=lambda: {"event": "message", "id": "two-line-1"})
+        explanatory = replace(
+            ALERT,
+            entity="DeepSeek",
+            category="AI RESEARCH",
+            urgency="HIGH",
+            title="DeepSeek flags safety concerns ahead of V4 Pro release",
+            summary=(
+                "A third-party safety evaluation on DeepSeek's flagship V4 Pro model found autonomous "
+                "replication risks. Researchers urged stronger guardrails before deployment. "
+                "https://example.com/report The post DeepSeek V4 Pro appeared first on NewsSite"
+            ),
+            url="https://example.com/deepseek-v4-safety",
+        )
+        self.notifier.send("ntfy", explanatory)
+        headers = post.call_args.kwargs["headers"]
+        body = post.call_args.kwargs["data"].decode("utf-8")
+        lines = body.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0], explanatory.title)
+        self.assertIn("third-party safety evaluation", lines[1])
+        self.assertIn("stronger guardrails", lines[1])
+        self.assertLessEqual(len(body), 360)
+        self.assertNotIn("Source:", body)
+        self.assertNotIn("Time:", body)
+        self.assertNotIn("http", body)
+        self.assertNotIn("appeared first on", body)
+        self.assertEqual(headers["X-Click"], explanatory.url)
+        self.assertEqual(headers["X-Tags"], "robot")
+
+        # Redundant summary (word overlap >= 0.70) emits only Line 1 without repeating.
+        redundant = replace(
+            ALERT,
+            title="Nvidia acquires Run:ai to expand AI cluster orchestration",
+            summary="Nvidia acquires Run:ai to expand cluster orchestration platforms.",
+        )
+        redundant_body = _ntfy_body(redundant)
+        self.assertEqual(redundant_body, redundant.title)
+        self.assertNotIn("\n", redundant_body)
+
+        # Summary starting with headline prefix strips the prefix and keeps fresh detail.
+        prefixed = replace(
+            ALERT,
+            title="Genie 4 generally available",
+            summary="Genie 4 generally available: Released real-time interactive world generation across the Gemini API.",
+        )
+        prefixed_body = _ntfy_body(prefixed)
+        self.assertEqual(
+            prefixed_body,
+            "Genie 4 generally available\nReleased real-time interactive world generation across the Gemini API.",
+        )
+
+        # Long 2-line body stays <= 360 chars without cutting a word mid-token.
+        long_summary = (
+            "The new architecture cuts memory bandwidth bottlenecks across multi-node training clusters "
+            "while enabling deterministic fp8 checkpoints for enterprise workloads and sovereign clouds. "
+            + ("additional context " * 20)
+        )
+        bounded = _ntfy_body(replace(ALERT, title="Nvidia unveils Rubin Ultra rack architecture", summary=long_summary))
+        self.assertIn("\n", bounded)
+        self.assertLessEqual(len(bounded), 360)
+        self.assertFalse(bounded.endswith("additional conte…"))
+
+    def test_ntfy_body_never_leaves_unclosed_parenthetical_in_quote_summary(self):
+        # Multi-sentence quoted tweet inside (...) must not split mid-parenthetical.
+        quoted = replace(
+            ALERT,
+            entity="Nvidia",
+            category="AI RELEASE",
+            title="@nvidiaai: Nemotron-Labs-VisualCreation pairs a new image model with reasoning controls.",
+            summary=(
+                "Visual creation has joined the Nemotron family! "
+                "(Re @Kongkong: Pixel as Code. Powered entirely by Nemotron reasoning and image synthesis.)"
+            ),
+        )
+        body = _ntfy_body(quoted)
+        lines = body.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[1].count("("), lines[1].count(")"))
+        self.assertIn("Powered entirely by Nemotron reasoning and image synthesis.)", lines[1])
+
+        # Word-boundary truncation inside a long parenthetical closes cleanly as "…)" and stays <= 360 chars.
+        long_quote = replace(
+            quoted,
+            title="@nvidiaai: " + ("Nemotron visual model release update " * 4).strip(),
+            summary=(
+                "Demo context (Re @Kongkong: Pixel as Code. Powered entirely by Nemotron reasoning and multi-step image "
+                "synthesis across architectural CAD diagrams, floor plans, and interactive visual workflows for enterprise teams.)"
+            ),
+        )
+        long_body = _ntfy_body(long_quote)
+        self.assertLessEqual(len(long_body), 360)
+        line2 = long_body.splitlines()[1]
+        self.assertEqual(line2.count("("), line2.count(")"))
+        self.assertTrue(line2.endswith("…)"))
+
+        # Dangling <15c open parenthetical at boundary is dropped cleanly instead of emitting "(Re @u…".
+        dangling_quote = replace(
+            quoted,
+            title="@nvidiaai: " + ("A" * 160),
+            summary=("Visual creation joins the Nemotron family for developers across enterprise cloud deployments today! " * 2).strip()
+            + " (Re @Kongkong: Extra context here.)",
+        )
+        dangling_body = _ntfy_body(dangling_quote)
+        self.assertLessEqual(len(dangling_body), 360)
+        dangling_l2 = dangling_body.splitlines()[1]
+        self.assertEqual(dangling_l2.count("("), dangling_l2.count(")"))
 
     @patch("notifier.requests.post")
     def test_ntfy_idn_click_url_is_punycoded_and_ascii_safe(self, post):

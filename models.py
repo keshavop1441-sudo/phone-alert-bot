@@ -38,3 +38,4 @@ class Alert:
     source: str
     keys: tuple[str, ...]
     published_at: datetime | None = None
+    summary: str = ""

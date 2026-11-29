@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 
 from bot import (
     _candidate_alerts,
+    _clean_detail_text,
     _publisher_tier,
     _story_tokens,
     check_telegram,
@@ -51,6 +52,9 @@ class BotTests(unittest.TestCase):
         self.settings = Settings(state_path=self.path)
         self.notifier = Mock()
         self.notifier.channels.return_value = ("telegram",)
+        article_patcher = patch("bot._sources.fetch_article_summary", return_value="")
+        article_patcher.start()
+        self.addCleanup(article_patcher.stop)
 
     def test_major_lookback_recovers_late_official_events_and_policy_without_old_commentary(self):
         published = NOW - timedelta(hours=9)
@@ -1191,3 +1195,161 @@ class BotTests(unittest.TestCase):
             integrity = state.db.execute("PRAGMA integrity_check").fetchone()
         self.assertEqual(mode.lower(), "delete")
         self.assertEqual(integrity, ("ok",))
+
+    def test_clean_detail_text_strips_boilerplate_and_urls(self):
+        self.assertEqual(_clean_detail_text("Hacker News (512 points)"), "")
+        self.assertEqual(
+            _clean_detail_text(
+                "Hacker News (617 points). DeepCrossAttention runs 3x faster https://arxiv.org/abs/1234 more…"
+            ),
+            "DeepCrossAttention runs 3x faster",
+        )
+        self.assertEqual(
+            _clean_detail_text(
+                "Anthropic launched new safety evals. [...] The post Anthropic safety appeared first on The Decoder"
+            ),
+            "Anthropic launched new safety evals.",
+        )
+
+    def test_social_note_tweet_splits_lead_and_appends_quote_context(self):
+        gnews_url = "https://news.google.com/rss/articles/CBMiQUOTE1"
+        candidate = Candidate(
+            title="Today we are launching Claude Code remote teams...",
+            url=gnews_url,
+            source="X: Anthropic",
+            kind="social",
+            published_at=NOW - timedelta(minutes=10),
+            entity="Anthropic",
+            verified=True,
+        )
+        enriched = {
+            "handle": "bcherny",
+            "author": "Boris Cherny",
+            "text": (
+                "We just shipped Claude Code remote team workspaces for all Pro and Max plans. "
+                "Teams can now share MCP server configs and audit trails across repositories."
+            ),
+            "created_at": NOW - timedelta(minutes=12),
+            "url": "https://x.com/bcherny/status/2126500000000000101",
+            "quote_author": "devlead",
+            "quote_text": "Our team has been waiting for shared Claude Code MCP configs all quarter.",
+            "article_preview": "",
+        }
+        with (
+            patch("bot._sources.decode_google_news_url", return_value=enriched["url"]),
+            patch("bot._sources.enrich_x_post", return_value=enriched),
+        ):
+            alerts = _candidate_alerts([candidate], self.settings, NOW)
+        self.assertEqual(len(alerts), 1)
+        alert = alerts[0]
+        self.assertEqual(
+            alert.title,
+            "@bcherny: We just shipped Claude Code remote team workspaces for all Pro and Max plans.",
+        )
+        self.assertIn("share MCP server configs and audit trails", alert.summary)
+        self.assertIn("(Re @devlead: Our team has been waiting for shared Claude Code MCP configs all quarter.)", alert.summary)
+
+    def test_news_summary_enrichment_preserves_rss_and_caps_article_fetches_at_eight(self):
+        # 1. Rich RSS summary (>= 40 chars) is cleaned and kept with zero HTTP fetches.
+        rich = Candidate(
+            title="Nvidia acquires Run:ai to expand AI cluster orchestration",
+            url="https://techcrunch.example/nvidia-runai",
+            source="TechCrunch",
+            kind="news",
+            published_at=NOW - timedelta(minutes=5),
+            summary="The $700M acquisition strengthens Nvidia's GPU scheduling stack for hyperscalers. The post Nvidia appeared first on TechCrunch",
+            verified=False,
+        )
+        with patch("bot._sources.fetch_article_summary") as mock_fetch:
+            alerts = _candidate_alerts([rich], self.settings, NOW)
+        mock_fetch.assert_not_called()
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(
+            alerts[0].summary,
+            "The $700M acquisition strengthens Nvidia's GPU scheduling stack for hyperscalers.",
+        )
+
+        # 2. Ten thin Hacker News / bare news matches trigger at most 8 article summary HTTP fetches.
+        thin_candidates = [
+            Candidate(
+                title=f"Nvidia unveils Rubin Ultra GPU variant {i}",
+                url=f"https://openblog.example/rubin-{i}",
+                source="TechCrunch",
+                kind="news",
+                published_at=NOW - timedelta(minutes=i + 1),
+                summary=f"Hacker News ({500 + i} points)",
+                verified=False,
+            )
+            for i in range(10)
+        ]
+        with patch(
+            "bot._sources.fetch_article_summary",
+            side_effect=lambda url, timeout=4.0: f"Detailed benchmark breakdown for {url.rsplit('/', 1)[-1]} showing 3x throughput gains.",
+        ) as mock_fetch:
+            thin_alerts = _candidate_alerts(thin_candidates, self.settings, NOW)
+        self.assertEqual(len(thin_alerts), 10)
+        self.assertEqual(mock_fetch.call_count, 8)
+        self.assertEqual(sum(bool(a.summary) for a in thin_alerts), 8)
+        self.assertIn("3x throughput gains", thin_alerts[0].summary)
+        self.assertEqual(thin_alerts[-1].summary, "")
+
+    def test_dry_run_shows_both_headline_and_explanatory_detail(self):
+        rich_alert = Alert(
+            "Nvidia acquires Run:ai",
+            "https://techcrunch.example/nvidia-runai",
+            "Nvidia",
+            "DEAL / M&A",
+            "HIGH",
+            "TechCrunch",
+            ("url:runai-1",),
+            summary="The $700M acquisition gives Nvidia enterprise GPU scheduling software for multi-tenant AI clusters.",
+        )
+        self.notifier.channels.return_value = ("ntfy",)
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(deliver([rich_alert], self.settings, self.notifier, NOW, True), (0, 0))
+        lines = output.getvalue().strip().splitlines()
+        self.assertEqual(
+            lines,
+            [
+                "Nvidia · DEAL / M&A | Nvidia acquires Run:ai — "
+                "The $700M acquisition gives Nvidia enterprise GPU scheduling software for multi-tenant AI clusters."
+            ],
+        )
+
+    def test_importance_filter_v2_evaluate_brief_fail_open_and_legacy_allows(self):
+        llm_settings = replace(
+            self.settings,
+            llm_filter_enabled=True,
+            llm_api_url="https://llm.example/v1/chat/completions",
+            llm_model="test-model",
+        )
+        alert_keep = replace(ALERT, keys=("url:keep",), title="Nvidia unveils Rubin GPU")
+        alert_drop = replace(ALERT, keys=("url:drop",), title="Nvidia updates driver notes")
+        alert_err = replace(ALERT, keys=("url:err",), title="AMD launches MI400 accelerator", entity="AMD")
+
+        # 1. evaluate() returning (keep, brief) applies brief cleanly and drops keep=False.
+        judge_v2 = Mock()
+        judge_v2.evaluate.side_effect = [
+            (True, "Nvidia unveils Rubin GPU.\nShips with 288GB HBM4 memory and 3x inference speed."),
+            (False, ""),
+            RuntimeError("upstream 503"),
+        ]
+        with patch("bot.ImportanceFilter", return_value=judge_v2):
+            delivered, errors = deliver([alert_keep, alert_drop, alert_err], llm_settings, self.notifier, NOW, False)
+        self.assertEqual((delivered, errors), (2, 0))
+        sent = [call.args[1] for call in self.notifier.send.call_args_list]
+        self.assertEqual(sent[0].title, "Nvidia unveils Rubin GPU.")
+        self.assertEqual(sent[0].summary, "Ships with 288GB HBM4 memory and 3x inference speed.")
+        # Error fails open so alert_err still delivers untouched.
+        self.assertEqual(sent[1], alert_err)
+
+        # 2. Legacy filter with only allows() still works as fallback.
+        self.notifier.send.reset_mock()
+        legacy_alert = replace(ALERT, keys=("url:legacy",), title="Intel announces 18A fab milestone", entity="Intel")
+        legacy_judge = Mock(spec=["allows"])
+        legacy_judge.allows.return_value = True
+        with patch("bot.ImportanceFilter", return_value=legacy_judge):
+            delivered, errors = deliver([legacy_alert], llm_settings, self.notifier, NOW, False)
+        self.assertEqual((delivered, errors), (1, 0))
+        legacy_judge.allows.assert_called_once_with(legacy_alert)

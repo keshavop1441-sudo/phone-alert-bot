@@ -276,7 +276,20 @@ _ENTITY_EXTRA_TOKENS: dict[str, frozenset[str]] = {
 MAX_ENRICH_DECODES_PER_RUN = 15
 MAX_SOCIAL_DECODES_PER_RUN = 10
 MAX_MATCHED_DECODES_PER_RUN = 10
+MAX_ARTICLE_SUMMARY_FETCHES_PER_RUN = 8
 _SPEAKER_PREFIX_RE = re.compile(r"^@[A-Za-z0-9_]{1,15}:\s*")
+_DETAIL_URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+")
+_DETAIL_HN_PREFIX_RE = re.compile(r"(?i)^hacker\s+news(?:\s*\(\d+\s+points?\))?\.?\s*")
+_DETAIL_WP_TAIL_RE = re.compile(r"(?i)\bthe\s+post\b.*?\bappeared\s+first\s+on\b.*$")
+_DETAIL_TRAILING_NOISE_RE = re.compile(
+    r"(?i)(?:\s*(?:\[\.{3}\]|\[…\]|\b(?:read\s+more|continue\s+reading|more)\s*(?:\.{3}|…)))+\s*$"
+)
+_SENTENCE_ABBREVIATIONS = frozenset({
+    "u.s.", "u.k.", "u.n.", "e.u.", "mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.",
+    "inc.", "corp.", "ltd.", "co.", "vs.", "no.", "st.", "jan.", "feb.", "mar.", "apr.",
+    "jun.", "jul.", "aug.", "sep.", "sept.", "oct.", "nov.", "dec.", "etc.", "e.g.", "i.e.",
+    "approx.", "fig.", "al.",
+})
 _X_STATUS_RE = re.compile(r"^/([A-Za-z0-9_]{1,15})/status/(\d+)/?", re.I)
 _X_HOSTS = frozenset({"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"})
 _TRUTH_HOSTS = frozenset({"truthsocial.com", "www.truthsocial.com"})
@@ -487,6 +500,82 @@ def _enrich_x_post(url: str, timeout: float = 10.0) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _clean_detail_text(text: str) -> str:
+    if not isinstance(text, str) or not text:
+        return ""
+    cleaned = _DETAIL_URL_RE.sub("", text)
+    cleaned = _DETAIL_WP_TAIL_RE.sub("", cleaned)
+    cleaned = _DETAIL_HN_PREFIX_RE.sub("", cleaned)
+    cleaned = _DETAIL_TRAILING_NOISE_RE.sub("", cleaned)
+    return " ".join(cleaned.split()).strip(" -–—|")
+
+
+def _fetch_article_summary(url: str, timeout: float = 4.0) -> str:
+    fetcher = getattr(_sources, "fetch_article_summary", None)
+    if fetcher is None:
+        return ""
+    try:
+        summary = fetcher(url, timeout=timeout)
+    except Exception as error:
+        LOG.debug("Article summary fetch failed (%s).", type(error).__name__)
+        return ""
+    return _clean_detail_text(summary) if isinstance(summary, str) else ""
+
+
+def _split_detail_sentences(text: str) -> list[str]:
+    if not isinstance(text, str) or not text.strip():
+        return []
+    sentences: list[str] = []
+    for raw_para in re.split(r"\r?\n+", text):
+        cleaned = _clean_detail_text(raw_para)
+        if not cleaned:
+            continue
+        start = 0
+        for match in re.finditer(r"[.!?](?=\s|$)", cleaned):
+            end = match.end()
+            if end < len(cleaned):
+                last_token = cleaned[start:end].rsplit(None, 1)[-1].lstrip("\"'([“‘").casefold()
+                if last_token in _SENTENCE_ABBREVIATIONS or re.fullmatch(r"[a-z]\.", last_token):
+                    continue
+            piece = cleaned[start:end].strip()
+            if piece:
+                sentences.append(piece)
+            start = end
+            while start < len(cleaned) and cleaned[start].isspace():
+                start += 1
+        tail = cleaned[start:].strip()
+        if tail:
+            sentences.append(tail)
+    return sentences
+
+
+def _trim_snippet(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return text[:limit]
+    prefix = text[: limit - 1]
+    if not text[limit - 1].isspace():
+        prefix = prefix.rpartition(" ")[0] or prefix
+    return prefix.rstrip(" ,;:-–—") + "…"
+
+
+def _detail_word_overlap(reference: str, candidate: str) -> float:
+    ref_words = {
+        tok for tok in re.findall(r"[a-z0-9]{3,}", _SPEAKER_PREFIX_RE.sub("", reference).casefold())
+        if tok not in _STORY_STOPWORDS
+    }
+    cand_words = {
+        tok for tok in re.findall(r"[a-z0-9]{3,}", candidate.casefold())
+        if tok not in _STORY_STOPWORDS
+    }
+    if not cand_words:
+        return 1.0
+    if not ref_words:
+        return 0.0
+    return len(ref_words & cand_words) / len(cand_words)
+
+
 def _format_x_speaker_title(alert: Alert, candidate: Candidate) -> Alert:
     if candidate.kind != "social":
         return alert
@@ -508,6 +597,59 @@ def _format_x_speaker_title(alert: Alert, candidate: Candidate) -> Alert:
     return replace(alert, title=f"@{handle}: {alert.title}")
 
 
+def _apply_social_alert_details(alert: Alert, candidate: Candidate, enriched: dict | None) -> Alert:
+    raw_full = str((enriched or {}).get("text") or "").strip()
+    if not raw_full and candidate.summary:
+        raw_full = candidate.summary.strip()
+    sentences = _split_detail_sentences(raw_full)
+    quote_author = str((enriched or {}).get("quote_author") or "").strip().lstrip("@")
+    quote_text = _clean_detail_text(str((enriched or {}).get("quote_text") or ""))
+    article_preview = _clean_detail_text(str((enriched or {}).get("article_preview") or ""))
+
+    base_title = _SPEAKER_PREFIX_RE.sub("", alert.title).strip()
+    headline = base_title
+    detail = ""
+
+    if alert.category == "AI ACCESS":
+        extra_sentences = [
+            s for s in sentences
+            if len(s) >= 20 and _detail_word_overlap(base_title, s) < 0.70
+        ]
+        detail = " ".join(extra_sentences[:2])
+    elif len(sentences) >= 2:
+        lead_sentence = sentences[0]
+        rest_sentences = sentences[1:]
+        if len(lead_sentence) < 20 and rest_sentences:
+            lead_sentence = f"{lead_sentence} {rest_sentences[0]}"
+            rest_sentences = rest_sentences[1:]
+        base_core = base_title.rstrip("… .").casefold()
+        lead_core = lead_sentence.rstrip("… .").casefold()
+        if (
+            base_core.startswith(lead_core)
+            or lead_core.startswith(base_core)
+            or _detail_word_overlap(lead_sentence, base_title) >= 0.70
+        ):
+            headline = lead_sentence
+            detail = " ".join(rest_sentences[:2])
+        else:
+            extra_sentences = [
+                s for s in sentences
+                if len(s) >= 20 and _detail_word_overlap(base_title, s) < 0.70
+            ]
+            detail = " ".join(extra_sentences[:2])
+
+    if not detail and article_preview and _detail_word_overlap(headline, article_preview) < 0.70:
+        detail = article_preview
+
+    if quote_text and len(quote_text) >= 15:
+        quote_snippet = _trim_snippet(quote_text, 140)
+        quote_note = f"(Re @{quote_author}: {quote_snippet})" if quote_author else f"(Re: {quote_snippet})"
+        detail = f"{detail} {quote_note}".strip() if detail else quote_note
+
+    updated = replace(alert, title=headline or alert.title, summary=detail)
+    return _format_x_speaker_title(updated, candidate)
+
+
 def _social_pre_decode_priority(candidate: Candidate) -> int:
     text = f"{candidate.title} {candidate.summary}"
     if _SOCIAL_SIGNAL_HINT_RE.search(text):
@@ -523,11 +665,11 @@ def _decode_and_enrich_social_candidate(
     timeout: float,
     trackers: frozenset[str],
     social_accounts: dict[str, str],
-) -> Candidate | None:
+) -> tuple[Candidate | None, dict | None]:
     decoded_url = _decode_google_news_url(current.url, timeout=timeout)
     x_status = _extract_x_status(decoded_url)
     if x_status is None:
-        return current
+        return current, None
     handle, post_id = x_status
     canonical_x_url = f"https://x.com/{handle}/status/{post_id}"
     enriched = _enrich_x_post(decoded_url, timeout=timeout)
@@ -535,7 +677,7 @@ def _decode_and_enrich_social_candidate(
         created_at = enriched.get("created_at")
         if isinstance(created_at, datetime) and created_at.utcoffset() is not None:
             if created_at < cutoff or created_at > latest:
-                return None
+                return None, None
         resolved_handle = str(enriched.get("handle") or handle).lstrip("@").strip().lower()
         canonical_url = enriched.get("url")
         if not isinstance(canonical_url, str) or not _valid_link(canonical_url):
@@ -547,7 +689,7 @@ def _decode_and_enrich_social_candidate(
             resolved_entity = social_accounts[resolved_handle]
         else:
             resolved_entity = current.entity
-        return replace(
+        updated = replace(
             current,
             url=canonical_url,
             account=resolved_handle,
@@ -557,19 +699,21 @@ def _decode_and_enrich_social_candidate(
             published_at=created_at if isinstance(created_at, datetime) and created_at.utcoffset() is not None else current.published_at,
             external_id=f"x:{post_id}",
         )
+        return updated, enriched
     if handle in trackers:
         resolved_entity = ""
     elif handle in social_accounts:
         resolved_entity = social_accounts[handle]
     else:
         resolved_entity = current.entity
-    return replace(
+    updated = replace(
         current,
         url=canonical_x_url,
         account=handle or current.account,
         entity=resolved_entity,
         external_id=f"x:{post_id}",
     )
+    return updated, None
 
 
 def _resolve_and_enrich_social_and_links(
@@ -596,12 +740,15 @@ def _resolve_and_enrich_social_and_links(
     )
     pre_decode_indices = set(prioritized_social[:MAX_SOCIAL_DECODES_PER_RUN])
     matched_decodes_used = 0
+    article_fetches_used = 0
+    skip_host_check = getattr(_sources, "_is_article_summary_skipped_host", None)
     alerts: list[Alert] = []
 
     for idx, candidate in enumerate(ordered):
         current = candidate
+        enriched_meta: dict | None = None
         if idx in pre_decode_indices:
-            enriched_candidate = _decode_and_enrich_social_candidate(
+            enriched_candidate, enriched_meta = _decode_and_enrich_social_candidate(
                 current,
                 cutoff=cutoff,
                 latest=latest,
@@ -629,7 +776,7 @@ def _resolve_and_enrich_social_and_links(
             and matched_decodes_used < MAX_MATCHED_DECODES_PER_RUN
         ):
             matched_decodes_used += 1
-            enriched_candidate = _decode_and_enrich_social_candidate(
+            enriched_candidate, enriched_meta = _decode_and_enrich_social_candidate(
                 current,
                 cutoff=cutoff,
                 latest=latest,
@@ -655,25 +802,42 @@ def _resolve_and_enrich_social_and_links(
                 current.verified and alert.category in {
                     "FED RATE", "US INFLATION", "SEC ACTION", "SEC 8-K", "REGULATORY", "EARNINGS",
                     "AI ACCESS", "AI PRICING", "AI RELEASE", "PRODUCT / CHIP", "DEAL / M&A",
-                    "FUNDING", "GOVERNANCE", "MAJOR NEWS", "CONTROVERSY", "AI LEAK",
+                    "FUNDING", "GOVERNANCE", "MAJOR NEWS", "CONTROVERSY", "AI LEAK", "AI RESEARCH",
                 }
             )
             if not (official_event or alert.category in {"AI POLICY", "SUPPLY CHAIN"}):
                 continue
 
         if current.kind == "social":
-            alert = _format_x_speaker_title(alert, current)
-        elif _is_google_news_article_url(alert.url) and matched_decodes_used < MAX_MATCHED_DECODES_PER_RUN:
-            decoded_url = _decode_google_news_url(alert.url, timeout=timeout)
-            matched_decodes_used += 1
-            if _valid_link(decoded_url) and not _is_google_news_article_url(decoded_url):
-                cleaned_decoded = _clean_url(decoded_url)
-                extra_keys = (f"url:{_digest(cleaned_decoded)}",) if cleaned_decoded else ()
-                alert = replace(
-                    alert,
-                    url=decoded_url,
-                    keys=tuple(dict.fromkeys((*alert.keys, *extra_keys))),
-                )
+            alert = _apply_social_alert_details(alert, current, enriched_meta)
+        else:
+            if _is_google_news_article_url(alert.url) and matched_decodes_used < MAX_MATCHED_DECODES_PER_RUN:
+                decoded_url = _decode_google_news_url(alert.url, timeout=timeout)
+                matched_decodes_used += 1
+                if _valid_link(decoded_url) and not _is_google_news_article_url(decoded_url):
+                    cleaned_decoded = _clean_url(decoded_url)
+                    extra_keys = (f"url:{_digest(cleaned_decoded)}",) if cleaned_decoded else ()
+                    alert = replace(
+                        alert,
+                        url=decoded_url,
+                        keys=tuple(dict.fromkeys((*alert.keys, *extra_keys))),
+                    )
+            summary = _clean_detail_text(alert.summary or current.summary)
+            if current.kind == "status" and summary.casefold() in {"major", "critical"}:
+                summary = ""
+            if (
+                current.kind == "news"
+                and len(summary) < 40
+                and article_fetches_used < MAX_ARTICLE_SUMMARY_FETCHES_PER_RUN
+                and not _is_google_news_article_url(alert.url)
+                and not (callable(skip_host_check) and skip_host_check(alert.url))
+            ):
+                article_fetches_used += 1
+                fetched = _fetch_article_summary(alert.url, timeout=min(timeout, 4.0))
+                if len(fetched) > len(summary):
+                    summary = fetched
+            if summary != alert.summary:
+                alert = replace(alert, summary=summary)
 
         alerts.append(alert)
     return alerts
@@ -742,6 +906,47 @@ class DeliveryCounts:
     importance_filtered: int = 0
 
 
+def _apply_importance_brief(alert: Alert, brief: str) -> Alert:
+    raw = (brief or "").strip()
+    if not raw:
+        return alert
+    if "\n" in raw:
+        line1, line2 = raw.split("\n", 1)
+        new_title = _clean_detail_text(line1)
+        new_summary = _clean_detail_text(line2)
+        if new_title:
+            return replace(alert, title=new_title, summary=new_summary)
+    sentences = _split_detail_sentences(raw)
+    if len(sentences) >= 2:
+        return replace(alert, title=sentences[0], summary=" ".join(sentences[1:]))
+    cleaned = _clean_detail_text(raw)
+    if cleaned:
+        return replace(alert, title=cleaned, summary="")
+    return alert
+
+
+def _apply_importance_filter(importance, alert: Alert) -> tuple[bool, Alert]:
+    if importance is None or alert.category in {"EARNINGS REMINDER", "FED RATE", "US INFLATION", "AI POLICY"}:
+        return True, alert
+    if hasattr(importance, "evaluate"):
+        try:
+            keep, brief = importance.evaluate(alert)
+        except Exception as error:
+            LOG.warning("Importance filter evaluation failed (%s); failing open.", type(error).__name__)
+            return True, alert
+        if not keep:
+            return False, alert
+        if isinstance(brief, str) and brief.strip():
+            alert = _apply_importance_brief(alert, brief)
+        return True, alert
+    try:
+        keep = bool(importance.allows(alert))
+    except Exception as error:
+        LOG.warning("Importance filter check failed (%s); failing open.", type(error).__name__)
+        return True, alert
+    return keep, alert
+
+
 def deliver(
     alerts: list[Alert], settings: Settings, notifier: Notifier, now: datetime, dry_run: bool,
     *, counts: DeliveryCounts | None = None,
@@ -767,7 +972,8 @@ def deliver(
             if tokens and any(tokens_similar(tokens, prior) for prior in local_stories.get(alert.entity, ())):
                 counts.duplicate += 1
                 continue
-            print(f"{_ntfy_title(alert)} | {_ntfy_body(alert)}")
+            dry_body = _ntfy_body(alert).replace("\n", " — ")
+            print(f"{_ntfy_title(alert)} | {dry_body}")
             local_keys.update(alert.keys)
             if len(tokens) >= SIMILAR_MIN_SHARED:
                 local_stories.setdefault(alert.entity, []).append(tokens)
@@ -808,11 +1014,8 @@ def deliver(
             if not channels:
                 counts.duplicate += 1
                 continue
-            if (
-                importance is not None
-                and alert.category not in {"EARNINGS REMINDER", "FED RATE", "US INFLATION", "AI POLICY"}
-                and not importance.allows(alert)
-            ):
+            keep, alert = _apply_importance_filter(importance, alert)
+            if not keep:
                 counts.importance_filtered += 1
                 continue
             alert_accepted = False

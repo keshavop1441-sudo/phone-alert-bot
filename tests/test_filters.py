@@ -1101,30 +1101,324 @@ class RuleTests(unittest.TestCase):
                 self.assertIsNotNone(alert)
                 self.assertEqual(alert.title, expected)
 
+    def test_recall_48h_countersuit_research_features_controversy_and_rss_fallback(self):
+        def event_keys(alert):
+            return {k for k in alert.keys if k.startswith("event:")}
+
+        # 1. MAJOR_NEWS lawsuit/countersuit plural & accuses-unlawfully fixes + dedup
+        cs_reuters = classify(candidate(
+            "OpenAI countersues Apple for stealing trade secrets",
+            source="Reuters", url="https://example.org/cs1",
+        ))
+        cs_ft = classify(candidate(
+            "OpenAI countersues Apple for stealing trade secrets",
+            source="Financial Times", url="https://example.org/cs2",
+        ))
+        cs_tc = classify(candidate(
+            "OpenAI's new countersuit accuses Apple of 'unlawfully pressuring vendors'",
+            source="TechCrunch", url="https://example.org/cs3",
+        ))
+        for alert in (cs_reuters, cs_ft, cs_tc):
+            self.assertIsNotNone(alert)
+            self.assertEqual((alert.entity, alert.category), ("OpenAI", "MAJOR NEWS"))
+            self.assertTrue(event_keys(alert))
+        self.assertEqual(event_keys(cs_reuters), event_keys(cs_ft))
+        self.assertEqual(event_keys(cs_reuters), event_keys(cs_tc))
+
+        # 2. AI RESEARCH in _news_match() + cross-outlet dedup + anti-noise
+        dca_hn = classify(candidate(
+            "Google's DeepCrossAttention achieves comparable model quality up to 3x faster",
+            source="Hacker News", summary="Hacker News (617 points)", url="https://example.org/r1",
+        ))
+        dca_dec = classify(candidate(
+            "Google's DeepCrossAttention achieves comparable model quality up to 3x faster in new paper",
+            source="The Decoder", url="https://example.org/r2",
+        ))
+        self.assertIsNotNone(dca_hn)
+        self.assertEqual((dca_hn.entity, dca_hn.category, dca_hn.urgency), ("Alphabet / Google", "AI RESEARCH", "HIGH"))
+        self.assertEqual(dca_hn.summary, "")
+        self.assertTrue(event_keys(dca_hn))
+        self.assertEqual(event_keys(dca_hn), event_keys(dca_dec))
+
+        hfe = classify(candidate(
+            "Google Deepmind's 'Humanity's First Exam' tests frontier AI reasoning",
+            source="The Decoder", url="https://example.org/r3",
+        ))
+        self.assertIsNotNone(hfe)
+        self.assertEqual((hfe.entity, hfe.category), ("Alphabet / Google", "AI RESEARCH"))
+        self.assertTrue(event_keys(hfe))
+
+        self_imp = classify(candidate(
+            "Google DeepMind chief says recent leap in AI capabilities is from self-improvement",
+            source="Financial Times", url="https://example.org/r4",
+        ))
+        self.assertIsNotNone(self_imp)
+        self.assertEqual((self_imp.entity, self_imp.category), ("Alphabet / Google", "AI RESEARCH"))
+
+        ds_scmp = classify(candidate(
+            "DeepSeek is China's latest developer to worry about losing control of AI",
+            source="South China Morning Post",
+            summary="A third-party safety evaluation of DeepSeek's flagship V4 Pro model highlighted new control risks. The post DeepSeek appeared first on SCMP",
+            url="https://example.org/r5",
+        ))
+        self.assertIsNotNone(ds_scmp)
+        self.assertEqual((ds_scmp.entity, ds_scmp.category), ("DeepSeek", "AI RESEARCH"))
+        self.assertTrue(event_keys(ds_scmp))
+        self.assertIn("V4 Pro", ds_scmp.summary)
+        self.assertNotIn("appeared first on", ds_scmp.summary)
+
+        for research_noise, src in (
+            ("How to implement Google's DeepCrossAttention in PyTorch", "Hacker News"),
+            ("Opinion: Google DeepMind's Humanity's First Exam misses the point", "Financial Times"),
+            ("Will Google DeepMind's Humanity's First Exam break AI?", "The Decoder"),
+            ("Claude Code sabotage: preliminary benchmarking", "Hacker News"),
+            ("Google's DeepCrossAttention achieves comparable model quality up to 3x faster", "RandomSpamBlog"),
+        ):
+            with self.subTest(research_noise=research_noise):
+                self.assertIsNone(classify(candidate(research_noise, source=src)))
+
+        # 3. Expanded AI_RELEASE, PRODUCT/CHIP, counterparty infra, and AI_EXPLICIT metering bugs
+        antigravity_dev = classify(candidate(
+            "Google develops Bundles and Agent creation for Antigravity",
+            source="TestingCatalog",
+        ))
+        self.assertIsNotNone(antigravity_dev)
+        self.assertEqual((antigravity_dev.entity, antigravity_dev.category), ("Alphabet / Google", "AI RELEASE"))
+
+        samsung_robot = classify(candidate(
+            "Samsung Electronics gears up for debut of its first humanoid robot",
+            source="Reuters",
+        ))
+        self.assertIsNotNone(samsung_robot)
+        self.assertEqual((samsung_robot.entity, samsung_robot.category), ("Samsung", "PRODUCT / CHIP"))
+
+        musk_google = classify(candidate(
+            "Musk says Google is interested in renting more computing capacity from SpaceX",
+            source="Reuters",
+        ))
+        self.assertIsNotNone(musk_google)
+        self.assertEqual((musk_google.entity, musk_google.category), ("Alphabet / Google", "DEAL / M&A"))
+        self.assertTrue(event_keys(musk_google))
+
+        acp_quota = classify(candidate(
+            "Google Antigravity ACP using 'custom-agent' consumes 4x quota per token",
+            source="Hacker News", summary="Hacker News (467 points)",
+        ))
+        self.assertIsNotNone(acp_quota)
+        self.assertEqual((acp_quota.entity, acp_quota.category), ("Alphabet / Google", "AI ACCESS"))
+        self.assertEqual(acp_quota.summary, "")
+
+        for retail_noise in (
+            "AMD's 12-core Ryzen 9 7900X drops to $315 at Newegg for Black Friday, $234 below its launch price",
+            "Nvidia RTX 5090 deal alert: lowest price ever, $200 off at Best Buy",
+            "Google updates guidance for developers using AI Studio",
+        ):
+            with self.subTest(retail_noise=retail_noise):
+                self.assertIsNone(classify(candidate(retail_noise, source="Tom's Hardware")))
+
+        # 4. CONTROVERSY & Smuggling fixes
+        for title, source, expected_entity in (
+            ("Anthropic denies claims that Claude sabotages competing AI labs", "TechCrunch", "Anthropic"),
+            ("Anthropic rejects claims that Claude sabotages developer workflows", "The Decoder", "Anthropic"),
+            ("Nvidia Blackwell Chips Turn Up at China Site Tied to Alice Huang", "Bloomberg", "Nvidia"),
+            ("Banned Nvidia Blackwell AI racks surface in China — data center tied to $14M loan and alleged spy Alice Huang", "Tom's Hardware", "Nvidia"),
+            ("Anthropic denies claims that Claude sabotages coding benchmarks", "TestingCatalog", "Anthropic"),
+        ):
+            with self.subTest(controversy_fix=title):
+                alert = classify(candidate(title, source=source))
+                self.assertIsNotNone(alert)
+                self.assertEqual((alert.entity, alert.category, alert.urgency), (expected_entity, "CONTROVERSY", "CRITICAL"))
+
+        # Bloomberg non-"banned" Blackwell China site dedups with Tom's Hardware banned racks
+        bl_smug = classify(candidate("Nvidia Blackwell Chips Turn Up at China Site Tied to Alice Huang", source="Bloomberg", url="https://example.org/sm1"))
+        th_smug = classify(candidate("Banned Nvidia Blackwell AI racks surface in China — data center tied to $14M loan", source="Tom's Hardware", url="https://example.org/sm2"))
+        self.assertEqual(event_keys(bl_smug), event_keys(th_smug))
+
+        # Distinct Anthropic safety controversies must NOT collide on alert.keys,
+        # while cross-outlet coverage of the same sabotage-denial story still dedups.
+        sab_tc = classify(candidate(
+            "Anthropic denies that Claude is 'trained to sabotage work'",
+            source="TechCrunch", url="https://example.org/sab1",
+        ))
+        sab_dec = classify(candidate(
+            "Anthropic rejects claims that Claude sabotages developer workflows",
+            source="The Decoder", url="https://example.org/sab2",
+        ))
+        metr_dec = classify(candidate(
+            "UK Parliament demands unredacted METR safety report after Anthropic redacts most of the evidence",
+            source="The Decoder", url="https://example.org/metr1",
+        ))
+        self.assertIsNotNone(sab_tc)
+        self.assertIsNotNone(sab_dec)
+        self.assertIsNotNone(metr_dec)
+        self.assertEqual(event_keys(sab_tc), event_keys(sab_dec))
+        self.assertTrue(set(sab_tc.keys).isdisjoint(set(metr_dec.keys)))
+
+        # 5. Tier-1 / trusted direct RSS lead-sentence summary fallback
+        crypto_decoder = classify(candidate(
+            "Cryptography panel warns AI labs cracked a decades-old security barrier",
+            summary="An Anthropic engineer detailed how Claude cracked a decades-old cryptographic barrier at a security panel. more…",
+            source="The Decoder",
+        ))
+        self.assertIsNotNone(crypto_decoder)
+        self.assertEqual((crypto_decoder.entity, crypto_decoder.category), ("Anthropic", "AI RESEARCH"))
+        self.assertEqual(crypto_decoder.title, "Cryptography panel warns AI labs cracked a decades-old security barrier")
+        self.assertIn("Anthropic engineer", crypto_decoder.summary)
+        self.assertFalse(crypto_decoder.summary.endswith("more…"))
+
+        archive_decoder = classify(candidate(
+            "22-minute archive find uncovers hidden frontier model traces",
+            summary="Researchers discovered OpenAI's unreleased GPT-6.2 Astra in a public archive before it was pulled 22 minutes later. [...]",
+            source="The Decoder",
+        ))
+        self.assertIsNotNone(archive_decoder)
+        self.assertEqual((archive_decoder.entity, archive_decoder.category), ("OpenAI", "AI LEAK"))
+        self.assertTrue(event_keys(archive_decoder))
+        self.assertFalse(archive_decoder.summary.endswith("[...]"))
+
+        for blocked_fallback_title, fb_summary, src in (
+            ("Will AI labs lose control soon?", "DeepSeek submitted V4 Pro to a third-party safety evaluation.", "The Decoder"),
+            ("Opinion: AI labs are moving too fast", "Anthropic launched Claude 5 today.", "Financial Times"),
+            ("Black Friday tech deals roundup", "Nvidia launches Blackwell Ultra server.", "Tom's Hardware"),
+            ("22-minute archive find uncovers hidden frontier model traces", "OpenAI's unreleased GPT-6.2 Astra spotted in archive.", "RandomSpamBlog"),
+        ):
+            with self.subTest(blocked_fallback=blocked_fallback_title):
+                self.assertIsNone(classify(candidate(blocked_fallback_title, summary=fb_summary, source=src)))
+
+    def test_social_recall_upgrades_and_weekly_digest_suppression(self):
+        # @btibor91 weekly roundup MUST be suppressed
+        weekly_roundup = (
+            "OpenAI and Anthropic this week: GPT-6.2 Astra updates, Claude 5 benchmarks, "
+            "and everything else that shipped (Week 48, 2026). " + ("Details on weekly releases. " * 40)
+        )
+        self.assertIsNone(classify(candidate(
+            weekly_roundup, kind="social", account="@btibor91", source="X: AI Trackers", verified=True,
+        )))
+        self.assertIsNone(classify(candidate(
+            "Weekly roundup: OpenAI launches GPT-6.2 and Anthropic ships Claude Code updates.",
+            kind="social", account="@OpenAI", source="X", verified=True,
+        )))
+
+        # @legit_api stealth testing ckpt leak
+        legit = classify(candidate(
+            "Anthropic has added a new Opus Next ckpt in stealth testing ahead of launch.",
+            kind="social", account="@legit_api", source="X: AI Trackers", verified=True,
+        ))
+        self.assertIsNotNone(legit)
+        self.assertEqual((legit.entity, legit.category), ("Anthropic", "AI LEAK"))
+
+        # @testingcatalog upcoming subscription support
+        tc = classify(candidate(
+            "Google AI subscription support is coming to OpenClaw from December 2.",
+            kind="social", account="@testingcatalog", source="X: AI Trackers", verified=True,
+        ))
+        self.assertIsNotNone(tc)
+        self.assertEqual((tc.entity, tc.category), ("Alphabet / Google", "AI LEAK"))
+
+        # @nvidiaai Nemotron-Labs-VisualCreation release + Test-time Baking research
+        nv_release = classify(candidate(
+            "Visual creation has joined the Nemotron family! Nemotron-Labs-VisualCreation pairs a new image model with a diffusion decoder.",
+            kind="social", account="@nvidiaai", source="X", verified=True,
+        ))
+        self.assertIsNotNone(nv_release)
+        self.assertEqual((nv_release.entity, nv_release.category), ("Nvidia", "AI RELEASE"))
+        self.assertTrue(any(k.startswith("event:") for k in nv_release.keys))
+
+        nv_research = classify(candidate(
+            "Test-time Baking from @NVIDIA Research compiles prompts into model weights at inference time.",
+            kind="social", account="@nvidiaai", source="X", verified=True,
+        ))
+        self.assertIsNotNone(nv_research)
+        self.assertEqual((nv_research.entity, nv_research.category), ("Nvidia", "AI RESEARCH"))
+
+        # @_mohansolo official account ban clarification
+        mohan = classify(candidate(
+            "Just to make clear what happened here: the account ban was related to account inactivity, not Antigravity usage.",
+            kind="social", account="@_mohansolo", source="X", verified=True,
+        ))
+        self.assertIsNotNone(mohan)
+        self.assertEqual((mohan.entity, mohan.category), ("Alphabet / Google", "AI ACCESS"))
+
+        # Status alerts must not copy severity token ("major"/"critical") into Alert.summary
+        status_alert = classify(candidate(
+            "Claude API experiencing major outage",
+            kind="status", entity="Anthropic", summary="major", verified=True,
+        ))
+        self.assertIsNotNone(status_alert)
+        self.assertEqual(status_alert.summary, "")
+
 
 class ScoreTests(unittest.TestCase):
     def setUp(self):
-        self.alert = classify(candidate("Nvidia reports quarterly earnings of $2 per share"))
+        self.alert = classify(candidate(
+            "Nvidia reports quarterly earnings of $2 per share",
+            summary="Data center revenue jumped 62% YoY on Blackwell demand.",
+        ))
         self.scorer = ImportanceFilter(SimpleNamespace(
             llm_api_url="https://example.org/v1/chat/completions",
             llm_api_key="dummy", llm_model="fixture", http_timeout=3,
         ))
 
     @patch("filters.requests.post")
-    def test_scores_and_invalid_responses(self, post):
+    def test_evaluate_json_scores_brief_and_context_prompt(self, post):
         reply = Mock(status_code=200)
         post.return_value = reply
-        for text, expected in (("10", True), (" 8\n", True), ("7", False), ("8 out of 10", False), ("99", False)):
-            with self.subTest(text=text):
-                reply.json.return_value = {"choices": [{"message": {"content": text}}]}
-                self.assertEqual(self.scorer.allows(self.alert), expected)
+
+        reply.json.return_value = {"choices": [{"message": {"content": (
+            '{"score": 9, "brief": "Nvidia beats Q3 estimates. Data center revenue surged 62% on Blackwell demand."}'
+        )}}]}
+        keep, brief = self.scorer.evaluate(self.alert)
+        self.assertTrue(keep)
+        self.assertEqual(brief, "Nvidia beats Q3 estimates. Data center revenue surged 62% on Blackwell demand.")
+        self.assertTrue(self.scorer.allows(self.alert))
+
+        sent_user = post.call_args.kwargs["json"]["messages"][1]["content"]
+        self.assertIn("Entity: Nvidia", sent_user)
+        self.assertIn("Category: EARNINGS", sent_user)
+        self.assertIn("Context: Data center revenue jumped 62% YoY on Blackwell demand.", sent_user)
         self.assertEqual(post.call_args.kwargs["timeout"], 3)
         self.assertFalse(post.call_args.kwargs["allow_redirects"])
 
-    @patch("filters.requests.post", side_effect=requests.Timeout)
-    def test_endpoint_failure_discards_unscored_alert(self, post):
+        # Markdown fenced JSON at threshold 7 passes and truncates brief <= 280 chars
+        long_brief = "Nvidia reports Q3 earnings. " + ("Blackwell demand exceeded expectations across cloud providers. " * 6)
+        reply.json.return_value = {"choices": [{"message": {"content": (
+            f'```json\n{{"score": 7, "brief": "{long_brief}"}}\n```'
+        )}}]}
+        keep, brief = self.scorer.evaluate(self.alert)
+        self.assertTrue(keep)
+        self.assertTrue(brief)
+        self.assertLessEqual(len(brief), 280)
+
+        # Score below threshold 7 discards
+        reply.json.return_value = {"choices": [{"message": {"content": '{"score": 6, "brief": "Minor update."}'}}]}
+        self.assertEqual(self.scorer.evaluate(self.alert), (False, ""))
+        self.assertFalse(self.scorer.allows(self.alert))
+
+        # Plain integer fallback stays supported
+        for text, expected in (("10", (True, "")), (" 7\n", (True, "")), ("6", (False, ""))):
+            with self.subTest(plain_score=text):
+                reply.json.return_value = {"choices": [{"message": {"content": text}}]}
+                self.assertEqual(self.scorer.evaluate(self.alert), expected)
+
+    @patch("filters.requests.post")
+    def test_evaluate_fails_open_on_invalid_payload_http_error_or_timeout(self, post):
+        reply = Mock(status_code=200)
+        post.return_value = reply
+        for bad in ("8 out of 10", "99", '{"score": 0}', '{"score": true}', "not json"):
+            with self.subTest(bad=bad):
+                reply.json.return_value = {"choices": [{"message": {"content": bad}}]}
+                with self.assertLogs("filters", level="WARNING"):
+                    self.assertEqual(self.scorer.evaluate(self.alert), (True, ""))
+                    self.assertTrue(self.scorer.allows(self.alert))
+
+        post.return_value = Mock(status_code=503)
         with self.assertLogs("filters", level="WARNING"):
-            self.assertFalse(self.scorer.allows(self.alert))
+            self.assertEqual(self.scorer.evaluate(self.alert), (True, ""))
+
+        post.side_effect = requests.Timeout
+        with self.assertLogs("filters", level="WARNING"):
+            self.assertEqual(self.scorer.evaluate(self.alert), (True, ""))
+            self.assertTrue(self.scorer.allows(self.alert))
 
 
 if __name__ == "__main__":
