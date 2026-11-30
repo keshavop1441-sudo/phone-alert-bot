@@ -57,6 +57,9 @@ class BotTests(unittest.TestCase):
         article_patcher = patch("bot._sources.fetch_article_summary", return_value="")
         article_patcher.start()
         self.addCleanup(article_patcher.stop)
+        gloss_patcher = patch("bot._sources.fetch_entity_gloss", return_value="", create=True)
+        gloss_patcher.start()
+        self.addCleanup(gloss_patcher.stop)
 
     def test_major_lookback_recovers_late_official_events_and_policy_without_old_commentary(self):
         published = NOW - timedelta(hours=9)
@@ -905,7 +908,8 @@ class BotTests(unittest.TestCase):
 
         openai_alert = by_entity[("OpenAI", "AI ACCESS")]
         self.assertEqual(openai_alert.url, "https://x.com/thsottiaux/status/2125784147889393806")
-        self.assertTrue(openai_alert.title.startswith("Tibo (OpenAI): "))
+        self.assertTrue(openai_alert.title.startswith("Tibo (OpenAI) said "))
+        self.assertNotIn("Tibo (OpenAI):", openai_alert.title)
         self.assertIn("40% faster", openai_alert.title)
 
         tracker_alert = by_entity[("Alphabet / Google", "AI LEAK")]
@@ -1014,12 +1018,14 @@ class BotTests(unittest.TestCase):
         self.assertEqual(len(alerts_casual), 1)
         self.assertEqual(alerts_casual[0].url, "https://x.com/_mohansolo/status/2126500000000000001")
         self.assertNotIn("news.google.com", alerts_casual[0].url)
-        self.assertTrue(alerts_casual[0].title.startswith("Varun Mohan: "))
+        self.assertTrue(alerts_casual[0].title.startswith("Varun Mohan announced "))
+        self.assertNotIn("Varun Mohan:", alerts_casual[0].title)
 
         self.assertEqual(len(alerts_post_match), 1)
         self.assertEqual(alerts_post_match[0].url, "https://x.com/bcherny/status/2126500000000000002")
         self.assertNotIn("news.google.com", alerts_post_match[0].url)
-        self.assertTrue(alerts_post_match[0].title.startswith("Boris Cherny: "))
+        self.assertTrue(alerts_post_match[0].title.startswith("Boris Cherny announced "))
+        self.assertNotIn("Boris Cherny:", alerts_post_match[0].title)
 
     def test_entity_extra_tokens_and_speaker_prefix_semantic_dedup(self):
         # Both legacy @handle: and plain-English Speaker: prefixes are ignored by _story_tokens so X & Reuters deduplicate.
@@ -1222,7 +1228,7 @@ class BotTests(unittest.TestCase):
             "Anthropic launched new safety evals.",
         )
 
-    def test_social_note_tweet_splits_lead_and_appends_quote_context(self):
+    def test_social_note_tweet_splits_lead_and_drops_raw_re_dialogue(self):
         gnews_url = "https://news.google.com/rss/articles/CBMiQUOTE1"
         candidate = Candidate(
             title="Today we are launching Claude Code remote teams...",
@@ -1255,14 +1261,18 @@ class BotTests(unittest.TestCase):
         alert = alerts[0]
         self.assertEqual(
             alert.title,
-            "Boris Cherny: We just shipped Claude Code remote team workspaces for all Pro and Max plans.",
+            "Boris Cherny announced Claude Code remote team workspaces for all Pro and Max plans.",
         )
         self.assertIn("share MCP server configs and audit trails", alert.summary)
-        self.assertIn("(Re: Our team has been waiting for shared Claude Code MCP configs all quarter.)", alert.summary)
+        self.assertNotIn("(Re:", alert.summary)
         self.assertNotIn("@devlead", alert.summary)
+        body = _ntfy_body(alert)
+        self.assertNotIn("\n", body)
+        self.assertNotIn("Boris Cherny:", body)
+        self.assertIn("share MCP server configs and audit trails", body)
 
-    def test_news_summary_enrichment_preserves_rss_and_caps_article_fetches_at_eight(self):
-        # 1. Rich multi-sentence RSS summary (>= 180 chars) is cleaned and kept with zero HTTP fetches.
+    def test_post_dedup_article_fetch_never_starves_github_and_caps_at_eight(self):
+        # 1. Rich multi-sentence RSS summary (>= 320 chars with concrete facts) needs zero HTTP fetches.
         rich = Candidate(
             title="Nvidia acquires Run:ai to expand AI cluster orchestration",
             url="https://techcrunch.example/nvidia-runai",
@@ -1271,62 +1281,133 @@ class BotTests(unittest.TestCase):
             published_at=NOW - timedelta(minutes=5),
             summary=(
                 "The $700M acquisition strengthens Nvidia's GPU scheduling stack for hyperscalers and enterprise "
-                "cloud operators. Run:ai's Kubernetes orchestration layer boosts cluster utilization by up to 2x "
-                "across multi-tenant inference workloads. The post Nvidia appeared first on TechCrunch"
+                "cloud operators across multi-region Kubernetes fleets. Run:ai's workload orchestration layer "
+                "boosts cluster utilization by up to 2x across multi-tenant inference workloads while reducing "
+                "idle GPU capacity by 45% for enterprise AI teams. The post Nvidia appeared first on TechCrunch"
             ),
             verified=False,
         )
         with patch("bot._sources.fetch_article_summary") as mock_fetch:
             alerts = _candidate_alerts([rich], self.settings, NOW)
+            deliver(alerts, self.settings, self.notifier, NOW, False)
         mock_fetch.assert_not_called()
         self.assertEqual(len(alerts), 1)
         self.assertIn("The $700M acquisition strengthens Nvidia's GPU scheduling stack", alerts[0].summary)
         self.assertNotIn("appeared first on", alerts[0].summary)
 
-        # 2. Short vague TechCrunch RSS blurb (< 180 chars) fetches richer article pool so Line 2 picks concrete facts.
+        # 2. Vague TechCrunch RSS blurb (< 320 chars, even if >= 180 chars!) fetches deeper article paragraphs
+        # on the surviving winner so single-heading synthesis picks concrete facts instead of snarky/vague opener.
         vague_tc = Candidate(
             title="Anthropic denies that Claude is 'trained to sabotage work'",
             url="https://techcrunch.com/2026/11/29/anthropic-denies-claude-sabotage/",
             source="TechCrunch",
             kind="news",
             published_at=NOW - timedelta(minutes=4),
-            summary="Anthropic has been trying to address accusations that its Claude AI models are sabotaging user work.",
+            summary=(
+                "Anthropic has been trying to address accusations that its Claude AI models are sabotaging user work "
+                "across several online developer forums and social media threads over the past several days."
+            ),
             verified=False,
         )
         fetched_pool = (
             "Anthropic has been trying to address accusations that its Claude AI models are sabotaging user work. "
+            "For example, Pietro Schirano, a startup founder, claimed Claude sabotaged research. "
             "An independent evaluation across 295 coding test sessions found no evidence of sabotage, and Claude completed more tasks with AI context."
         )
+        self.notifier.send.reset_mock()
         with patch("bot._sources.fetch_article_summary", return_value=fetched_pool) as mock_fetch:
             tc_alerts = _candidate_alerts([vague_tc], self.settings, NOW)
+            mock_fetch.assert_not_called()  # Never fetched before dedup!
+            deliver(tc_alerts, self.settings, self.notifier, NOW, False)
         mock_fetch.assert_called_once()
-        tc_body = _ntfy_body(tc_alerts[0])
+        delivered_tc = self.notifier.send.call_args.args[1]
+        tc_body = _ntfy_body(delivered_tc)
+        self.assertNotIn("\n", tc_body)
         self.assertIn("295 coding test sessions found no evidence of sabotage", tc_body)
+        self.assertNotIn("Pietro Schirano", tc_body)
         self.assertNotIn("has been trying to address", tc_body)
 
-        # 3. Ten thin Hacker News / bare news matches trigger at most 8 article summary HTTP fetches.
-        thin_candidates = [
-            Candidate(
-                title=f"Nvidia unveils Rubin Ultra GPU variant {i}",
-                url=f"https://openblog.example/rubin-{i}",
+        # 3. Duplicates & entity-capped candidates NEVER starve an open-web winner like GitHub #1890!
+        nvda_topics = (
+            "Nvidia unveils Rubin Ultra GPU rack architecture",
+            "Nvidia signs $5B sovereign cloud contract in Europe",
+            "Nvidia expands HBM4 supplier qualification with SK Hynix",
+            "Nvidia launches Blackwell inference networking switch",
+            "Nvidia opens automotive simulation lab in Munich",
+            "Nvidia releases CUDA quantum compiler toolkit",
+            "Nvidia partners with Foxconn on liquid cooling racks",
+            "Nvidia announces robotics foundation model updates",
+            "Nvidia unveils Rubin Ultra GPU rack architecture",  # duplicate
+            "Nvidia unveils Rubin Ultra GPU rack architecture",  # duplicate
+        )
+        capped_dupes = [
+            Alert(
+                title=topic,
+                url=f"https://openblog.example/nvda-{i}",
+                entity="Nvidia",
+                category="PRODUCT / CHIP",
+                urgency="HIGH",
                 source="TechCrunch",
-                kind="news",
+                keys=(f"url:nvda-{i}",),
                 published_at=NOW - timedelta(minutes=i + 1),
-                summary=f"Hacker News ({500 + i} points)",
-                verified=False,
+                summary="",
             )
-            for i in range(10)
+            for i, topic in enumerate(nvda_topics)
         ]
+        gh_winner = Alert(
+            title='Google Antigravity ACP using "custom-agent" consumes 4x quota per token',
+            url="https://github.com/google-antigravity/antigravity-cli/issues/1890",
+            entity="Alphabet / Google",
+            category="AI ACCESS",
+            urgency="HIGH",
+            source="Hacker News",
+            keys=("url:gh-1890",),
+            published_at=NOW - timedelta(minutes=15),
+            summary="",
+        )
+        self.notifier.send.reset_mock()
+        with patch(
+            "bot._sources.fetch_article_summary",
+            side_effect=lambda url, timeout=4.0: (
+                "Starting in agy 1.5.17, running custom-agent consumes 4.00x Gemini weekly quota per token compared to 1.5.16, while the default agent is unaffected."
+                if "issues/1890" in url
+                else f"Benchmark breakdown for {url.rsplit('/', 1)[-1]} showing 3x throughput gains."
+            ),
+        ) as mock_fetch:
+            delivered, errors = deliver([*capped_dupes, gh_winner], self.settings, self.notifier, NOW, False)
+        self.assertEqual((delivered, errors), (3, 0))  # 2 Nvidia (capped) + 1 GitHub winner
+        self.assertEqual(mock_fetch.call_count, 3)  # Zero fetches wasted on the 8 capped Nvidia alerts!
+        sent_by_url = {call.args[1].url: call.args[1] for call in self.notifier.send.call_args_list}
+        gh_body = _ntfy_body(sent_by_url[gh_winner.url])
+        self.assertNotIn("\n", gh_body)
+        self.assertIn("4.00x Gemini weekly quota per token compared to 1.5.16", gh_body)
+
+        # 4. Ten distinct surviving winners across entities still cap article fetches strictly at 8/run.
+        distinct_entities = ("Nvidia", "AMD", "Intel", "Meta", "Microsoft", "OpenAI", "Anthropic", "Amazon", "Samsung", "Micron")
+        ten_winners = [
+            Alert(
+                title=f"{ent} unveils next-generation AI platform",
+                url=f"https://openblog.example/{ent.lower()}-launch",
+                entity=ent,
+                category="PRODUCT / CHIP",
+                urgency="HIGH",
+                source="TechCrunch",
+                keys=(f"url:cap-{i}",),
+                published_at=NOW - timedelta(minutes=i + 1),
+                summary="",
+            )
+            for i, ent in enumerate(distinct_entities)
+        ]
+        self.notifier.send.reset_mock()
         with patch(
             "bot._sources.fetch_article_summary",
             side_effect=lambda url, timeout=4.0: f"Detailed benchmark breakdown for {url.rsplit('/', 1)[-1]} showing 3x throughput gains.",
         ) as mock_fetch:
-            thin_alerts = _candidate_alerts(thin_candidates, self.settings, NOW)
-        self.assertEqual(len(thin_alerts), 10)
+            delivered, errors = deliver(ten_winners, self.settings, self.notifier, NOW + timedelta(minutes=5), False)
+        self.assertEqual((delivered, errors), (10, 0))
         self.assertEqual(mock_fetch.call_count, 8)
-        self.assertEqual(sum(bool(a.summary) for a in thin_alerts), 8)
-        self.assertIn("3x throughput gains", thin_alerts[0].summary)
-        self.assertEqual(thin_alerts[-1].summary, "")
+        sent_alerts = [call.args[1] for call in self.notifier.send.call_args_list]
+        self.assertEqual(sum(bool(a.summary) for a in sent_alerts), 8)
 
     def test_dry_run_shows_both_headline_and_explanatory_detail(self):
         rich_alert = Alert(
@@ -1363,10 +1444,10 @@ class BotTests(unittest.TestCase):
         alert_drop = replace(ALERT, keys=("url:drop",), title="Nvidia updates driver notes")
         alert_err = replace(ALERT, keys=("url:err",), title="AMD launches MI400 accelerator", entity="AMD")
 
-        # 1. evaluate() returning (keep, brief) applies brief cleanly and drops keep=False.
+        # 1. evaluate() returning (keep, heading) sets editorial=True with single heading in title & summary=""!
         judge_v2 = Mock()
         judge_v2.evaluate.side_effect = [
-            (True, "Nvidia unveils Rubin GPU.\nShips with 288GB HBM4 memory and 3x inference speed."),
+            (True, "Nvidia unveils Rubin GPU — ships with 288GB HBM4 memory and 3x inference speed"),
             (False, ""),
             RuntimeError("upstream 503"),
         ]
@@ -1374,12 +1455,39 @@ class BotTests(unittest.TestCase):
             delivered, errors = deliver([alert_keep, alert_drop, alert_err], llm_settings, self.notifier, NOW, False)
         self.assertEqual((delivered, errors), (2, 0))
         sent = [call.args[1] for call in self.notifier.send.call_args_list]
-        self.assertEqual(sent[0].title, "Nvidia unveils Rubin GPU.")
-        self.assertEqual(sent[0].summary, "Ships with 288GB HBM4 memory and 3x inference speed.")
+        self.assertEqual(sent[0].title, "Nvidia unveils Rubin GPU — ships with 288GB HBM4 memory and 3x inference speed")
+        self.assertEqual(sent[0].summary, "")
+        self.assertTrue(getattr(sent[0], "editorial", False))
+        self.assertEqual(_ntfy_body(sent[0]), sent[0].title)
         # Error fails open so alert_err still delivers untouched.
         self.assertEqual(sent[1], alert_err)
 
-        # 2. Legacy filter with only allows() still works as fallback.
+        # 2. --with-llm combined with --dry-run previews LLM headings without sending or creating state.
+        dry_judge = Mock()
+        dry_judge.evaluate.return_value = (
+            True,
+            "OpenAI acquires Orchestra Bio (a clinical-trial AI biotech startup) to expand healthcare research",
+        )
+        dry_alert = Alert(
+            "OpenAI acquires Orchestra Bio",
+            "https://reuters.example/openai-orchestra",
+            "OpenAI",
+            "DEAL / M&A",
+            "HIGH",
+            "Reuters",
+            ("url:oa-llm-dry",),
+        )
+        output = StringIO()
+        with patch("bot.ImportanceFilter", return_value=dry_judge), redirect_stdout(output):
+            result = deliver([dry_alert], self.settings, self.notifier, NOW, True, with_llm=True)
+        self.assertEqual(result, (0, 0))
+        self.assertIn(
+            "OpenAI acquires Orchestra Bio (a clinical-trial AI biotech startup) to expand healthcare research",
+            output.getvalue(),
+        )
+        dry_judge.evaluate.assert_called_once()
+
+        # 3. Legacy filter with only allows() still works as fallback.
         self.notifier.send.reset_mock()
         legacy_alert = replace(ALERT, keys=("url:legacy",), title="Intel announces 18A fab milestone", entity="Intel")
         legacy_judge = Mock(spec=["allows"])
@@ -1497,8 +1605,8 @@ class BotTests(unittest.TestCase):
             },
         }
         gh_prose = (
-            "When running Google Antigravity via ACP with a custom-agent profile, each tool call is billed four times, "
-            "exhausting user quota 4x faster than normal CLI sessions."
+            "Starting in agy 1.5.17, running custom-agent consumes 4.00x Gemini weekly quota per token "
+            "compared to 1.5.16, while the default agent is unaffected."
         )
 
         with (
@@ -1507,26 +1615,33 @@ class BotTests(unittest.TestCase):
             patch("bot._sources.fetch_article_summary", return_value=gh_prose),
         ):
             alerts = _candidate_alerts(candidates, self.settings, NOW)
+            deliver(alerts, self.settings, self.notifier, NOW, False)
 
-        by_url = {alert.url: alert for alert in alerts}
-        self.assertEqual(len(by_url), 5)
+        by_url = {call.args[1].url: call.args[1] for call in self.notifier.send.call_args_list}
+        # Note: Alphabet / Google has 3 alerts (mohan, tc, gh) so entity cap keeps top 2 (both AI ACCESS: mohan & gh)!
+        self.assertIn(decoded_map[mohan_gnews], by_url)
+        self.assertIn(decoded_map[legit_gnews], by_url)
+        self.assertIn(decoded_map[nvidia_gnews], by_url)
+        self.assertIn("https://github.com/google-antigravity/antigravity-cli/issues/1890", by_url)
 
         mohan_body = _ntfy_body(by_url[decoded_map[mohan_gnews]])
         self.assertEqual(
             mohan_body,
-            "Varun Mohan: The account ban was related to account inactivity and trial activation after a long time and not Antigravity usage.",
+            "Varun Mohan clarified that the account ban was related to account inactivity and trial activation after a long time, not Antigravity usage.",
         )
+        self.assertNotIn("\n", mohan_body)
+        self.assertNotIn("Varun Mohan:", mohan_body)
         self.assertNotIn("Will continue to take", mohan_body)
         self.assertNotIn("@_mohansolo", mohan_body)
 
         legit_body = _ntfy_body(by_url[decoded_map[legit_gnews]])
-        legit_lines = legit_body.splitlines()
-        self.assertEqual(len(legit_lines), 2)
-        self.assertEqual(legit_lines[0], "Anthropic has added a new Opus Next test checkpoint in stealth testing")
+        self.assertNotIn("\n", legit_body)
+        self.assertTrue(legit_body.startswith("Anthropic has added a new Opus Next test checkpoint in stealth testing — "))
         self.assertNotIn("@legit_api", legit_body)
         self.assertNotIn("ckpt", legit_body.lower())
         self.assertNotIn("xhigh", legit_body.lower())
-        self.assertIn("thinking budget of 30 on max-effort mode", legit_lines[1])
+        self.assertIn("thinking budget of 30 on max-effort mode", legit_body)
+        self.assertLessEqual(len(legit_body), 320)
 
         nvidia_body = _ntfy_body(by_url[decoded_map[nvidia_gnews]])
         self.assertEqual(
@@ -1534,24 +1649,28 @@ class BotTests(unittest.TestCase):
             "Nemotron-Labs-VisualCreation pairs a new image model with an agent that uses visual tokens "
             "and code to create images and editable visual artifacts.",
         )
+        self.assertNotIn("\n", nvidia_body)
         self.assertNotIn("@nvidiaai", nvidia_body)
         self.assertNotIn("joined the Nemotron family", nvidia_body)
 
-        tc_body = _ntfy_body(by_url[decoded_map[tc_gnews]])
-        tc_lines = tc_body.splitlines()
-        self.assertEqual(len(tc_lines), 2)
-        self.assertEqual(tc_lines[0], "Google AI subscription support is coming to OpenClaw from December 2, it seems.")
-        self.assertEqual(tc_lines[1], "Besides that, we know that Google AI sub support is in the works on Hermes as well.")
+        tc_alert = next(a for a in alerts if a.url == decoded_map[tc_gnews])
+        tc_body = _ntfy_body(tc_alert)
+        self.assertNotIn("\n", tc_body)
+        self.assertEqual(
+            tc_body,
+            "Google AI subscription support is coming to OpenClaw from December 2, it seems — "
+            "Besides that, we know that Google AI sub support is in the works on Hermes as well.",
+        )
         self.assertNotIn("@testingcatalog", tc_body)
         self.assertNotIn("> ", tc_body)
 
         gh_body = _ntfy_body(by_url["https://github.com/google-antigravity/antigravity-cli/issues/1890"])
-        gh_lines = gh_body.splitlines()
-        self.assertEqual(len(gh_lines), 2)
-        self.assertEqual(gh_lines[0], 'Google Antigravity agent protocol (ACP) using "custom-agent" consumes 4x quota per token')
-        self.assertIn("billed four times, exhausting user quota 4x faster", gh_lines[1])
+        self.assertNotIn("\n", gh_body)
+        self.assertTrue(gh_body.startswith('Google Antigravity agent protocol (ACP) using "custom-agent" consumes 4x quota per token — '))
+        self.assertIn("4.00x Gemini weekly quota per token compared to 1.5.16", gh_body)
+        self.assertLessEqual(len(gh_body), 320)
 
-    def test_social_quote_extraction_drops_raw_handles_chatter_and_promo_repeats(self):
+    def test_social_quote_extraction_drops_raw_handles_chatter_and_re_dialogue(self):
         mohan_url = "https://news.google.com/rss/articles/CBMiMOHANQUOTE"
         nvidia_url = "https://news.google.com/rss/articles/CBMiNVIDIAQUOTE"
         candidates = [
@@ -1623,26 +1742,30 @@ class BotTests(unittest.TestCase):
 
         by_url = {alert.url: alert for alert in alerts}
 
+        # Varun Mohan: clean third-person news heading with ZERO "(Re: ...)" dialogue or first-person reply paste!
         mohan_body = _ntfy_body(by_url[decoded[mohan_url]])
-        mohan_lines = mohan_body.splitlines()
-        self.assertEqual(len(mohan_lines), 2)
+        self.assertNotIn("\n", mohan_body)
         self.assertNotIn("@itsnoahd", mohan_body)
+        self.assertNotIn("(Re:", mohan_body)
+        self.assertNotIn("Varun Mohan:", mohan_body)
         self.assertNotIn("Update on this", mohan_body)
+        self.assertNotIn("I am back in action", mohan_body)
         self.assertNotIn("did not expect", mohan_body.lower())
         self.assertNotIn("And as such", mohan_body)
-        self.assertEqual(mohan_lines[1], "(Re: This account has since been unbanned and I am back in action.)")
-
-        nvidia_body = _ntfy_body(by_url[decoded[nvidia_url]])
-        nvidia_lines = nvidia_body.splitlines()
-        self.assertEqual(len(nvidia_lines), 2)
-        self.assertNotIn("@Kongkong", nvidia_body)
-        self.assertNotIn("🎨", nvidia_body)
         self.assertEqual(
-            nvidia_lines[1],
-            "(Re: Today we're sharing our first Nemotron image model for non-commercial research and evaluation.)",
+            mohan_body,
+            "Varun Mohan clarified that the account ban was related to account inactivity and trial activation after a long time, not Antigravity usage.",
         )
 
-    def test_fuse_sibling_summaries_enriches_paywalled_winner_without_cross_pollination(self):
+        # Nvidia: factual release scope from quote is woven cleanly as third-person prose with ZERO "(Re: ...)"!
+        nvidia_body = _ntfy_body(by_url[decoded[nvidia_url]])
+        self.assertNotIn("\n", nvidia_body)
+        self.assertNotIn("@Kongkong", nvidia_body)
+        self.assertNotIn("(Re:", nvidia_body)
+        self.assertNotIn("🎨", nvidia_body)
+        self.assertIn("first Nemotron image model for non-commercial research and evaluation", nvidia_body)
+
+    def test_fuse_sibling_summaries_enriches_paywalled_winner_and_pr_fluff_aws_quick(self):
         reuters_winner = Alert(
             title="Taiwan's Gigabyte traces banned Nvidia chips reportedly in China to Malaysian customer",
             url="https://www.reuters.com/technology/gigabyte-traces-banned-nvidia-chips-2026-11-24/",
@@ -1702,12 +1825,60 @@ class BotTests(unittest.TestCase):
         self.assertEqual(fused[0].source, "Reuters")
         self.assertIn("authorized Malaysian distributor", fused[0].summary)
         body = _ntfy_body(fused[0])
-        self.assertEqual(len(body.splitlines()), 2)
-        self.assertEqual(body.splitlines()[0], reuters_winner.title)
-        self.assertIn("Malaysian distributor", body.splitlines()[1])
+        self.assertNotIn("\n", body)
+        self.assertIn("Gigabyte (a server maker)", body)
+        self.assertIn("Malaysian distributor", body)
+        self.assertLessEqual(len(body), 320)
 
         # Unrelated Nvidia story (empty summary) does NOT inherit unrelated Rubin or Gigabyte summaries.
         self.assertEqual(fused[3].summary, "")
+
+        # AWS Quick regression: even when AWS News has 161 chars of PR fluff, CNBC sibling's concrete facts fuse!
+        aws_winner = Alert(
+            title="AWS Quick's new AI-native productivity tools",
+            url="https://aws.amazon.com/blogs/aws/aws-quick-productivity-tools/",
+            entity="Amazon",
+            category="PRODUCT / CHIP",
+            urgency="HIGH",
+            source="AWS News",
+            keys=("url:aws-quick", "event:chip:aws-quick"),
+            published_at=NOW - timedelta(minutes=2),
+            summary=(
+                "AWS Quick is excited to unveil new AI-native productivity tools designed to transform how teams "
+                "collaborate and innovate faster across modern cloud workspaces today."
+            ),
+        )
+        cnbc_sibling = Alert(
+            title="Amazon's AWS adds tools to Quick productivity software to challenge Microsoft",
+            url="https://www.cnbc.com/2026/11/29/amazon-aws-quick-office-tools.html",
+            entity="Amazon",
+            category="PRODUCT / CHIP",
+            urgency="HIGH",
+            source="CNBC",
+            keys=("url:cnbc-quick", "event:chip:aws-quick"),
+            published_at=NOW - timedelta(minutes=3),
+            summary=(
+                "Amazon launched AI-powered word processor, spreadsheet apps to challenge Microsoft 365 and Google Workspace."
+            ),
+        )
+        aws_fused = _fuse_sibling_summaries([aws_winner, cnbc_sibling])
+        self.assertIn("AI-powered word processor, spreadsheet apps to challenge Microsoft", aws_fused[0].summary)
+        aws_body = _ntfy_body(aws_fused[0])
+        self.assertNotIn("\n", aws_body)
+        self.assertIn("AI-powered word processor, spreadsheet apps to challenge Microsoft", aws_body)
+        self.assertNotIn("excited to unveil", aws_body)
+
+        # Sibling headline fusion: even when CNBC sibling has an EMPTY summary, its concrete headline enriches AWS News!
+        cnbc_empty_summary_sibling = replace(
+            cnbc_sibling,
+            title="Amazon unveils AI-powered word processor, spreadsheet apps to challenge Microsoft",
+            summary="",
+        )
+        aws_headline_fused = _fuse_sibling_summaries([aws_winner, cnbc_empty_summary_sibling])
+        aws_hl_body = _ntfy_body(aws_headline_fused[0])
+        self.assertNotIn("\n", aws_hl_body)
+        self.assertIn("Amazon unveils AI-powered word processor, spreadsheet apps to challenge Microsoft", aws_hl_body)
+        self.assertNotIn("excited to unveil", aws_hl_body)
 
         # Token-similarity match (even with distinct event keys) also fuses sibling context.
         token_winner = Alert(
@@ -1738,6 +1909,36 @@ class BotTests(unittest.TestCase):
         token_fused = _fuse_sibling_summaries([token_winner, token_sibling])
         self.assertEqual(token_fused[0].url, token_winner.url)
         self.assertIn("standalone Trainium3 server racks", token_fused[0].summary)
+
+    def test_riverlane_empty_reuters_summary_weaves_inline_startup_gloss_via_fetch_entity_gloss(self):
+        riverlane = Alert(
+            title="Nvidia-backed UK quantum start-up Riverlane valued at $1.2 billion",
+            url="https://www.reuters.com/technology/riverlane-quantum-valuation-2026/",
+            entity="Nvidia",
+            category="FUNDING",
+            urgency="HIGH",
+            source="Reuters",
+            keys=("url:reuters-riverlane",),
+            published_at=NOW - timedelta(minutes=2),
+            summary="",
+        )
+        self.notifier.channels.return_value = ("ntfy",)
+        with patch(
+            "bot._sources.fetch_entity_gloss",
+            return_value="builds quantum error-correction software",
+            create=True,
+        ) as mock_gloss:
+            delivered, errors = deliver([riverlane], self.settings, self.notifier, NOW, False)
+        self.assertEqual((delivered, errors), (1, 0))
+        mock_gloss.assert_called_once_with("Riverlane", domain_hint="Nvidia", timeout=3.0)
+        sent_alert = self.notifier.send.call_args.args[1]
+        body = _ntfy_body(sent_alert)
+        self.assertEqual(
+            body,
+            "Nvidia-backed UK quantum start-up Riverlane (which builds quantum error-correction software) valued at $1.2 billion",
+        )
+        self.assertNotIn("\n", body)
+        self.assertLessEqual(len(body), 320)
 
     def test_collect_wires_thread_safe_http_cache_and_logs_degraded_health(self):
         seen_caches = []

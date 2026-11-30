@@ -1580,56 +1580,188 @@ class ScoreTests(unittest.TestCase):
             self.assertTrue(self.scorer.allows(self.alert))
 
     @patch("filters.requests.post")
-    def test_evaluate_v3_plain_english_headline_detail_and_prompt(self, post):
+    def test_evaluate_v4_cohesive_heading_prompt_2000_char_context_and_legacy_compat(self, post):
         reply = Mock(status_code=200)
         post.return_value = reply
 
-        # New v3 JSON {"score", "headline", "detail"} combines into headline + "\n" + detail (<= 360c).
+        # Alert.editorial defaults to False for backward compatibility.
+        self.assertFalse(self.alert.editorial)
+
+        # 1. Primary v4 JSON {"score", "heading"} returns ONE single cohesive heading (<=300c, no \n).
+        reply.json.return_value = {"choices": [{"message": {"content": (
+            '{"score": 9, '
+            '"heading": "Nvidia-backed Riverlane, a UK quantum error-correction software startup, '
+            'reached a $1.2 billion valuation to scale fault-tolerant quantum decoders."}'
+        )}}]}
+        keep, heading = self.scorer.evaluate(self.alert)
+        self.assertTrue(keep)
+        self.assertNotIn("\n", heading)
+        self.assertLessEqual(len(heading), 300)
+        self.assertIn("Riverlane, a UK quantum error-correction software startup", heading)
+
+        # System prompt enforces single cohesive heading, inline entity gloss, forbidden styles, and jargon.
+        sent_system = post.call_args.kwargs["json"]["messages"][0]["content"]
+        self.assertIn("Plain-English News Editor", sent_system)
+        for token in (
+            "heading",
+            "<=280",
+            "NO line breaks",
+            "(Re: ...)",
+            "According to",
+            "ckpt",
+            "bps",
+            "13F",
+            "ACP",
+            "xhigh",
+            "SOTA",
+            "CoWoS",
+            "ARR",
+            "capex",
+            "<=5",
+        ):
+            self.assertIn(token, sent_system)
+
+        # 2. Context forwards up to 2,000 chars of alert.summary (no longer truncated at 600 chars).
+        deep_marker = "RIVERLANE_DEEP_CONTEXT_AT_CHAR_1750"
+        long_summary = ("A" * 1700) + " " + deep_marker + " " + ("B" * 500)
+        deep_alert = classify(candidate(
+            "Nvidia-backed UK quantum startup Riverlane valued at $1.2 billion",
+            summary=long_summary,
+            source="Reuters",
+        ))
+        self.assertIsNotNone(deep_alert)
+        reply.json.return_value = {"choices": [{"message": {"content": (
+            '{"score": 8, "heading": "Nvidia-backed Riverlane, a UK quantum error-correction startup, hit a $1.2B valuation."}'
+        )}}]}
+        self.scorer.evaluate(deep_alert)
+        sent_user = post.call_args.kwargs["json"]["messages"][1]["content"]
+        self.assertIn(deep_marker, sent_user)
+        context_line = next(line for line in sent_user.splitlines() if line.startswith("Context: "))
+        self.assertEqual(len(context_line) - len("Context: "), 2000)
+
+        # 3. Embedded newlines inside "heading" are collapsed into a single paragraph (<= 300c).
+        reply.json.return_value = {"choices": [{"message": {"content": (
+            '{"score": 8, "heading": "Anthropic is stealth-testing a stronger Claude Opus model.\\n'
+            'The new test version doubles maximum reasoning effort ahead of launch."}'
+        )}}]}
+        keep, heading = self.scorer.evaluate(self.alert)
+        self.assertTrue(keep)
+        self.assertNotIn("\n", heading)
+        self.assertEqual(
+            heading,
+            "Anthropic is stealth-testing a stronger Claude Opus model. "
+            "The new test version doubles maximum reasoning effort ahead of launch.",
+        )
+
+        # 4. Legacy v3 JSON {"score", "headline", "detail"} still parses and collapses into single paragraph <= 300c.
         reply.json.return_value = {"choices": [{"message": {"content": (
             '{"score": 9, '
             '"headline": "Anthropic is stealth-testing a stronger Claude Opus model", '
             '"detail": "The new test version uses double the maximum reasoning budget, a step that usually precedes a public launch."}'
         )}}]}
-        keep, brief = self.scorer.evaluate(self.alert)
+        keep, legacy_heading = self.scorer.evaluate(self.alert)
         self.assertTrue(keep)
+        self.assertNotIn("\n", legacy_heading)
+        self.assertLessEqual(len(legacy_heading), 300)
         self.assertEqual(
-            brief,
-            "Anthropic is stealth-testing a stronger Claude Opus model\n"
+            legacy_heading,
+            "Anthropic is stealth-testing a stronger Claude Opus model. "
             "The new test version uses double the maximum reasoning budget, a step that usually precedes a public launch.",
         )
-        self.assertLessEqual(len(brief), 360)
 
-        # System prompt instructs Plain-English News Editor, jargon translation, and teaser scoring <=5.
-        sent_system = post.call_args.kwargs["json"]["messages"][0]["content"]
-        self.assertIn("Plain-English News Editor", sent_system)
-        for token in ("headline", "detail", "ckpt", "bps", "13F", "ACP", "xhigh", "SOTA", "<=5"):
-            self.assertIn(token, sent_system)
-
-        # Overlong headline (>120c) and detail (>200c) are cleanly truncated within caps.
+        # Overlong legacy headline + detail cleanly truncates to <= 300c without newlines.
         long_headline = "Nvidia reports record quarterly earnings " + ("driven by hyperscale AI demand " * 5)
         long_detail = "Data center revenue jumped sharply across every major cloud customer " + ("with Blackwell ramps accelerating worldwide " * 6)
         reply.json.return_value = {"choices": [{"message": {"content": (
             f'```json\n{{"score": 8, "headline": "{long_headline}", "detail": "{long_detail}"}}\n```'
         )}}]}
-        keep, brief = self.scorer.evaluate(self.alert)
+        keep, truncated = self.scorer.evaluate(self.alert)
         self.assertTrue(keep)
-        self.assertIn("\n", brief)
-        line1, line2 = brief.split("\n", 1)
-        self.assertLessEqual(len(line1), 120)
-        self.assertLessEqual(len(line2), 200)
-        self.assertLessEqual(len(brief), 360)
+        self.assertNotIn("\n", truncated)
+        self.assertLessEqual(len(truncated), 300)
 
         # Teaser / unpublished statement scored <= 5 is rejected.
         reply.json.return_value = {"choices": [{"message": {"content": (
-            '{"score": 4, "headline": "Panel preparing statement", "detail": "Nothing has been published yet."}'
+            '{"score": 4, "heading": "Panel preparing statement that has not been published yet."}'
         )}}]}
         self.assertEqual(self.scorer.evaluate(self.alert), (False, ""))
 
-        # Identical headline and detail collapses to single line without duplication.
+        # Identical legacy headline and detail collapses without duplication.
         reply.json.return_value = {"choices": [{"message": {"content": (
             '{"score": 8, "headline": "Nvidia reports record earnings", "detail": "Nvidia reports record earnings."}'
         )}}]}
         self.assertEqual(self.scorer.evaluate(self.alert), (True, "Nvidia reports record earnings"))
+
+    def test_product_chip_dedup_aws_quick_and_named_products(self):
+        aws_news = classify(candidate(
+            "AWS Quick’s new AI-native productivity tools transform how work gets done",
+            url="https://www.aboutamazon.com/news/aws/aws-quick-productivity-tools",
+            source="AWS News",
+            entity="Amazon",
+            verified=True,
+        ))
+        reuters = classify(candidate(
+            "Amazon's AWS adds tools to Quick productivity software to take on Microsoft",
+            url="https://www.reuters.com/technology/amazon-aws-quick-tools-2026/",
+            source="Reuters",
+        ))
+        # Live CNBC headline omits "Quick" and "AWS" in title — must still collapse into chip:aws-quick!
+        cnbc_no_quick_in_title = classify(candidate(
+            "Amazon unveils AI-powered word processor, spreadsheet apps to challenge Microsoft",
+            summary="Amazon announces alternatives to Microsoft's Word, Excel and PowerPoint for enterprise users.",
+            url="https://www.cnbc.com/2026/11/30/amazon-word-processor-spreadsheet.html",
+            source="CNBC",
+        ))
+        # Summary mentioning AWS Quick also collapses even when title only says AWS office apps.
+        summary_quick = classify(candidate(
+            "Amazon's AWS launches new cloud office tools for enterprise customers",
+            summary="The rollout expands AWS Quick with alternatives to Microsoft Word, Excel and PowerPoint.",
+            url="https://www.bloomberg.com/news/amazon-aws-office-tools-2026",
+            source="Bloomberg",
+        ))
+        for alert in (aws_news, reuters, cnbc_no_quick_in_title, summary_quick):
+            self.assertIsNotNone(alert)
+            self.assertEqual((alert.entity, alert.category, alert.urgency), ("Amazon", "PRODUCT / CHIP", "HIGH"))
+
+        aws_events = {k for k in aws_news.keys if k.startswith("event:")}
+        reuters_events = {k for k in reuters.keys if k.startswith("event:")}
+        cnbc_events = {k for k in cnbc_no_quick_in_title.keys if k.startswith("event:")}
+        summary_events = {k for k in summary_quick.keys if k.startswith("event:")}
+        self.assertTrue(aws_events)
+        self.assertEqual(aws_events, reuters_events)
+        self.assertEqual(aws_events, cnbc_events)
+        self.assertEqual(aws_events, summary_events)
+
+        # Distinct Amazon cloud product (Bedrock) gets a distinct event: key and does not collide with AWS Quick.
+        bedrock = classify(candidate(
+            "Amazon launches new Bedrock agent orchestration tools for enterprise cloud customers",
+            url="https://www.reuters.com/technology/amazon-bedrock-agents-2026/",
+            source="Reuters",
+        ))
+        self.assertIsNotNone(bedrock)
+        self.assertEqual((bedrock.entity, bedrock.category), ("Amazon", "PRODUCT / CHIP"))
+        bedrock_events = {k for k in bedrock.keys if k.startswith("event:")}
+        self.assertTrue(bedrock_events)
+        self.assertNotEqual(aws_events, bedrock_events)
+
+        # Humanoid robot launches across two outlets share chip:humanoid-robot event: key.
+        robot_a = classify(candidate(
+            "Samsung Electronics gears up for debut of its first humanoid robot",
+            url="https://www.reuters.com/tech/samsung-humanoid-1",
+            source="Reuters",
+        ))
+        robot_b = classify(candidate(
+            "Samsung unveils its first humanoid robot for factory automation",
+            url="https://www.bloomberg.com/news/samsung-humanoid-2",
+            source="Bloomberg",
+        ))
+        self.assertIsNotNone(robot_a)
+        self.assertIsNotNone(robot_b)
+        self.assertEqual(
+            {k for k in robot_a.keys if k.startswith("event:")},
+            {k for k in robot_b.keys if k.startswith("event:")},
+        )
+        self.assertTrue(any(k.startswith("event:") for k in robot_a.keys))
 
 
 class CeoTestimonyAndCommercializationTests(unittest.TestCase):

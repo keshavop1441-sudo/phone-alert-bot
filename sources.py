@@ -392,6 +392,7 @@ _runtime_cache_lock = threading.Lock()
 _decoded_url_cache: OrderedDict[str, str] = OrderedDict()
 _enriched_x_cache: OrderedDict[str, dict] = OrderedDict()
 _article_summary_cache: OrderedDict[str, str] = OrderedDict()
+_entity_gloss_cache: OrderedDict[str, str] = OrderedDict()
 ANTHROPIC_RELEASE_NOTES_PREFIX = re.compile(r"^claude\s+platform\s+release\s+notes\b", re.I)
 RELEASE_NOTE_DATE_ONLY = re.compile(
     r"^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
@@ -432,11 +433,12 @@ def _cache_set(cache: OrderedDict, key: str, value) -> None:
 
 
 def clear_runtime_caches() -> None:
-    """Clear thread-safe per-process decode, X enrichment, and article summary caches."""
+    """Clear thread-safe per-process decode, X enrichment, article summary, and entity gloss caches."""
     with _runtime_cache_lock:
         _decoded_url_cache.clear()
         _enriched_x_cache.clear()
         _article_summary_cache.clear()
+        _entity_gloss_cache.clear()
 
 
 def _read_http_cache(http_cache: object | None, cache_key: str) -> tuple[str, str]:
@@ -1007,8 +1009,8 @@ ARTICLE_SUMMARY_SKIP_HOSTS = frozenset({
     "news.google.com",
 })
 ARTICLE_SUMMARY_MAX_BYTES = 300_000
-ARTICLE_SUMMARY_POOL_MAX_CHARS = 1200
-ARTICLE_SUMMARY_MAX_PARAGRAPHS = 5
+ARTICLE_SUMMARY_POOL_MAX_CHARS = 2000
+ARTICLE_SUMMARY_MAX_PARAGRAPHS = 8
 _ARTICLE_LD_TYPES = frozenset({"newsarticle", "article", "blogposting"})
 _X_MARKDOWN_QUOTE_RE = re.compile(r"^\s*(?:>\s*)+(?=[A-Za-z\"'“‘(\[])|^\s*>\s*$")
 _ARTICLE_SUMMARY_URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+")
@@ -1735,6 +1737,419 @@ def fetch_article_summary(url: str, timeout: float = 4.0) -> str:
         return summary
     except Exception:
         return ""
+
+
+ENTITY_GLOSS_MAX_CHARS = 90
+ENTITY_GLOSS_MAX_WORDS = 14
+_ENTITY_GLOSS_DOMAIN_RE = re.compile(
+    r"\b(?:"
+    r"artificial\s+intelligence|(?-i:AI)|machine\s+learning|deep\s+learning|"
+    r"neural\s+network|language\s+model|llm|generative\s+ai|ai\s+safety|"
+    r"tech(?:nology)?|software|hardware|computing|computer|supercomputer|cloud|"
+    r"semiconductor|microchip|microprocessor|processor|chip(?:maker|set)?s?|silicon|"
+    r"gpu|cpu|tpu|npu|motherboard|server|electronics|foundry|wafer|"
+    r"memory|dram|nand|flash\s+memory|storage|networking|telecom(?:munications)?|"
+    r"photonics|optical|robotics?|humanoid|autonomous|drone|"
+    r"quantum|qubit|error[- ]correction|"
+    r"cybersecurity|encryption|cryptograph\w*|database|analytics|saas|developer|"
+    r"open[- ]source|operating\s+system|data\s+cent(?:er|re)|internet|digital|"
+    r"biotech(?:nology)?|bioinformatics|biomedical|pharmaceutical|genomics|"
+    r"drug\s+discovery|therapeutics|medical\s+device|life\s+sciences?|"
+    r"safety\s+evaluation|model\s+evaluation|"
+    r"research\s+(?:lab|laboratory|institute|organization|organisation|company|firm|non[- ]?profit)|"
+    r"aerospace|spaceflight|satellite|rocket|nuclear|fusion|battery|energy\s+storage|power\s+grid|"
+    r"startup|start[- ]up|"
+    r"fintech|venture\s+capital|hedge\s+fund|asset\s+management|private\s+equity|"
+    r"investment\s+(?:firm|company|management|fund|bank)|financial\s+(?:services|technology|data)|"
+    r"trading\s+(?:firm|platform)|payments?\s+(?:company|platform|processor)|cryptocurrency|blockchain|e[- ]commerce"
+    r")\b",
+    re.I,
+)
+_ENTITY_GLOSS_DISAMBIG_RE = re.compile(r"\b(?:may\s+refer\s+to|disambiguation)\b", re.I)
+_ENTITY_GLOSS_WIKI_META_RE = re.compile(r"^(?:wikimedia|wikipedia|list\s+of|redirects?\b)", re.I)
+_ENTITY_HINT_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "into", "over", "about",
+    "its", "their", "our", "his", "her", "new", "more", "than", "has", "have",
+    "was", "were", "are", "not", "but", "all", "can", "will", "says", "said",
+    "reports", "reported", "announces", "announced", "launches", "launched",
+    "acquires", "acquired", "buys", "bought", "raises", "raised", "valued",
+    "deal", "funding", "news", "major", "product", "release", "regulatory",
+    "controversy", "company", "startup", "firm", "group", "corp", "inc", "ltd",
+    "llc", "organization", "organisation", "million", "billion", "trillion",
+    # Tracked parent/investor entity names passed via alert.entity imply broad tech/AI/chip context
+    # (already gated by _ENTITY_GLOSS_DOMAIN_RE) rather than requiring the investor's own name on the target's wiki page.
+    "nvidia", "amazon", "aws", "alphabet", "google", "deepmind", "microsoft", "meta",
+    "openai", "anthropic", "thinking", "machines", "lab", "xai", "amd", "intel",
+    "micron", "hynix", "samsung", "sandisk", "western", "digital", "tsmc", "broadcom",
+    "deepseek", "alibaba", "moonshot", "zhipu", "bytedance", "donald", "trump",
+    "policy", "michael", "burry", "jim", "cramer", "fed", "rate", "inflation",
+})
+_ENTITY_HINT_SYNONYM_GROUPS = (
+    frozenset({"ai", "artificial", "intelligence", "ml", "model", "models", "llm", "safety", "alignment", "evaluation", "evals"}),
+    frozenset({"chip", "chips", "chipmaker", "semiconductor", "semiconductors", "silicon", "gpu", "gpus", "cpu", "tpu", "hardware", "server", "servers", "motherboard", "foundry", "wafer", "memory", "dram", "nand"}),
+    frozenset({"quantum", "qubit", "qubits", "superconducting", "photonic"}),
+    frozenset({"biotech", "biotechnology", "biomedical", "bio", "pharma", "pharmaceutical", "medical", "genomics", "drug", "therapeutics", "healthcare", "clinical"}),
+    frozenset({"software", "cloud", "saas", "computing", "computer", "developer", "platform", "app", "apps", "productivity", "database", "cybersecurity", "security", "network", "networking"}),
+    frozenset({"robot", "robots", "robotics", "humanoid", "autonomous", "drone", "drones"}),
+    frozenset({"finance", "financial", "fintech", "bank", "banking", "investment", "hedge", "trading", "payments", "venture", "capital", "crypto", "blockchain"}),
+    frozenset({"energy", "nuclear", "fusion", "battery", "grid", "power", "solar", "aerospace", "space", "satellite", "rocket"}),
+)
+_ENTITY_GLOSS_LOWER_OPENERS = frozenset({
+    "aerospace", "analytics", "artificial", "asset", "autonomous", "battery", "bioinformatics",
+    "biomedical", "biotech", "biotechnology", "blockchain", "chip", "chipmaker", "cloud", "company",
+    "computer", "computing", "cryptocurrency", "cybersecurity", "data", "database", "deep", "developer",
+    "digital", "drug", "e-commerce", "electronic", "electronics", "energy", "enterprise", "financial",
+    "fintech", "foundry", "framework", "gaming", "genomics", "global", "hardware", "hedge", "humanoid",
+    "independent", "institute", "internet", "investment", "lab", "laboratory", "language", "machine",
+    "media", "medical", "memory", "microchip", "mobile", "model", "multinational", "network",
+    "networking", "neural", "non-profit", "nonprofit", "nuclear", "online", "open-source", "operating",
+    "optical", "organisation", "organization", "payments", "pharmaceutical", "photonics", "platform",
+    "private", "productivity", "public", "quantum", "research", "robot", "robotics", "satellite",
+    "semiconductor", "server", "silicon", "software", "spaceflight", "start-up", "startup", "storage",
+    "supercomputer", "system", "tech", "technology", "telecom", "telecommunications", "therapeutics",
+    "tool", "trading", "venture", "video", "web",
+})
+_ENTITY_GLOSS_VOWEL_ACRONYMS = frozenset({
+    "AI", "AMD", "ARM", "AWS", "EDA", "ETF", "FTC", "IBM", "IPO", "IT", "LLM", "ML", "NGO", "NLP", "NPU", "SEC", "SQL", "X",
+})
+_ENTITY_GLOSS_CONSONANT_VOWEL_PREFIXES = ("uk", "us", "u.s.", "u.k.", "eu", "european", "uni", "use", "user", "one", "once")
+_ENTITY_GLOSS_GENERIC_DESC_RE = re.compile(
+    r"^(?:an?|the)\s+"
+    r"(?:(?:american|british|uk|u\.k\.|us|u\.s\.|chinese|taiwanese|israeli|german|french|japanese|"
+    r"korean|south\s+korean|canadian|indian|dutch|swiss|swedish|european|private|public|multinational|global)\s+)?"
+    r"(?:technology|tech|software|internet|computer|biotech|research|financial|investment)?\s*"
+    r"(?:company|corporation|firm|startup|start-up|organization|organisation|manufacturer|developer|group)$",
+    re.I,
+)
+_ENTITY_GLOSS_TRAILING_META_RE = re.compile(
+    r"(?:,\s*(?:founded|established|headquartered|based|located|owned|backed|listed|traded|"
+    r"also\s+known\s+as|formerly\s+known\s+as|commonly\s+known\s+as)\b.*|"
+    r"\s+(?:headquartered|based|located|founded|established)\s+in\b.*|"
+    r";.*)$",
+    re.I,
+)
+_ENTITY_GLOSS_DANGLING_WORDS = frozenset({
+    "a", "an", "and", "as", "at", "by", "for", "from", "in", "including",
+    "into", "of", "on", "or", "such", "that", "the", "to", "which", "with",
+})
+_ENTITY_GLOSS_ABBREV_END_RE = re.compile(
+    r"(?:\b(?:inc|corp|co|ltd|llc|plc|u\.s|u\.k|dr|mr|mrs|ms|st|no|vs)|(?<![a-z])[A-Z])\.$",
+    re.I,
+)
+
+
+def _matches_domain_hint(combined_text: str, domain_hint: str) -> bool:
+    if not domain_hint:
+        return True
+    hint_tokens = [
+        tok for tok in re.findall(r"[a-z0-9]+", domain_hint.casefold())
+        if (len(tok) >= 3 or tok in {"ai", "ml"}) and tok not in _ENTITY_HINT_STOPWORDS
+    ]
+    if not hint_tokens:
+        return True
+    text_tokens = set(re.findall(r"[a-z0-9]+", combined_text.casefold()))
+    if not text_tokens:
+        return False
+    for tok in hint_tokens:
+        if tok in text_tokens:
+            return True
+        if len(tok) >= 5 and any(word.startswith(tok[:5]) for word in text_tokens):
+            return True
+        for group in _ENTITY_HINT_SYNONYM_GROUPS:
+            if tok in group and (group & text_tokens):
+                return True
+    return False
+
+
+def _first_wiki_sentence(text: str) -> str:
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return ""
+    for match in re.finditer(r"[.!?](?:\s+|$)", cleaned):
+        candidate = cleaned[: match.start() + 1].strip()
+        if _ENTITY_GLOSS_ABBREV_END_RE.search(candidate):
+            continue
+        return candidate
+    return cleaned
+
+
+def _prepend_indefinite_article(phrase: str) -> str:
+    text = phrase.strip()
+    if not text:
+        return ""
+    lower_lead = re.match(r"^(a|an|the)\s+(.*)$", text, re.I)
+    if lower_lead:
+        return f"{lower_lead.group(1).lower()} {lower_lead.group(2).strip()}"
+    first_word, sep, rest = text.partition(" ")
+    if first_word.lower() in _ENTITY_GLOSS_LOWER_OPENERS and not first_word.isupper():
+        first_word = first_word.lower()
+        text = f"{first_word}{sep}{rest}"
+    bare_first = first_word.strip("()\"'“”‘’")
+    bare_upper = bare_first.upper()
+    bare_lower = bare_first.lower()
+    if bare_upper in _ENTITY_GLOSS_VOWEL_ACRONYMS:
+        article = "an"
+    elif bare_lower.startswith(_ENTITY_GLOSS_CONSONANT_VOWEL_PREFIXES) and not bare_lower.startswith("unint"):
+        article = "a"
+    elif bare_lower[:1] in {"a", "e", "i", "o", "u"}:
+        article = "an"
+    else:
+        article = "a"
+    return f"{article} {text}"
+
+
+def _trim_entity_gloss(phrase: str) -> str:
+    text = " ".join(phrase.split()).strip(" ,.;:-–—")
+    if not text:
+        return ""
+    if len(text) > ENTITY_GLOSS_MAX_CHARS or len(text.split()) > ENTITY_GLOSS_MAX_WORDS:
+        for splitter in (", which ", " that ", ", including ", ", and "):
+            if splitter in text:
+                head = text.split(splitter, 1)[0].strip(" ,.;:-–—")
+                if len(head.split()) >= 4 and len(head) <= ENTITY_GLOSS_MAX_CHARS:
+                    text = head
+                    break
+    words = text.split()
+    if len(words) > ENTITY_GLOSS_MAX_WORDS:
+        words = words[:ENTITY_GLOSS_MAX_WORDS]
+        text = " ".join(words)
+    while len(text) > ENTITY_GLOSS_MAX_CHARS and " " in text:
+        text = text.rsplit(" ", 1)[0]
+    words = text.split()
+    while words and words[-1].rstrip(",.;:-–—").casefold() in _ENTITY_GLOSS_DANGLING_WORDS:
+        words.pop()
+    return " ".join(words).strip(" ,.;:-–—")
+
+
+def _extract_entity_gloss_phrase(description: str, extract: str) -> str:
+    desc_gloss = ""
+    clean_desc = " ".join(description.split()).strip(" .!?;:")
+    if clean_desc and not _ENTITY_GLOSS_WIKI_META_RE.match(clean_desc):
+        clean_desc = _ENTITY_GLOSS_TRAILING_META_RE.sub("", clean_desc).strip(" ,.;:-–—")
+        if clean_desc:
+            desc_gloss = _trim_entity_gloss(_prepend_indefinite_article(clean_desc))
+
+    extract_gloss = ""
+    first_sent = _first_wiki_sentence(extract)
+    if first_sent:
+        no_parens = re.sub(r"\s*\([^)]{0,140}\)", "", first_sent)
+        copula = re.search(r"\b(?:is|was)\s+((?:an?|the)\s+.+)", no_parens, re.I)
+        if copula:
+            pred = copula.group(1).strip().rstrip(".!?;:")
+            pred = _ENTITY_GLOSS_TRAILING_META_RE.sub("", pred).strip(" ,.;:-–—")
+            if pred:
+                extract_gloss = _trim_entity_gloss(_prepend_indefinite_article(pred))
+
+    def _usable(candidate: str) -> bool:
+        if not candidate or len(candidate) > ENTITY_GLOSS_MAX_CHARS:
+            return False
+        words = candidate.split()
+        if len(words) < 3 or len(words) > ENTITY_GLOSS_MAX_WORDS:
+            return False
+        return bool(_ENTITY_GLOSS_DOMAIN_RE.search(candidate))
+
+    desc_ok = _usable(desc_gloss)
+    extract_ok = _usable(extract_gloss)
+    if desc_ok and not _ENTITY_GLOSS_GENERIC_DESC_RE.fullmatch(desc_gloss) and len(desc_gloss.split()) >= 4:
+        return desc_gloss
+    if extract_ok:
+        return extract_gloss
+    if desc_ok:
+        return desc_gloss
+    return ""
+
+
+_WIKIDATA_API_URL = "https://www.wikidata.org/w/api.php"
+_WIKIDATA_HOMONYM_REJECT_RE = re.compile(
+    r"^(?:(?:an?|the)\s+)?(?:[a-z][a-z.'’-]*\s+){0,3}"
+    r"(?:human|person|actor|actress|singer|musician|politician|footballer|athlete|"
+    r"writer|author|novelist|poet|painter|artist|journalist|professor|economist|"
+    r"lawyer|composer|director|entrepreneur|businessman|businesswoman|executive|founder|"
+    r"scientist|researcher|engineer|inventor|mathematician|physicist|biologist|"
+    r"street|road|avenue|lane|river|lake|mountain|village|town|city|suburb|district|"
+    r"county|municipality|neighbou?rhood|park|station|building|bridge|island|country|"
+    r"film|movie|album|song|band|book|novel|television|tv\s+series|video\s+game|"
+    r"podcast|journal|magazine|newspaper|species|genus|plant|animal|planet|star|asteroid)\b",
+    re.I,
+)
+_WIKIDATA_LABEL_CORP_SUFFIXES = frozenset({
+    "inc", "corp", "corporation", "ltd", "limited", "llc", "plc", "co", "company",
+    "tech", "technology", "technologies", "labs", "lab", "ai", "bio", "biomed",
+    "systems", "software", "solutions", "group", "holdings", "international", "global",
+})
+
+
+def _wikidata_label_matches(target_name: str, item: dict) -> bool:
+    target_words = re.findall(r"[a-z0-9]+", target_name.casefold())
+    if not target_words:
+        return False
+    target_joined = "".join(target_words)
+    candidates: list[str] = []
+    for raw in (item.get("label"), (item.get("match") or {}).get("text") if isinstance(item.get("match"), dict) else ""):
+        if isinstance(raw, str) and raw.strip():
+            candidates.append(raw)
+    aliases = item.get("aliases")
+    if isinstance(aliases, list):
+        candidates.extend(a for a in aliases if isinstance(a, str) and a.strip())
+    for cand in candidates:
+        cand_words = re.findall(r"[a-z0-9]+", cand.casefold())
+        cand_joined = "".join(cand_words)
+        if not cand_joined:
+            continue
+        if cand_joined == target_joined:
+            return True
+        if (
+            len(cand_words) > len(target_words)
+            and cand_words[: len(target_words)] == target_words
+            and all(word in _WIKIDATA_LABEL_CORP_SUFFIXES for word in cand_words[len(target_words) :])
+        ):
+            return True
+        if (
+            len(target_joined) >= 6
+            and len(cand_words) == len(target_words)
+            and cand_joined.startswith(target_joined)
+        ):
+            return True
+    return False
+
+
+def _format_wikidata_gloss(description: str) -> str:
+    clean_desc = " ".join(description.split()).strip(" .!?;:")
+    if not clean_desc or _ENTITY_GLOSS_WIKI_META_RE.match(clean_desc):
+        return ""
+    if _ENTITY_GLOSS_DISAMBIG_RE.search(clean_desc) or _WIKIDATA_HOMONYM_REJECT_RE.match(clean_desc):
+        return ""
+    gloss = _prepend_indefinite_article(clean_desc)
+    if len(gloss) > ENTITY_GLOSS_MAX_CHARS or len(gloss.split()) > ENTITY_GLOSS_MAX_WORDS:
+        trimmed_desc = _ENTITY_GLOSS_TRAILING_META_RE.sub("", clean_desc).strip(" ,.;:-–—")
+        gloss = _trim_entity_gloss(_prepend_indefinite_article(trimmed_desc or clean_desc))
+    words = gloss.split()
+    if len(words) < 3 or len(words) > ENTITY_GLOSS_MAX_WORDS or len(gloss) > ENTITY_GLOSS_MAX_CHARS:
+        return ""
+    if not _ENTITY_GLOSS_DOMAIN_RE.search(gloss):
+        return ""
+    return gloss
+
+
+def _fetch_wikidata_entity_gloss(cleaned_name: str, cleaned_hint: str, timeout: float) -> tuple[bool, str]:
+    response = None
+    try:
+        response = _session().get(
+            _WIKIDATA_API_URL,
+            params={
+                "action": "wbsearchentities",
+                "search": cleaned_name,
+                "language": "en",
+                "format": "json",
+                "limit": "5",
+            },
+            timeout=timeout,
+            headers={
+                "User-Agent": "PhoneAlertBot/1.0",
+                "Accept": "application/json",
+            },
+            allow_redirects=True,
+        )
+        if 400 <= response.status_code < 500 and response.status_code != 429:
+            return True, ""
+        if not (200 <= response.status_code < 300):
+            return False, ""
+        payload = response.json()
+    except Exception:
+        return False, ""
+    finally:
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
+
+    results = payload.get("search") if isinstance(payload, dict) else None
+    if not isinstance(results, list):
+        return True, ""
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        if not _wikidata_label_matches(cleaned_name, item):
+            continue
+        raw_desc = str(item.get("description") or "").strip()
+        if not raw_desc:
+            continue
+        if not _ENTITY_GLOSS_DOMAIN_RE.search(raw_desc):
+            continue
+        if not _matches_domain_hint(raw_desc, cleaned_hint):
+            continue
+        gloss = _format_wikidata_gloss(raw_desc)
+        if gloss:
+            return True, gloss
+    return True, ""
+
+
+def fetch_entity_gloss(name: str, domain_hint: str = "", timeout: float = 3.0) -> str:
+    """Look up a short plain-English appositive for an unfamiliar startup/org via Wikipedia REST + Wikidata fallback."""
+    if not isinstance(name, str):
+        return ""
+    cleaned_name = " ".join(name.strip().split())
+    cleaned_name = re.sub(r"['’]s$", "", cleaned_name).strip(" ,.;:()[]{}\"'“”‘’")
+    if len(cleaned_name) < 2 or len(cleaned_name) > 80 or not re.search(r"[A-Za-z]", cleaned_name):
+        return ""
+    cleaned_hint = " ".join(domain_hint.strip().split()) if isinstance(domain_hint, str) else ""
+    cache_key = f"{cleaned_name.casefold()}|{cleaned_hint.casefold()}"
+    cached = _cache_get(_entity_gloss_cache, cache_key)
+    if cached is not _CACHE_MISS:
+        return cached
+
+    deadline = time.monotonic() + timeout
+    url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{quote(cleaned_name, safe='')}"
+    response = None
+    wiki_payload: dict | None = None
+    try:
+        response = _session().get(
+            url,
+            timeout=timeout,
+            headers={
+                "User-Agent": "PhoneAlertBot/1.0",
+                "Accept": "application/json",
+            },
+            allow_redirects=True,
+        )
+        if 200 <= response.status_code < 300:
+            parsed = response.json()
+            if isinstance(parsed, dict):
+                wiki_payload = parsed
+        elif response.status_code != 404 and not (400 <= response.status_code < 500 and response.status_code != 429):
+            return ""
+    except Exception:
+        return ""
+    finally:
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
+
+    if wiki_payload is not None:
+        page_type = str(wiki_payload.get("type") or "").strip().casefold()
+        if not (page_type == "disambiguation" or (page_type and page_type not in {"standard", "mainpage"})):
+            description = " ".join(str(wiki_payload.get("description") or "").split())
+            extract = " ".join(str(wiki_payload.get("extract") or "").split())
+            combined = f"{description} {extract}".strip()
+            if (
+                combined
+                and not _ENTITY_GLOSS_DISAMBIG_RE.search(combined)
+                and _ENTITY_GLOSS_DOMAIN_RE.search(combined)
+                and _matches_domain_hint(combined, cleaned_hint)
+            ):
+                gloss = _extract_entity_gloss_phrase(description, extract)
+                if gloss:
+                    _cache_set(_entity_gloss_cache, cache_key, gloss)
+                    return gloss
+
+    remaining_timeout = min(timeout, max(0.5, deadline - time.monotonic()))
+    wd_ok, wd_gloss = _fetch_wikidata_entity_gloss(cleaned_name, cleaned_hint, remaining_timeout)
+    if wd_ok:
+        _cache_set(_entity_gloss_cache, cache_key, wd_gloss)
+    return wd_gloss
 
 
 def _gnews_get(timeout: float, params: dict) -> requests.Response:

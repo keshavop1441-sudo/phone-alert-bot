@@ -30,10 +30,15 @@ from notifier import (
     DeliveryDeferred,
     DeliveryError,
     Notifier,
+    _extract_unfamiliar_targets,
+    _format_gloss_sentence,
+    _format_speaker_heading,
     _ntfy_body,
     _ntfy_title,
     _plain_english,
+    _rewrite_first_person_detail,
     _select_best_detail,
+    _target_already_explained,
 )
 import sources as _sources
 from sources import get_sources
@@ -294,10 +299,25 @@ MAX_ENRICH_DECODES_PER_RUN = 15
 MAX_SOCIAL_DECODES_PER_RUN = 10
 MAX_MATCHED_DECODES_PER_RUN = 10
 MAX_ARTICLE_SUMMARY_FETCHES_PER_RUN = 8
+MAX_ENTITY_GLOSS_FETCHES_PER_RUN = 3
+ARTICLE_SUMMARY_MIN_CHARS = 320
+FUSED_SUMMARY_MAX_CHARS = 2400
+_SPEAKER_LABEL_ALT = "|".join(
+    re.escape(label) for label in sorted(set(SPEAKER_LABELS.values()), key=len, reverse=True)
+)
 _SPEAKER_PREFIX_RE = re.compile(
-    r"^(?:@[A-Za-z0-9_]{1,15}|(?:"
-    + "|".join(re.escape(label) for label in sorted(set(SPEAKER_LABELS.values()), key=len, reverse=True))
-    + r")(?:\s*\([^)]{1,30}\))?):\s*",
+    rf"^(?:@[A-Za-z0-9_]{{1,15}}:\s*|"
+    rf"(?:{_SPEAKER_LABEL_ALT})(?:\s*\([^)]{{1,30}}\))?:\s*|"
+    rf"(?:{_SPEAKER_LABEL_ALT})(?:\s*\([^)]{{1,30}}\))?\s+"
+    rf"(?:clarified|said|announced|confirmed|noted|added|warned|stated)(?:\s+that)?\s+)",
+    re.I,
+)
+_SOCIAL_CLARIFY_LEAD_IN_RE = re.compile(
+    r"^(?:@[A-Za-z0-9_]{1,15}:\s*)?"
+    r"(?:just\s+to\s+make\s+clear\s+what\s+happened(?:\s+here)?|"
+    r"just\s+to\s+be\s+clear(?:\s+here)?|"
+    r"just\s+to\s+clarify(?:\s+what\s+happened(?:\s+here)?)?|"
+    r"to\s+clarify(?:\s+what\s+happened(?:\s+here)?)?)\s*[:,\-–—]\s*",
     re.I,
 )
 _DETAIL_MD_LINE_QUOTE_RE = re.compile(r"(?m)^\s*(?:>\s*)+(?=[A-Za-z\"'“‘(\[])|^\s*>\s*$")
@@ -657,7 +677,7 @@ def _detail_word_overlap(reference: str, candidate: str) -> float:
     return len(ref_words & cand_words) / len(cand_words)
 
 
-def _format_x_speaker_title(alert: Alert, candidate: Candidate) -> Alert:
+def _format_x_speaker_title(alert: Alert, candidate: Candidate, *, lead_in_kind: str = "") -> Alert:
     if candidate.kind != "social":
         return alert
     try:
@@ -681,7 +701,8 @@ def _format_x_speaker_title(alert: Alert, candidate: Candidate) -> Alert:
     if speaker_label:
         if clean_title.casefold().startswith(speaker_label.casefold()):
             return replace(alert, title=clean_title) if clean_title != alert.title else alert
-        return replace(alert, title=f"{speaker_label}: {clean_title}")
+        formatted = _format_speaker_heading(speaker_label, clean_title, lead_in_kind=lead_in_kind)
+        return replace(alert, title=formatted) if formatted != alert.title else alert
     return replace(alert, title=clean_title) if clean_title != alert.title else alert
 
 
@@ -690,9 +711,13 @@ def _apply_social_alert_details(alert: Alert, candidate: Candidate, enriched: di
     if not raw_full and candidate.summary:
         raw_full = candidate.summary.strip()
     sentences = _split_detail_sentences(raw_full)
-    quote_author = str((enriched or {}).get("quote_author") or "").strip().lstrip("@")
     raw_quote_text = str((enriched or {}).get("quote_text") or "").strip()
     article_preview = _clean_detail_text(str((enriched or {}).get("article_preview") or ""))
+
+    lead_in_kind = "clarify" if (
+        _SOCIAL_CLARIFY_LEAD_IN_RE.match(alert.title)
+        or (raw_full and _SOCIAL_CLARIFY_LEAD_IN_RE.match(raw_full))
+    ) else ""
 
     base_title = _SPEAKER_PREFIX_RE.sub("", alert.title).strip()
     headline = base_title
@@ -700,7 +725,7 @@ def _apply_social_alert_details(alert: Alert, candidate: Candidate, enriched: di
 
     if alert.category == "AI ACCESS":
         extra_sentences = [
-            s for s in sentences
+            _rewrite_first_person_detail(s) for s in sentences
             if len(s) >= 20 and _detail_word_overlap(base_title, s) < 0.70
         ]
         raw_detail = "\n".join(extra_sentences[:6])
@@ -718,10 +743,10 @@ def _apply_social_alert_details(alert: Alert, candidate: Candidate, enriched: di
             or _detail_word_overlap(lead_sentence, base_title) >= 0.70
         ):
             headline = lead_sentence
-            raw_detail = "\n".join(rest_sentences[:6])
+            raw_detail = "\n".join(_rewrite_first_person_detail(s) for s in rest_sentences[:6])
         else:
             extra_sentences = [
-                s for s in sentences
+                _rewrite_first_person_detail(s) for s in sentences
                 if len(s) >= 20 and _detail_word_overlap(base_title, s) < 0.70
             ]
             raw_detail = "\n".join(extra_sentences[:6])
@@ -731,19 +756,15 @@ def _apply_social_alert_details(alert: Alert, candidate: Candidate, enriched: di
     if not raw_detail and article_preview and _detail_word_overlap(headline, article_preview) < 0.70:
         raw_detail = article_preview
 
-    if raw_quote_text:
-        selected_quote = _select_best_detail(headline, raw_quote_text, max_chars=180)
+    # Never dump raw "(Re: ...)" dialogue quotes; use factual quote context only when the post itself lacks detail.
+    if raw_quote_text and not _select_best_detail(headline, raw_detail, max_chars=240):
+        selected_quote = _select_best_detail(headline, raw_quote_text, max_chars=180, max_sentences=1)
         if selected_quote:
-            quote_label = SPEAKER_LABELS.get(quote_author.casefold()) if quote_author else ""
-            if quote_label:
-                quote_note = f"(Re {quote_label}: {selected_quote})"
-            else:
-                quote_note = f"(Re: {selected_quote})"
-            raw_detail = f"{raw_detail}\n{quote_note}".strip() if raw_detail else quote_note
+            raw_detail = f"{raw_detail}\n{selected_quote}".strip() if raw_detail else selected_quote
 
-    detail = _select_best_detail(headline, raw_detail, max_chars=500) if raw_detail else ""
+    detail = _select_best_detail(headline, raw_detail, max_chars=500, max_sentences=2) if raw_detail else ""
     updated = replace(alert, title=headline or alert.title, summary=detail)
-    return _format_x_speaker_title(updated, candidate)
+    return _format_x_speaker_title(updated, candidate, lead_in_kind=lead_in_kind)
 
 
 def _social_pre_decode_priority(candidate: Candidate) -> int:
@@ -836,8 +857,6 @@ def _resolve_and_enrich_social_and_links(
     )
     pre_decode_indices = set(prioritized_social[:MAX_SOCIAL_DECODES_PER_RUN])
     matched_decodes_used = 0
-    article_fetches_used = 0
-    skip_host_check = getattr(_sources, "_is_article_summary_skipped_host", None)
     alerts: list[Alert] = []
 
     for idx, candidate in enumerate(ordered):
@@ -865,7 +884,7 @@ def _resolve_and_enrich_social_and_links(
             continue
 
         # Always decode + enrich matched social alerts that still point to news.google.com
-        # so matched X posts never leak Google News URLs or lose @handle: attribution.
+        # so matched X posts never leak Google News URLs or lose speaker attribution.
         if (
             current.kind == "social"
             and _is_google_news_article_url(alert.url)
@@ -921,22 +940,6 @@ def _resolve_and_enrich_social_and_links(
             summary = _clean_detail_text(alert.summary or current.summary)
             if current.kind == "status" and summary.casefold() in {"major", "critical"}:
                 summary = ""
-            summary_is_redundant = bool(summary) and _detail_word_overlap(alert.title, summary) >= 0.70
-            if (
-                current.kind == "news"
-                and (len(summary) < 180 or summary_is_redundant)
-                and article_fetches_used < MAX_ARTICLE_SUMMARY_FETCHES_PER_RUN
-                and not _is_google_news_article_url(alert.url)
-                and not (callable(skip_host_check) and skip_host_check(alert.url))
-            ):
-                article_fetches_used += 1
-                fetched = _fetch_article_summary(alert.url, timeout=min(timeout, 4.0))
-                if fetched:
-                    if summary_is_redundant or not summary or summary.casefold() in fetched.casefold():
-                        summary = fetched
-                    elif fetched.casefold() not in summary.casefold():
-                        base = summary if summary[-1] in ".!?…" else f"{summary}."
-                        summary = f"{base} {fetched}"
             if summary != alert.summary:
                 alert = replace(alert, summary=summary)
 
@@ -998,10 +1001,11 @@ def _entity_run_cap(entity: str) -> int:
 
 
 def _fuse_sibling_summaries(alerts: list[Alert]) -> list[Alert]:
-    """Attach rich non-redundant sibling summaries onto paywalled/empty-summary winners."""
+    """Fuse all non-redundant sibling outlet summaries onto each winning alert so synthesis & LLM see every fact."""
     if len(alerts) < 2:
         return list(alerts)
     fused = list(alerts)
+    orig_summaries = [_clean_detail_text(getattr(alert, "summary", "") or "") for alert in fused]
     event_sets = [
         frozenset(key for key in alert.keys if key.startswith("event:"))
         for alert in fused
@@ -1011,14 +1015,15 @@ def _fuse_sibling_summaries(alerts: list[Alert]) -> list[Alert]:
         for alert in fused
     ]
     for idx, winner in enumerate(fused):
-        winner_summary = _clean_detail_text(getattr(winner, "summary", "") or "")
-        winner_redundant = bool(winner_summary) and _detail_word_overlap(winner.title, winner_summary) >= 0.70
-        if len(winner_summary) >= 60 and not winner_redundant:
-            continue
+        winner_summary = orig_summaries[idx]
         winner_events = event_sets[idx]
         winner_tokens = token_sets[idx]
-        fallback_summary = ""
-        chosen_summary = ""
+        winner_has_detail = bool(winner_summary and _select_best_detail(winner.title, winner_summary))
+
+        factual_siblings: list[str] = []
+        extra_siblings: list[str] = []
+        seen_chunks: list[str] = [winner_summary] if winner_summary else []
+
         for sib_idx in range(idx + 1, len(fused)):
             sibling = fused[sib_idx]
             if sibling.entity != winner.entity:
@@ -1030,19 +1035,65 @@ def _fuse_sibling_summaries(alerts: list[Alert]) -> list[Alert]:
                 same_story = tokens_similar(winner_tokens, token_sets[sib_idx])
             if not (same_event or same_story):
                 continue
-            sib_summary = _clean_detail_text(getattr(sibling, "summary", "") or "")
-            if len(sib_summary) < 60:
-                continue
-            if _detail_word_overlap(winner.title, sib_summary) >= 0.70:
-                continue
-            if not fallback_summary:
-                fallback_summary = sib_summary
-            if _select_best_detail(winner.title, sib_summary):
-                chosen_summary = sib_summary
+            sib_summary = orig_summaries[sib_idx]
+            if len(sib_summary) >= 35:
+                sib_has_detail = bool(_select_best_detail(winner.title, sib_summary))
+                if (
+                    (sib_has_detail or _detail_word_overlap(winner.title, sib_summary) < 0.70)
+                    and not any(
+                        sib_summary.casefold() in prior.casefold()
+                        or prior.casefold() in sib_summary.casefold()
+                        or _detail_word_overlap(prior, sib_summary) >= 0.80
+                        for prior in seen_chunks
+                    )
+                ):
+                    seen_chunks.append(sib_summary)
+                    if sib_has_detail:
+                        factual_siblings.append(sib_summary)
+                    else:
+                        extra_siblings.append(sib_summary)
+
+            # Also fuse non-redundant, concrete sibling headlines (e.g. CNBC explaining an AWS News PR headline).
+            sib_title = _clean_detail_text(sibling.title)
+            if (
+                len(sib_title) >= 35
+                and _select_best_detail(winner.title, sib_title)
+                and not any(
+                    sib_title.casefold() in prior.casefold()
+                    or prior.casefold() in sib_title.casefold()
+                    or _detail_word_overlap(prior, sib_title) >= 0.80
+                    for prior in seen_chunks
+                )
+            ):
+                seen_chunks.append(sib_title)
+                factual_siblings.append(sib_title)
+
+        if not factual_siblings and not extra_siblings:
+            continue
+
+        # Order concrete factual sibling summaries ahead of PR-fluff winner summaries while keeping full context.
+        ordered_parts: list[str] = []
+        if winner_summary and winner_has_detail:
+            ordered_parts.append(winner_summary)
+            ordered_parts.extend(factual_siblings)
+            ordered_parts.extend(extra_siblings)
+        else:
+            ordered_parts.extend(factual_siblings)
+            if winner_summary:
+                ordered_parts.append(winner_summary)
+            ordered_parts.extend(extra_siblings)
+
+        combined_parts: list[str] = []
+        total_len = 0
+        for part in ordered_parts:
+            addition = len(part) + (1 if combined_parts else 0)
+            if combined_parts and total_len + addition > FUSED_SUMMARY_MAX_CHARS:
                 break
-        replacement = chosen_summary or fallback_summary
-        if replacement:
-            fused[idx] = replace(winner, summary=replacement)
+            combined_parts.append(part)
+            total_len += addition
+        merged = "\n".join(combined_parts)
+        if merged and merged != getattr(winner, "summary", ""):
+            fused[idx] = replace(winner, summary=merged)
     return fused
 
 
@@ -1056,23 +1107,39 @@ class DeliveryCounts:
     importance_filtered: int = 0
 
 
+def _with_editorial(alert: Alert, *, title: str, summary: str = "", editorial: bool = True) -> Alert:
+    """Safely update an Alert with editorial=True whether or not models.Alert defines the field yet."""
+    if "editorial" in getattr(alert, "__dataclass_fields__", ()):
+        return replace(alert, title=title, summary=summary, editorial=editorial)
+    updated = replace(alert, title=title, summary=summary)
+    try:
+        object.__setattr__(updated, "editorial", editorial)
+    except Exception:
+        pass
+    return updated
+
+
 def _apply_importance_brief(alert: Alert, brief: str) -> Alert:
     raw = (brief or "").strip()
     if not raw:
         return alert
-    if "\n" in raw:
-        line1, line2 = raw.split("\n", 1)
-        new_title = _clean_detail_text(line1)
-        new_summary = _clean_detail_text(line2)
-        if new_title:
-            return replace(alert, title=new_title, summary=new_summary)
-    sentences = _split_detail_sentences(raw)
-    if len(sentences) >= 2:
-        return replace(alert, title=sentences[0], summary=" ".join(sentences[1:]))
-    cleaned = _clean_detail_text(raw)
-    if cleaned:
-        return replace(alert, title=cleaned, summary="")
-    return alert
+    parts = [
+        _clean_detail_text(line)
+        for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    ]
+    parts = [part for part in parts if part]
+    if not parts:
+        return alert
+    if len(parts) == 1:
+        heading = parts[0]
+    else:
+        lead = parts[0].rstrip()
+        tail = " ".join(parts[1:]).strip()
+        last_word = lead.rsplit(None, 1)[-1].casefold() if lead else ""
+        if lead.endswith(".") and last_word not in _SENTENCE_ABBREVIATIONS:
+            lead = lead[:-1].rstrip()
+        heading = f"{lead} — {tail}" if tail else lead
+    return _with_editorial(alert, title=heading, summary="", editorial=True)
 
 
 def _apply_importance_filter(importance, alert: Alert) -> tuple[bool, Alert]:
@@ -1097,14 +1164,110 @@ def _apply_importance_filter(importance, alert: Alert) -> tuple[bool, Alert]:
     return keep, alert
 
 
+def _is_social_url(url: str) -> bool:
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in _X_HOSTS or host in _TRUTH_HOSTS
+
+
+def _fetch_entity_gloss(name: str, *, domain_hint: str = "", timeout: float = 3.0) -> str:
+    fetcher = getattr(_sources, "fetch_entity_gloss", None)
+    if not callable(fetcher):
+        return ""
+    try:
+        gloss = fetcher(name, domain_hint=domain_hint, timeout=timeout)
+    except Exception as error:
+        LOG.debug("Entity gloss lookup failed for %s (%s).", name, type(error).__name__)
+        return ""
+    return _clean_detail_text(gloss) if isinstance(gloss, str) else ""
+
+
+def _enrich_winner_alert(
+    alert: Alert,
+    *,
+    timeout: float,
+    fetch_budget: list[int],
+    gloss_budget: list[int],
+    skip_host_check,
+) -> Alert:
+    """Post-dedup & post-cap deep article fetch (max 8/run) + entity gloss lookup (max 3/run) for surviving winners."""
+    if getattr(alert, "editorial", False):
+        return alert
+    if alert.category in {"EARNINGS REMINDER", "TEST", "FED RATE", "US INFLATION", "AI OUTAGE"}:
+        return alert
+
+    current = alert
+    summary = getattr(current, "summary", "") or ""
+    cleaned_summary = "\n".join(
+        part for part in (_clean_detail_text(line) for line in summary.splitlines()) if part
+    )
+
+    # 1. Deep article paragraph fetch on open-web winners whenever summary < 320 chars OR lacks additive facts.
+    if (
+        fetch_budget[0] < MAX_ARTICLE_SUMMARY_FETCHES_PER_RUN
+        and not _is_social_url(current.url)
+        and not _is_google_news_article_url(current.url)
+        and not (callable(skip_host_check) and skip_host_check(current.url))
+    ):
+        needs_fetch = (
+            len(cleaned_summary) < ARTICLE_SUMMARY_MIN_CHARS
+            or not _select_best_detail(current.title, cleaned_summary)
+        )
+        if needs_fetch:
+            fetch_budget[0] += 1
+            fetched = _fetch_article_summary(current.url, timeout=min(timeout, 4.0))
+            if fetched:
+                if not cleaned_summary or cleaned_summary.casefold() in fetched.casefold():
+                    merged = fetched
+                elif fetched.casefold() in cleaned_summary.casefold():
+                    merged = cleaned_summary
+                else:
+                    merged = f"{cleaned_summary}\n{fetched}"
+                if len(merged) > FUSED_SUMMARY_MAX_CHARS:
+                    merged = merged[:FUSED_SUMMARY_MAX_CHARS]
+                if merged != summary:
+                    current = replace(current, summary=merged)
+                    cleaned_summary = merged
+
+    # 2. Inline startup / unfamiliar org gloss lookup via Wikipedia REST API when not already explained.
+    if gloss_budget[0] < MAX_ENTITY_GLOSS_FETCHES_PER_RUN and callable(getattr(_sources, "fetch_entity_gloss", None)):
+        targets = _extract_unfamiliar_targets(current.title, current.entity)
+        for target in targets:
+            if _target_already_explained(current.title, cleaned_summary, target):
+                continue
+            gloss_budget[0] += 1
+            gloss = _fetch_entity_gloss(target, domain_hint=current.entity, timeout=min(timeout, 3.0))
+            if gloss:
+                gloss_sentence = _format_gloss_sentence(target, gloss)
+                if gloss_sentence:
+                    merged = f"{gloss_sentence}\n{cleaned_summary}".strip() if cleaned_summary else gloss_sentence
+                    current = replace(current, summary=merged)
+                    cleaned_summary = merged
+            break
+
+    return current
+
+
 def deliver(
     alerts: list[Alert], settings: Settings, notifier: Notifier, now: datetime, dry_run: bool,
-    *, counts: DeliveryCounts | None = None,
+    *, counts: DeliveryCounts | None = None, with_llm: bool = False,
 ) -> tuple[int, int]:
     if counts is None:
         counts = DeliveryCounts()
     prioritized = sorted(alerts, key=_alert_priority_key)
+    timeout = min(float(settings.http_timeout), 8.0)
+    skip_host_check = getattr(_sources, "_is_article_summary_skipped_host", None)
+    fetch_budget = [0]
+    gloss_budget = [0]
+
     if dry_run:
+        importance = (
+            ImportanceFilter(replace(settings, llm_filter_enabled=True))
+            if with_llm
+            else None
+        )
         local_keys = set()
         local_stories: dict[str, list[frozenset[str]]] = {}
         entity_counts: dict[str, int] = {}
@@ -1122,6 +1285,17 @@ def deliver(
             if tokens and any(tokens_similar(tokens, prior) for prior in local_stories.get(alert.entity, ())):
                 counts.duplicate += 1
                 continue
+            alert = _enrich_winner_alert(
+                alert,
+                timeout=timeout,
+                fetch_budget=fetch_budget,
+                gloss_budget=gloss_budget,
+                skip_host_check=skip_host_check,
+            )
+            keep, alert = _apply_importance_filter(importance, alert)
+            if not keep:
+                counts.importance_filtered += 1
+                continue
             dry_body = _ntfy_body(alert).replace("\n", " — ")
             print(f"{_ntfy_title(alert)} | {dry_body}")
             local_keys.update(alert.keys)
@@ -1130,7 +1304,11 @@ def deliver(
             entity_counts[alert.entity] = entity_counts.get(alert.entity, 0) + 1
         return 0, 0
 
-    importance = ImportanceFilter(settings) if settings.llm_filter_enabled else None
+    importance = (
+        ImportanceFilter(replace(settings, llm_filter_enabled=True) if with_llm else settings)
+        if (settings.llm_filter_enabled or with_llm)
+        else None
+    )
     delivered = errors = 0
     # Keep one provider rejection from triggering more posts to that destination
     # during the same run. The next run may retry clearly rejected attempts.
@@ -1164,6 +1342,13 @@ def deliver(
             if not channels:
                 counts.duplicate += 1
                 continue
+            alert = _enrich_winner_alert(
+                alert,
+                timeout=timeout,
+                fetch_budget=fetch_budget,
+                gloss_budget=gloss_budget,
+                skip_host_check=skip_host_check,
+            )
             keep, alert = _apply_importance_filter(importance, alert)
             if not keep:
                 counts.importance_filtered += 1
@@ -1228,7 +1413,9 @@ def _write_poll_summary(
         LOG.warning("Could not write poll summary.")
 
 
-def run_once(settings: Settings, *, dry_run: bool = False, now: datetime | None = None) -> int:
+def run_once(
+    settings: Settings, *, dry_run: bool = False, now: datetime | None = None, with_llm: bool = False,
+) -> int:
     clock = now or utc_now()
     records, successes, total = collect(settings, clock, dry_run=dry_run)
     counts = DeliveryCounts()
@@ -1267,7 +1454,9 @@ def run_once(settings: Settings, *, dry_run: bool = False, now: datetime | None 
                 return 1
             alerts = [alert for alert in alerts if alert.published_at and alert.published_at > baseline]
     alerts = _fuse_sibling_summaries(sorted(alerts, key=_alert_priority_key))
-    delivered, errors = deliver(alerts, settings, Notifier(settings), check_time, dry_run, counts=counts)
+    delivered, errors = deliver(
+        alerts, settings, Notifier(settings), check_time, dry_run, counts=counts, with_llm=with_llm,
+    )
     _write_poll_summary(successes, total, len(alerts), delivered, errors, counts, dry_run=dry_run)
     date_only = sum(event.starts_at is None for event in events)
     LOG.info(
@@ -1410,10 +1599,17 @@ def main() -> int:
     ):
         modes.add_argument(f"--{mode}", action="store_true", help=description)
     parser.add_argument("--dry-run", action="store_true", help="Print rule matches without sending or saving state.")
+    parser.add_argument(
+        "--with-llm",
+        action="store_true",
+        help="Run LLM editorial rewriting (combinable with --dry-run to preview LLM headings without sending).",
+    )
     parser.add_argument("--verbose", action="store_true", help="Show record counts for each successful source.")
     args = parser.parse_args()
     if args.dry_run and not (args.once or args.loop):
         parser.error("--dry-run requires --once or --loop.")
+    if args.with_llm and not (args.once or args.loop):
+        parser.error("--with-llm requires --once or --loop.")
 
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
@@ -1459,7 +1655,7 @@ def main() -> int:
         while True:
             started = monotonic()
             try:
-                result = run_once(settings, dry_run=args.dry_run)
+                result = run_once(settings, dry_run=args.dry_run, with_llm=args.with_llm)
             except (OSError, sqlite3.Error) as error:
                 LOG.error("Run failed (%s).", type(error).__name__)
                 result = 1

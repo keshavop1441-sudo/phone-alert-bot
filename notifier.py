@@ -31,8 +31,9 @@ if TYPE_CHECKING:
 
 LOG = logging.getLogger("phone-alerts")
 NTFY_HEADLINE_MAX_CHARS = 180
-NTFY_BODY_MAX_CHARS = 380
+NTFY_BODY_MAX_CHARS = 320
 NTFY_SH_DAILY_LIMIT = 250
+_BIDIRECTIONAL_OVERLAP_THRESHOLD = 0.55
 
 
 WHATSAPP_ERRORS = {
@@ -152,16 +153,18 @@ def _ntfy_title(alert: Alert) -> str:
 
 _NTFY_URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+")
 _RAW_AT_HANDLE_PREFIX_RE = re.compile(r"^@([A-Za-z0-9_]{1,15}):\s*")
+_SPEAKER_LABEL_ALT = "|".join(
+    re.escape(label) for label in sorted(set(SPEAKER_LABELS.values()), key=len, reverse=True)
+)
 _KNOWN_SPEAKER_LABEL_RE = re.compile(
-    r"^("
-    + "|".join(re.escape(label) for label in sorted(set(SPEAKER_LABELS.values()), key=len, reverse=True))
-    + r")(?:\s*\([^)]{1,30}\))?:\s*",
+    rf"^({_SPEAKER_LABEL_ALT})(?:\s*\([^)]{{1,30}}\))?:\s*",
     re.I,
 )
 _NTFY_SPEAKER_PREFIX_RE = re.compile(
-    r"^(?:@[A-Za-z0-9_]{1,15}|(?:"
-    + "|".join(re.escape(label) for label in sorted(set(SPEAKER_LABELS.values()), key=len, reverse=True))
-    + r")(?:\s*\([^)]{1,30}\))?):\s*",
+    rf"^(?:@[A-Za-z0-9_]{{1,15}}:\s*|"
+    rf"(?:{_SPEAKER_LABEL_ALT})(?:\s*\([^)]{{1,30}}\))?:\s*|"
+    rf"(?:{_SPEAKER_LABEL_ALT})(?:\s*\([^)]{{1,30}}\))?\s+"
+    rf"(?:clarified|said|announced|confirmed|noted|added|warned|stated)(?:\s+that)?\s+)",
     re.I,
 )
 _NTFY_HN_PREFIX_RE = re.compile(r"(?i)^hacker\s+news(?:\s*\(\d+\s+points?\))?\.?\s*")
@@ -171,6 +174,15 @@ _NTFY_TRAILING_NOISE_RE = re.compile(
 )
 _MD_LINE_QUOTE_RE = re.compile(r"(?m)^\s*(?:>\s*)+(?=[A-Za-z\"'“‘(\[])|^\s*>\s*$")
 _MD_INLINE_QUOTE_RE = re.compile(r'(?<=[.!?:"”’)\]])\s+(?:>\s*)+(?=[A-Za-z"\'“‘(\[])')
+_CONVERSATIONAL_CLARIFY_LEAD_IN_RE = re.compile(
+    r"^(?:"
+    r"just\s+to\s+make\s+clear\s+what\s+happened(?:\s+here)?\s*[:,\-–—]\s*|"
+    r"just\s+to\s+be\s+clear(?:\s+here)?\s*[:,\-–—]\s*|"
+    r"just\s+to\s+clarify(?:\s+what\s+happened(?:\s+here)?)?\s*[:,\-–—]\s*|"
+    r"to\s+clarify(?:\s+what\s+happened(?:\s+here)?)?\s*[:,\-–—]\s*"
+    r")",
+    re.I,
+)
 _CONVERSATIONAL_LEAD_IN_RE = re.compile(
     r"^(?:"
     r"just\s+to\s+make\s+clear\s+what\s+happened(?:\s+here)?\s*[:,\-–—]\s*|"
@@ -183,8 +195,19 @@ _CONVERSATIONAL_LEAD_IN_RE = re.compile(
     r")",
     re.I,
 )
-_RE_QUOTE_AT_HANDLE_RE = re.compile(r"\(Re\s+@([A-Za-z0-9_]{1,15}):\s*", re.I)
-_RE_QUOTE_PREFIX_RE = re.compile(r"^(\(Re(?:\s+[^:()]{1,40})?:\s*)(.*)$", re.I)
+_RE_QUOTE_PARENS_RE = re.compile(r"\s*\(Re(?:\s+[^:()]{1,40})?:\s*[^)]*\)", re.I)
+_RE_QUOTE_START_RE = re.compile(r"^\s*\(Re(?:\s+[^:()]{1,40})?:\s*", re.I)
+_OUTLET_ACCORDING_PREFIX_RE = re.compile(
+    r"^according\s+to\s+(?:the\s+)?(?:bloomberg|reuters|cnbc|techcrunch|the\s+verge|verge|"
+    r"the\s+information|information|financial\s+times|ft|wsj|wall\s+street\s+journal|"
+    r"nyt|new\s+york\s+times|the\s+decoder|axios|semafor|politico|wired|reports?|a\s+report|sources?)"
+    r"(?:\s+reports?)?,\s*",
+    re.I,
+)
+_OUTLET_TELLS_RE = re.compile(
+    r",?\s*\btells?\s+(?:the\s+)?(?:FT|Financial\s+Times|Reuters|Bloomberg|CNBC|WSJ|Wall\s+Street\s+Journal)\b",
+    re.I,
+)
 _NTFY_FLUFF_RE = re.compile(
     r"(?:"
     r"\bwill\s+continue\s+to\b|"
@@ -207,7 +230,27 @@ _NTFY_FLUFF_RE = re.compile(
     r"\bcheck\s+(?:it\s+out|out\s+(?:our|the)\s+(?:blog|post|docs|link|thread))\b|"
     r"\bmore\s+(?:details|updates|info)\s+(?:coming\s+)?soon\b|"
     r"\bwe['’]?ll\s+share\s+more\s+soon\b|"
-    r"\bdid(?:n['’]?t|\s+not)\s+expect\s+(?:so\s+many|this\s+many|this\s+to)\b"
+    r"\bdid(?:n['’]?t|\s+not)\s+expect\s+(?:so\s+many|this\s+many|this\s+to)\b|"
+    r"\bdesigned\s+to\s+transform\s+how\s+teams\b"
+    r")",
+    re.I,
+)
+_DETAIL_COPYPASTE_REJECT_RE = re.compile(
+    r"(?:"
+    r"^\s*\(Re(?:\s+[^:()]{1,40})?:\s*|"
+    r"^\s*(?:for\s+example|for\s+instance|as\s+an\s+example),?\b|"
+    r"^\s*according\s+to\s+|"
+    r"^\s*(?:this|that|it)\s+(?:is\s+despite|was\s+despite|comes|follows|marks)\b|"
+    r"\braises\s+broader\s+questions\b|"
+    r"\bshows\s+europe['’]?s\s+dependence\b|"
+    r"\bunderscores\s+(?:broader|growing)\s+(?:concerns|dependence)\b|"
+    r"\btells?\s+(?:the\s+)?(?:FT|Financial\s+Times)\b|"
+    r"\bon-again,?\s*off-again\b|"
+    r"\bappear(?:s|ed)?\s+to\s+cover\b|"
+    r"\bI\s+(?:am\s+back\s+in\s+action|didn['’]?t\s+use|did\s+not\s+(?:use|expect)|want\s+to\s+be\s+careful)\b|"
+    r"\bthis\s+account\s+has\s+since\s+been\s+unbanned\b|"
+    r"\b(?:our|my)\s+team\s+has\s+been\s+waiting\b|"
+    r"[“\"]by\s+unlawfully\b"
     r")",
     re.I,
 )
@@ -225,12 +268,14 @@ _DETAIL_NUMBER_RE = re.compile(
 _DETAIL_CAUSAL_RE = re.compile(
     r"\b(?:"
     r"because|due\s+to|caused\s+by|means|found|allows?|enables?|causes?|"
-    r"doubles?|triples?|halves?|cuts?|reduces?|increases?|raises?|lowers?|"
+    r"doubles?|triples?|halves?|cuts?|cutting|reduces?|increases?|raises?|raised|lowers?|"
     r"expands?|blocks?|bans?|unbanned|restored|fixes?|resolves?|breaks?|consumes?|charges?|drains?|billed|billing|counts?|"
-    r"instead\s+of|rather\s+than|after|before|while|unlike|targeting|affecting|impacting|"
+    r"instead\s+of|rather\s+than|after|before|while|unlike|targeting|targets?|affecting|impacting|"
     r"requires?|limits?|resets?|shifts?|switches?|pairs?|uses?|runs?|delivers?|"
-    r"beats?|outperforms?|urged|accused|accusing|filed|alleged|alleging|denied|confirmed|disclosed|reported|shows?|reveals?|flags?|"
-    r"released|launched|shipped|added|introduced|announced|supports?|sharing|in\s+the\s+works|tells?|gives?|strengthens?"
+    r"beats?|outperforms?|urged|accuses?|accused|accusing|filed|alleged|alleging|denies?|denied|confirmed|disclosed|reported|shows?|reveals?|flags?|"
+    r"sues?|sued|acquires?|acquired|installed|linked\s+to|"
+    r"criticized|criticised|testif(?:y|ies|ied|ying)|appear(?:s|ed)?\s+in|challenges?|challenging|"
+    r"releases?|released|launches?|launched|unveils?|unveiled|shipped|added|introduces?|introduced|announces?|announced|supports?|sharing|in\s+the\s+works|gives?|strengthens?|builds?|develops?|makes?"
     r")\b",
     re.I,
 )
@@ -240,7 +285,9 @@ _DETAIL_IMPACT_NOUN_RE = re.compile(
     r"models?|chips?|servers?|clusters?|benchmarks?|guardrails?|quotas?|pricing|limits?|"
     r"revenue|profit|margin|valuation|shares|tariffs?|exports?|safety|bug|regression|outage|"
     r"lawsuit|complaint|filing|study|audit|evaluation|research|non-commercial|license|access|"
-    r"memory|bandwidth|throughput|speed|inference|"
+    r"evidence|hearing|congress|senate|house|committee|counsel|"
+    r"alternatives?|word\s+processor|spreadsheets?|presentations?|microsoft|word|excel|powerpoint|productivity|workspace|office|"
+    r"data\s+center|spy|memory|bandwidth|throughput|speed|inference|quantum|software|distributor|"
     r"training|checkpoint|checkpoints|budget|api|support|configs?|workspaces?|reasoning|synthesis"
     r")\b",
     re.I,
@@ -286,6 +333,145 @@ _NTFY_STOPWORDS = frozenset({
     "where", "why", "how", "more", "most", "new", "now", "out", "off", "all",
     "but", "not", "can", "may", "than", "then", "also", "just", "only", "still",
     "here", "there", "some", "any", "each", "both", "few", "via", "per",
+    "inc", "corp", "ltd", "llc", "plc", "platforms",
+})
+_NTFY_STEM_MAP = {
+    "makes": "make",
+    "making": "make",
+    "made": "make",
+    "avoids": "avoid",
+    "avoided": "avoid",
+    "avoiding": "avoid",
+    "acquires": "acquire",
+    "acquired": "acquire",
+    "acquiring": "acquire",
+    "acquisition": "acquire",
+    "acquisitions": "acquire",
+    "buys": "buy",
+    "buying": "buy",
+    "bought": "buy",
+    "testifies": "testify",
+    "testified": "testify",
+    "testifying": "testify",
+    "testimony": "testify",
+    "scheduled": "schedule",
+    "scheduling": "schedule",
+    "schedules": "schedule",
+    "accuses": "accuse",
+    "accused": "accuse",
+    "accusing": "accuse",
+    "accusation": "accuse",
+    "accusations": "accuse",
+    "reports": "report",
+    "reported": "report",
+    "reporting": "report",
+    "launches": "launch",
+    "launched": "launch",
+    "launching": "launch",
+    "releases": "release",
+    "released": "release",
+    "releasing": "release",
+    "flags": "flag",
+    "flagged": "flag",
+    "flagging": "flag",
+    "omits": "omit",
+    "omitted": "omit",
+    "omitting": "omit",
+    "files": "file",
+    "filed": "file",
+    "filing": "file",
+    "sues": "sue",
+    "sued": "sue",
+    "suing": "sue",
+    "lawsuit": "sue",
+    "lawsuits": "sue",
+    "bans": "ban",
+    "banned": "ban",
+    "banning": "ban",
+    "blocks": "block",
+    "blocked": "block",
+    "blocking": "block",
+    "denies": "deny",
+    "denied": "deny",
+    "denying": "deny",
+    "pledges": "pledge",
+    "pledged": "pledge",
+    "pledging": "pledge",
+    "seeded": "seed",
+    "seeding": "seed",
+    "seeds": "seed",
+    "pirated": "pirate",
+    "piracy": "pirate",
+    "consumes": "consume",
+    "consumed": "consume",
+    "consuming": "consume",
+    "european": "europe",
+}
+_WELL_KNOWN_ENTITIES = frozenset({
+    "nvidia", "amazon", "aws", "alphabet", "google", "deepmind", "microsoft", "azure",
+    "meta", "meta platforms", "amd", "intel", "micron", "sk hynix", "samsung", "sandisk",
+    "western digital", "tsmc", "broadcom", "alibaba", "qwen", "openai", "chatgpt",
+    "anthropic", "claude", "thinking machines", "thinking machines lab", "xai", "deepseek",
+    "moonshot", "moonshot ai", "kimi", "zhipu", "zhipu ai", "bytedance", "tiktok",
+    "apple", "tesla", "spacex", "oracle", "salesforce", "adobe", "ibm", "qualcomm",
+    "arm", "asml", "softbank", "sony", "netflix", "uber", "stripe", "databricks",
+    "snowflake", "palantir", "hugging face", "github", "reddit", "youtube", "instagram",
+    "whatsapp", "congress", "senate", "house", "sec", "ftc", "doj", "eu", "european union",
+    "europe", "china", "taiwan", "us", "uk", "india", "japan", "korea", "south korea",
+    "malaysia", "california", "new york", "washington", "beijing", "shanghai",
+    "federal reserve", "fed", "white house", "pentagon", "nasa", "bloomberg", "reuters",
+    "cnbc", "techcrunch", "verge", "the verge", "financial times", "wall street journal",
+    "gemini", "codex", "antigravity", "blackwell", "rubin", "trainium", "ironwood",
+    "opus", "sonnet", "haiku", "nemotron", "llama", "gpt", "hbm4", "genie", "hermes",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "january", "february", "march", "april", "may", "june", "july", "august",
+    "september", "october", "november", "december",
+    "jensen huang", "sam altman", "sundar pichai", "satya nadella", "mark zuckerberg",
+    "andy jassy", "dario amodei", "elon musk", "lisa su", "tim cook", "donald trump",
+    "jim cramer", "michael burry", "mira murati", "fei-fei li", "chief", "ceo", "cfo", "cto",
+    "ai", "gpu", "cpu", "api", "acp", "mcp", "cli", "sdk", "ipo", "llm", "pro", "max", "ultra",
+    *(label.casefold() for label in SPEAKER_LABELS.values()),
+})
+_BUILTIN_ORG_GLOSSES: dict[str, str] = {
+    "metr": "an independent AI safety evaluator",
+    "gigabyte": "a Taiwanese server maker",
+}
+_GLOSS_VERB_PREFIX_RE = re.compile(
+    r"^(?:builds?|develops?|makes?|creates?|provides?|offers?|runs?|operates?|"
+    r"specializes?|focuses?|designs?|produces?|trains?|evaluates?|tracks?|tests?|"
+    r"sells?|manufactures?|powers?|supplies?)\b",
+    re.I,
+)
+_TARGET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:acquires?|acquired|acquiring|buys?|bought|buying|to\s+buy|to\s+acquire|"
+        r"acquisition\s+of|takeover\s+of|buyout\s+of|merges?\s+with|"
+        r"invests?(?:\s+\$[\d.,]+\s*(?:[bmkBMK]|billion|million)?)?\s+in|"
+        r"backs?|backed|funds?)\s+"
+        r"(?:(?:[a-z0-9'-]+\s+){0,4}?)"
+        r"(?:(?:start-?up|firm|maker|developer|lab|company|platform|provider|rival|biotech)\s+)?"
+        r"(?:[A-Z][A-Za-z.-]+(?:\s+[A-Z][A-Za-z.-]+)?['’]s\s+)?"
+        r"(?P<target>[A-Z][A-Za-z0-9:.-]+(?:\s+[A-Z][A-Za-z0-9:.-]+){0,2})"
+    ),
+    re.compile(
+        r"\b(?:start-?up|chipmaker|server\s+maker|biotech|research\s+lab|safety\s+evaluator)\s+"
+        r"(?P<target>[A-Z][A-Za-z0-9:.-]+(?:\s+[A-Z][A-Za-z0-9:.-]+){0,2})"
+    ),
+    re.compile(r"\b(?P<target>AWS\s+Quick)\b"),
+    re.compile(r"\badds?\s+tools?\s+to\s+(?:its\s+)?(?P<target>[A-Z][A-Za-z0-9.-]+(?:\s+[A-Z][A-Za-z0-9.-]+)?)\b"),
+    re.compile(r"\b(?P<target>METR)\b"),
+    re.compile(
+        r"\b(?:Taiwan['’]s|Japan['’]s|South\s+Korea['’]s|China['’]s|UK['’]s|British|French|German|Israeli)\s+"
+        r"(?P<target>[A-Z][A-Za-z0-9.-]+(?:\s+[A-Z][A-Za-z0-9.-]+)?)\b"
+    ),
+)
+_LOWERCASE_AFTER_SAID_WORDS = frozenset({
+    "the", "a", "an", "this", "that", "these", "those", "it", "there", "some",
+    "many", "most", "no", "not", "our", "usage", "account", "users", "developers",
+    "customers", "accounts", "new", "comparing", "starting",
+})
+_NEW_PROPER_LOCATIONS = frozenset({
+    "york", "jersey", "mexico", "zealand", "delhi", "england", "orleans", "hampshire",
 })
 
 
@@ -309,6 +495,103 @@ def _capitalize_sentence_start(text: str) -> str:
     return text[0].upper() + text[1:]
 
 
+def _lower_clause_start(text: str) -> str:
+    if not text or not text[0].isupper():
+        return text
+    parts = text.split(None, 2)
+    first_clean = parts[0].rstrip(",:;.!?")
+    if first_clean.casefold() not in _LOWERCASE_AFTER_SAID_WORDS:
+        return text
+    if first_clean.casefold() == "new" and len(parts) >= 2:
+        second_clean = parts[1].rstrip(",:;.!?").casefold()
+        if second_clean in _NEW_PROPER_LOCATIONS:
+            return text
+    return text[0].lower() + text[1:]
+
+
+def _format_speaker_heading(speaker: str, body: str, *, lead_in_kind: str = "") -> str:
+    """Convert raw speaker-colon / first-person social text into crisp third-person news prose."""
+    clean_speaker = speaker.strip().rstrip(":").strip()
+    text = " ".join((body or "").split()).strip()
+    if not clean_speaker:
+        return text
+    if not text:
+        return clean_speaker
+    if text.casefold().startswith(clean_speaker.casefold()):
+        return text
+
+    # Polish conversational "and not <X>" contrast into crisper news phrasing ", not <X>".
+    text = re.sub(r"\s+and\s+not\s+(?=[A-Za-z0-9\"'“])", ", not ", text)
+
+    # First-person "We made a <mistake> that <did X>" -> "<Speaker> said a <mistake> <did X>"
+    made_that = re.match(
+        r"^(?:today\s+)?we\s+made\s+(a\s+(?:[^.!?]|(?<=\d)\.(?=\d))+?)\s+that\s+(.+)$",
+        text,
+        re.I,
+    )
+    if made_that:
+        return f"{clean_speaker} said {made_that.group(1)} {made_that.group(2)}"
+
+    # First-person shipping / launching / releasing announcements.
+    shipped = re.match(
+        r"^(?:today\s+)?we(?:'ve|’ve|\s+have)?\s+(?:just\s+)?"
+        r"(shipped|launched|released|unveiled|introduced|announced|added|rolled\s+out|opened|enabled)\s+(.+)$",
+        text,
+        re.I,
+    )
+    if shipped:
+        verb = shipped.group(1).lower()
+        rest = shipped.group(2).strip()
+        if verb == "shipped":
+            return f"{clean_speaker} announced {rest}"
+        return f"{clean_speaker} {verb} {rest}"
+
+    shipping = re.match(
+        r"^(?:today\s+)?we(?:'re|’re|\s+are)\s+"
+        r"(?:shipping|launching|releasing|unveiling|introducing|announcing|rolling\s+out|sharing|opening|enabling)\s+(.+)$",
+        text,
+        re.I,
+    )
+    if shipping:
+        return f"{clean_speaker} announced {shipping.group(1).strip()}"
+
+    generic_we = re.match(r"^we\s+(?!are\b|were\b)(.+)$", text, re.I)
+    if generic_we:
+        return f"{clean_speaker} said they {generic_we.group(1).strip()}"
+
+    generic_we_are = re.match(r"^we(?:'re|’re|\s+are)\s+(.+)$", text, re.I)
+    if generic_we_are:
+        return f"{clean_speaker} said they are {generic_we_are.group(1).strip()}"
+
+    if re.match(r"^new\s+.+\b(?:release|launch|update|model|feature|version)\b", text, re.I):
+        return f"{clean_speaker} announced a {_lower_clause_start(text)}"
+
+    lowered = _lower_clause_start(text)
+    if lead_in_kind == "clarify":
+        return f"{clean_speaker} clarified that {lowered}"
+    return f"{clean_speaker} said {lowered}"
+
+
+def _rewrite_first_person_detail(text: str) -> str:
+    """Turn first-person social detail sentences into neutral third-person news prose."""
+    cleaned = " ".join((text or "").split()).strip()
+    if not cleaned:
+        return ""
+    made_that = re.match(
+        r"^(?:today\s+)?we\s+made\s+(a\s+(?:[^.!?]|(?<=\d)\.(?=\d))+?)\s+that\s+(.+)$",
+        cleaned,
+        re.I,
+    )
+    if made_that:
+        rebuilt = f"{made_that.group(1)} {made_that.group(2)}"
+        return _capitalize_sentence_start(rebuilt)
+    sharing = re.match(r"^today\s+we(?:'re|’re|\s+are)\s+sharing\s+(?:our\s+)?(.+)$", cleaned, re.I)
+    if sharing:
+        rest = sharing.group(1).strip().rstrip(".")
+        return _capitalize_sentence_start(f"The release opens {rest}.")
+    return cleaned
+
+
 def _detach_speaker_prefix(text: str) -> tuple[str, str]:
     raw_match = _RAW_AT_HANDLE_PREFIX_RE.match(text)
     if raw_match:
@@ -318,13 +601,14 @@ def _detach_speaker_prefix(text: str) -> tuple[str, str]:
             label = SPEAKER_LABELS[handle_key]
             if rest.casefold().startswith(label.casefold()):
                 return "", rest
-            return f"{label}: ", rest
+            return label, rest
         if handle_key in BRAND_SOCIAL_ACCOUNTS or handle_key in AI_TRACKER_ACCOUNTS:
             return "", rest
         return "", rest
     known_match = _KNOWN_SPEAKER_LABEL_RE.match(text)
     if known_match:
-        return known_match.group(0), text[known_match.end():].strip()
+        label = known_match.group(0).rstrip(": ").strip()
+        return label, text[known_match.end():].strip()
     return "", text
 
 
@@ -348,7 +632,7 @@ def _replace_13f(match: re.Match[str]) -> str:
 
 
 def _plain_english(text: str) -> str:
-    """Translate insider jargon, strip tweet filler lead-ins, and remove Markdown quote clutter."""
+    """Translate insider jargon, rewrite dialogue prefixes to third-person news, and remove quote clutter."""
     if not isinstance(text, str) or not text.strip():
         return ""
     cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -358,30 +642,28 @@ def _plain_english(text: str) -> str:
     if not cleaned:
         return ""
 
-    speaker_prefix, body = _detach_speaker_prefix(cleaned)
+    speaker_label, body = _detach_speaker_prefix(cleaned)
     body = re.sub(r"^(?:>\s*)+(?=[A-Za-z\"'“‘(\[])", "", body).strip()
 
-    # Replace raw @handles inside parenthetical quote attributions "(Re @handle: ...)" cleanly.
-    body = _RE_QUOTE_AT_HANDLE_RE.sub(
-        lambda m: (
-            f"(Re {SPEAKER_LABELS[m.group(1).casefold()]}: "
-            if m.group(1).casefold() in SPEAKER_LABELS
-            else "(Re: "
-        ),
-        body,
-    )
-    quote_prefix = ""
-    quote_match = _RE_QUOTE_PREFIX_RE.match(body)
-    if quote_match:
-        quote_prefix = quote_match.group(1)
-        body = quote_match.group(2).strip()
+    # Strip any embedded raw "(Re: ...)" dialogue parentheticals completely.
+    body = _RE_QUOTE_PARENS_RE.sub("", body).strip()
+    if _RE_QUOTE_START_RE.match(body):
+        return ""
 
+    # Strip secondary-attribution clutter like "According to Bloomberg," and ", tells the FT".
+    body = _OUTLET_ACCORDING_PREFIX_RE.sub("", body).strip()
+    body = _OUTLET_TELLS_RE.sub("", body).strip()
+
+    lead_in_kind = ""
     for _ in range(2):
-        lead_match = _CONVERSATIONAL_LEAD_IN_RE.match(body)
+        clarify_match = _CONVERSATIONAL_CLARIFY_LEAD_IN_RE.match(body)
+        lead_match = clarify_match or _CONVERSATIONAL_LEAD_IN_RE.match(body)
         if not lead_match:
             break
         remainder = body[lead_match.end():].strip()
         if len(remainder) >= 15:
+            if clarify_match and not lead_in_kind:
+                lead_in_kind = "clarify"
             body = remainder
         else:
             break
@@ -501,11 +783,18 @@ def _plain_english(text: str) -> str:
 
     body = _capitalize_sentence_start(body)
     body = " ".join(body.split()).strip()
-    if quote_prefix:
-        body = f"{quote_prefix}{body}" if body else ""
     if not body:
-        return speaker_prefix.rstrip(": ")
-    return f"{speaker_prefix}{body}" if speaker_prefix else body
+        return speaker_label
+    if speaker_label:
+        return _format_speaker_heading(speaker_label, body, lead_in_kind=lead_in_kind)
+    return body
+
+
+def _clean_editorial_heading(value: str) -> str:
+    """Clean whitespace/URLs from an LLM-written editorial heading without mangling prose."""
+    cleaned = _NTFY_URL_RE.sub("", value or "")
+    cleaned = cleaned.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return " ".join(cleaned.split()).strip()
 
 
 def _clean_ntfy_headline(value: str) -> str:
@@ -591,7 +880,6 @@ def _trim_at_boundary(text: str, limit: int) -> str:
                 if before_open[-1] in ".!?":
                     return before_open
                 return before_open[: limit - 1].rstrip(" ,;:-–—") + "…"
-            # Close the open parenthetical cleanly within limit ("…)").
             max_content = max(1, limit - 2)
             if len(prefix) > max_content:
                 trimmed = text[:max_content]
@@ -602,26 +890,56 @@ def _trim_at_boundary(text: str, limit: int) -> str:
     return prefix + "…"
 
 
+def _trim_clean_clause(sentence: str, limit: int) -> str:
+    """Shorten an overlong sentence at a clean grammatical clause boundary without mid-sentence cutoff."""
+    if len(sentence) <= limit:
+        return sentence
+    if limit < 45:
+        return ""
+    # Try natural clause split points from rightmost fitting candidate.
+    best = ""
+    for match in re.finditer(r"(?:;\s+|,\s+(?:which|while|where|after|before|including|although|though|and|but)\b|\s+[—–-]\s+)", sentence, re.I):
+        cut = sentence[:match.start()].rstrip(" ,;:-–—")
+        if 40 <= len(cut) <= limit - 1:
+            if cut.count("(") == cut.count(")"):
+                best = cut
+    if best:
+        return best if best[-1] in ".!?" else f"{best}."
+    return ""
+
+
 def _ntfy_content_words(text: str) -> set[str]:
     stripped = _NTFY_SPEAKER_PREFIX_RE.sub("", text or "").casefold()
     words: set[str] = set()
-    for token in re.findall(r"[a-z0-9]{3,}", stripped):
+    for token in re.findall(r"\d+(?:\.\d+)+[a-z]?|\d+(?:\.\d+)?[x%bmk]|[a-z0-9]{3,}", stripped):
         if token in _NTFY_STOPWORDS:
             continue
-        if len(token) > 4 and token.endswith("s") and not token.endswith(("ss", "us", "is")):
-            token = token[:-1]
+        token = _NTFY_STEM_MAP.get(token, token)
+        if token not in _NTFY_STEM_MAP:
+            if len(token) > 5 and token.endswith("ies") and token != "series":
+                token = token[:-3] + "y"
+            elif len(token) > 4 and token.endswith("s") and not token.endswith(("ss", "us", "is")):
+                token = token[:-1]
         if token not in _NTFY_STOPWORDS:
             words.add(token)
     return words
 
 
 def _detail_overlap(headline_words: set[str], detail: str) -> float:
+    """Bidirectional overlap: rejects both short echoes and padded headline paraphrases."""
     detail_words = _ntfy_content_words(detail)
     if not detail_words:
         return 1.0
     if not headline_words:
         return 0.0
-    return len(headline_words & detail_words) / len(detail_words)
+    shared = len(headline_words & detail_words)
+    detail_ratio = shared / len(detail_words)
+    if shared < 3 and len(headline_words) <= 4:
+        return detail_ratio
+    if detail_ratio <= 0.20 and (len(detail_words) - shared) >= 10:
+        return detail_ratio
+    headline_ratio = shared / len(headline_words)
+    return max(headline_ratio, detail_ratio)
 
 
 def _strip_repeated_headline_prefix(headline: str, detail: str) -> str:
@@ -632,6 +950,256 @@ def _strip_repeated_headline_prefix(headline: str, detail: str) -> str:
         remainder = detail[len(base_headline):].lstrip(" .,:;—–-!?")
         return remainder
     return detail
+
+
+def _extract_unfamiliar_targets(headline: str, entity: str = "") -> list[str]:
+    """Identify unfamiliar startups, products, or specialist orgs in a headline that need plain-English context."""
+    if not headline:
+        return []
+    entity_words = {w.casefold() for w in re.findall(r"[A-Za-z0-9]{2,}", entity or "")}
+    seen: set[str] = set()
+    targets: list[str] = []
+    for pattern in _TARGET_PATTERNS:
+        for match in pattern.finditer(headline):
+            raw_target = match.group("target").strip(" ,.;:!?\"'“”‘’()")
+            if not raw_target:
+                continue
+            # Trim trailing common non-name words accidentally captured in multi-word spans.
+            words = raw_target.split()
+            while len(words) > 1 and words[-1].casefold() in {
+                "ai", "to", "in", "on", "for", "at", "by", "as", "with", "from", "of",
+                "is", "are", "was", "valued", "raises", "raised", "productivity", "software",
+                "safety", "report", "traces", "chips",
+            }:
+                words.pop()
+            target = " ".join(words).strip()
+            if not target or len(target) < 2:
+                continue
+            key = target.casefold()
+            if key in seen or key in _WELL_KNOWN_ENTITIES or key in entity_words:
+                continue
+            if len(words) == 1 and key in _NTFY_STOPWORDS:
+                continue
+            # Skip pure numbers or dollar amounts.
+            if re.fullmatch(r"[\d$.,%bmk]+", key):
+                continue
+            seen.add(key)
+            targets.append(target)
+    return targets
+
+
+_BIO_GLOSS_REJECT_RE = re.compile(
+    r"\b(?:born\s+\d{4}|computer\s+scientist|businessperson|businesswoman|businessman|"
+    r"entrepreneur|politician|actor|actress|singer|musician|professor|billionaire|journalist)\b",
+    re.I,
+)
+
+
+def _clean_gloss_phrase(raw_gloss: str) -> str:
+    gloss = " ".join((raw_gloss or "").split()).strip(" ,.;:!?\"'“”‘’()-–—")
+    gloss = _NTFY_URL_RE.sub("", gloss).strip()
+    if _BIO_GLOSS_REJECT_RE.search(gloss):
+        return ""
+    if gloss.count("(") > gloss.count(")"):
+        gloss = gloss[:gloss.rfind("(")].rstrip(" ,;:-–—")
+    if len(gloss) > 88:
+        trimmed = _trim_clean_clause(gloss, 85).rstrip(".")
+        gloss = trimmed if trimmed else gloss[:85].rsplit(" ", 1)[0].rstrip(" ,;:-–—")
+    if gloss.count("(") > gloss.count(")"):
+        gloss = gloss[:gloss.rfind("(")].rstrip(" ,;:-–—")
+    return gloss
+
+
+def _extract_appositive_from_summary(target: str, summary: str) -> str:
+    """Scan fused article summary text for a crisp plain-English description of an unfamiliar entity."""
+    if not target or not summary:
+        return ""
+    candidates = [target]
+    if target.casefold().startswith("aws "):
+        candidates.append(target[4:].strip())
+    for name in candidates:
+        escaped = re.escape(name)
+        # 1. Appositive: "<Target>, a/an/the <what it does>,"
+        m = re.search(
+            rf"\b{escaped}\s*,\s*((?:a|an|the)\s+[^,.;:()\[\]]{{8,90}}?)(?:[,.;:]|\s+(?:that|which|has|had|is|was|will|confirmed|announced|said)\b|$)",
+            summary,
+            re.I,
+        )
+        if m:
+            gloss = _clean_gloss_phrase(m.group(1))
+            if len(gloss) >= 8:
+                return gloss
+        # 2. Copula / verb definition: "<Target> builds/develops/makes/is ..."
+        m = re.search(
+            rf"\b{escaped}\s+((?:is\s+(?:a|an|the)\s+|(?:builds?|develops?|makes?|creates?|provides?|offers?|operates?|designs?|supplies?)\s+)[^.;:()\[\]]{{8,90}}?)(?:[.;:]|$)",
+            summary,
+            re.I,
+        )
+        if m:
+            gloss = _clean_gloss_phrase(m.group(1))
+            if len(gloss) >= 8:
+                return gloss
+        # 3. Pre-modifier role: "Server maker Gigabyte confirmed..." / "independent AI safety evaluator METR"
+        m = re.search(
+            rf"\b((?:(?:an?|the)\s+)?(?:Taiwanese\s+|UK\s+|British\s+|US\s+)?(?:independent\s+AI\s+safety|quantum(?:\s+computing)?|AI|server|chip|hardware|software|cloud|biotech|robotics)\s+"
+            rf"(?:maker|manufacturer|supplier|evaluator|startup|start-up|lab|company|platform|developer|suite))\s+{escaped}\b",
+            summary,
+            re.I,
+        )
+        if m:
+            gloss = _clean_gloss_phrase(m.group(1))
+            if len(gloss) >= 8:
+                return gloss
+    return ""
+
+
+def _target_already_explained(headline: str, summary: str, target: str) -> bool:
+    """Return True if the headline or summary already explains what *target* does."""
+    if not target:
+        return True
+    escaped = re.escape(target)
+    if re.search(rf"\b{escaped}\s*\([^)]{{6,}}\)", headline, re.I):
+        return True
+    if re.search(rf"\b{escaped}\s*,\s*(?:a|an|the|which)\s+", headline, re.I):
+        return True
+    if target.casefold() in _BUILTIN_ORG_GLOSSES:
+        return True
+    return bool(_extract_appositive_from_summary(target, summary))
+
+
+def _format_gloss_sentence(target: str, gloss: str) -> str:
+    """Format a fetched entity gloss into a clean definitional sentence for the summary pool."""
+    cleaned = _clean_gloss_phrase(gloss)
+    if not target or not cleaned:
+        return ""
+    first_word = cleaned.split(None, 1)[0]
+    if first_word[0].isupper() and first_word.casefold() in {
+        "server", "chip", "hardware", "software", "cloud", "quantum", "biotech",
+        "robotics", "independent", "startup", "start-up", "research", "safety",
+        "enterprise", "developer", "open-source", "autonomous", "clinical",
+    }:
+        cleaned = cleaned[0].lower() + cleaned[1:]
+
+    if re.match(r"^(?:which|that)\s+", cleaned, re.I):
+        cleaned = re.sub(r"^(?:which|that)\s+", "", cleaned, flags=re.I).strip()
+    if _GLOSS_VERB_PREFIX_RE.match(cleaned) or re.match(r"^(?:is|are)\s+", cleaned, re.I):
+        return f"{target} {cleaned}."
+    if re.match(r"^(?:a|an|the)\s+", cleaned, re.I):
+        return f"{target} is {cleaned}."
+    article = "an" if re.match(r"^[aeiou](?!ni|s\b|k\b)", cleaned, re.I) else "a"
+    return f"{target} is {article} {cleaned}."
+
+
+_COUNTRY_NATIONALITY_PAIRS: tuple[tuple[str, str], ...] = (
+    (r"\btaiwan(?:ese|['’]s)?\b", r"\btaiwanese\b|\bfrom\s+taiwan\b|,\s*taiwan\b"),
+    (r"\b(?:u\.?k\.?|britain|british|united\s+kingdom)\b", r"\bbritish\b|,\s*(?:the\s+)?u\.?k\.?\b|\bin\s+(?:the\s+)?u\.?k\.?\b|\bu\.?k\.?\s+"),
+    (r"\b(?:u\.?s\.?|america|american|united\s+states)\b", r"\bamerican\b|,\s*(?:the\s+)?u\.?s\.?\b|\bu\.?s\.?\s+"),
+    (r"\b(?:china|chinese)\b", r"\bchinese\b|,\s*china\b"),
+    (r"\b(?:japan|japanese)\b", r"\bjapanese\b|,\s*japan\b"),
+    (r"\b(?:korea|korean|south\s+korea)\b", r"\b(?:south\s+)?korean\b|,\s*(?:south\s+)?korea\b"),
+    (r"\b(?:france|french)\b", r"\bfrench\b|,\s*france\b"),
+    (r"\b(?:germany|german)\b", r"\bgerman\b|,\s*germany\b"),
+    (r"\b(?:israel|israeli)\b", r"\bisraeli\b|,\s*israel\b"),
+    (r"\b(?:india|indian)\b", r"\bindian\b|,\s*india\b"),
+)
+_GENERIC_GLOSS_ROLE_WORDS = frozenset({
+    "company", "firm", "startup", "computing", "tech", "technology", "maker",
+    "developer", "provider", "platform", "business", "enterprise", "organization",
+})
+
+
+def _fix_indefinite_article(phrase: str) -> str:
+    m = re.match(r"^(a|an)\s+(.+)$", phrase, re.I)
+    if not m:
+        return phrase
+    rest = m.group(2).strip()
+    if not rest:
+        return ""
+    article = "an" if re.match(r"^[aeiou](?!ni|s\b|k\b)", rest, re.I) else "a"
+    return f"{article} {rest}"
+
+
+def _strip_redundant_gloss_geo(headline: str, gloss: str) -> str:
+    """Remove nationality/country adjectives from *gloss* when *headline* already states that country."""
+    result = gloss
+    for headline_pat, gloss_pat in _COUNTRY_NATIONALITY_PAIRS:
+        if re.search(headline_pat, headline, re.I):
+            result = re.sub(gloss_pat, "", result, flags=re.I)
+    result = " ".join(result.split()).strip(" ,;:-–—")
+    result = re.sub(r"\s+,", ",", result)
+    return _fix_indefinite_article(result)
+
+
+def _weave_entity_gloss(headline: str, target: str, gloss: str) -> str:
+    """Weave a concise parenthetical plain-English explanation right after *target* in *headline*."""
+    cleaned = _clean_gloss_phrase(gloss)
+    if not headline or not target or not cleaned:
+        return headline
+    escaped = re.escape(target)
+    # Never double-gloss if target already has a parenthetical or appositive right after it.
+    if re.search(rf"\b{escaped}\s*(?:\(|,\s*(?:a|an|the|which)\b)", headline, re.I):
+        return headline
+
+    cleaned = _strip_redundant_gloss_geo(headline, cleaned)
+    if len(cleaned) < 6:
+        return headline
+
+    # Skip gloss if >= 70% of its meaningful words are already in the headline.
+    h_words = _ntfy_content_words(headline)
+    g_words = _ntfy_content_words(cleaned)
+    if not g_words or (h_words and len(h_words & g_words) / len(g_words) >= 0.70):
+        return headline
+
+    # If the headline already has an inline descriptor immediately before the target
+    # (e.g. "UK quantum start-up Riverlane"), skip weaving generic "<same-domain> company based in <Place>"
+    # glosses that add no concrete product/what-it-does detail.
+    if (
+        not _GLOSS_VERB_PREFIX_RE.match(cleaned)
+        and re.search(
+            rf"\b[A-Za-z0-9-]+\s+(?:start-?up|startup|maker|firm|company|lab)\s+{escaped}\b",
+            headline,
+            re.I,
+        )
+    ):
+        without_loc = re.sub(
+            r"\b(?:based|headquartered|located)\s+in\s+[A-Z][A-Za-z.\s-]{1,40}$",
+            "",
+            cleaned,
+        ).strip(" ,;:-–—")
+        substance_words = _ntfy_content_words(without_loc) - h_words - _GENERIC_GLOSS_ROLE_WORDS
+        if not substance_words:
+            return headline
+
+    first_word = cleaned.split(None, 1)[0]
+    if first_word[0].isupper() and first_word.casefold() in {
+        "server", "chip", "hardware", "software", "cloud", "quantum", "biotech",
+        "robotics", "independent", "startup", "start-up", "research", "safety",
+        "enterprise", "developer", "open-source", "autonomous", "clinical",
+    }:
+        cleaned = cleaned[0].lower() + cleaned[1:]
+
+    if re.match(r"^(?:which|that)\s+", cleaned, re.I):
+        paren = f"({cleaned})"
+    elif _GLOSS_VERB_PREFIX_RE.match(cleaned):
+        paren = f"(which {cleaned})"
+    elif re.match(r"^is\s+(?:a|an|the)\s+", cleaned, re.I):
+        paren = f"({_fix_indefinite_article(re.sub(r'^is\s+', '', cleaned, flags=re.I))})"
+    elif re.match(r"^(?:is|are)\s+", cleaned, re.I):
+        paren = f"(which {cleaned})"
+    elif re.match(r"^(?:a|an|the)\s+", cleaned, re.I):
+        paren = f"({_fix_indefinite_article(cleaned)})"
+    else:
+        article = "an" if re.match(r"^[aeiou](?!ni|s\b|k\b)", cleaned, re.I) else "a"
+        paren = f"({article} {cleaned})"
+
+    match = re.search(rf"\b{escaped}\b", headline, re.I)
+    if not match:
+        return headline
+    # Never split possessive "AWS Quick's" awkwardly as "AWS Quick (a ...)'s".
+    after = headline[match.end():]
+    if after.startswith(("'s", "’s")):
+        return headline
+    return f"{headline[:match.end()]} {paren}{after}"
 
 
 def _join_detail_sentences(sentences: list[str]) -> str:
@@ -647,6 +1215,14 @@ def _join_detail_sentences(sentences: list[str]) -> str:
             result = f"{result}."
         result = f"{result} {text}"
     return result
+
+
+def _has_broken_quotes(sentence: str) -> bool:
+    if sentence.count('"') % 2 == 1:
+        return True
+    if sentence.count("“") != sentence.count("”"):
+        return True
+    return False
 
 
 def _score_detail_sentence(sentence: str, position: int) -> float:
@@ -666,11 +1242,11 @@ def _score_detail_sentence(sentence: str, position: int) -> float:
     score -= hype_hits * 2.0
     is_vague_lede = bool(_DETAIL_VAGUE_LEDE_RE.search(sentence)) and num_hits == 0
     if is_vague_lede:
-        score -= 2.5
+        return 0.0
     if position >= 1 and _DETAIL_DANGLING_VERB_REF_RE.search(sentence[:55]):
         score -= 3.0
-    if position >= 2 and _DETAIL_DANGLING_PRONOUN_START_RE.match(sentence):
-        score -= 2.5
+    if position >= 1 and _DETAIL_DANGLING_PRONOUN_START_RE.match(sentence):
+        score -= 3.0
     if position >= 3 and _DETAIL_BACKGROUND_TIME_RE.match(sentence):
         score -= 1.5
     stripped_end = sentence.rstrip(' "\'”’)]')
@@ -686,8 +1262,7 @@ def _score_detail_sentence(sentence: str, position: int) -> float:
     elif len(sentence) < 35:
         score -= 0.4
     if position == 0:
-        if not is_vague_lede:
-            score += 1.5
+        score += 1.5
     elif position == 1:
         score += 1.0
     elif position == 2:
@@ -699,8 +1274,15 @@ def _score_detail_sentence(sentence: str, position: int) -> float:
     return score
 
 
-def _select_best_detail(headline: str, raw_summary: str, *, max_chars: int = NTFY_BODY_MAX_CHARS) -> str:
-    """Pick the top 1-2 highest-substance factual sentences, rejecting PR fluff and headline repeats."""
+def _select_best_detail(
+    headline: str,
+    raw_summary: str,
+    *,
+    max_chars: int = NTFY_BODY_MAX_CHARS,
+    max_sentences: int = 1,
+    require_complete: bool = False,
+) -> str:
+    """Pick the highest-substance factual clause, rejecting PR fluff, anecdotes, and headline echoes."""
     if not isinstance(raw_summary, str) or not raw_summary.strip() or max_chars < 25:
         return ""
 
@@ -723,14 +1305,20 @@ def _select_best_detail(headline: str, raw_summary: str, *, max_chars: int = NTF
     headline_words = _ntfy_content_words(headline)
     scored: list[tuple[float, int, str]] = []
     for idx, raw_sentence in enumerate(raw_sentences):
-        sentence = _plain_english(raw_sentence)
+        if _DETAIL_COPYPASTE_REJECT_RE.search(raw_sentence):
+            continue
+        if _has_broken_quotes(raw_sentence):
+            continue
+        sentence = _rewrite_first_person_detail(_plain_english(raw_sentence))
         if len(sentence) < 20:
             continue
         if sentence.rstrip(' "\'”’').endswith(":"):
             continue
-        if _NTFY_FLUFF_RE.search(sentence):
+        if _NTFY_FLUFF_RE.search(sentence) or _DETAIL_COPYPASTE_REJECT_RE.search(sentence):
             continue
-        if _detail_overlap(headline_words, sentence) >= 0.65:
+        if sentence.rstrip(' "\'”’)]').endswith(("...", "…")) or sentence.lstrip(' "\'“‘([').startswith(("...", "…")):
+            continue
+        if _detail_overlap(headline_words, sentence) >= _BIDIRECTIONAL_OVERLAP_THRESHOLD:
             continue
         score = _score_detail_sentence(sentence, idx)
         if score < 0.5:
@@ -751,39 +1339,113 @@ def _select_best_detail(headline: str, raw_summary: str, *, max_chars: int = NTF
             continue
         deduped.append(item)
 
+    if require_complete:
+        # Prefer a complete sentence that fits entirely inside max_chars without mid-sentence cutoff.
+        fitting = [item for item in deduped if len(item[2]) <= max_chars]
+        if fitting:
+            chosen = [fitting[0]]
+            if max_sentences >= 2 and len(fitting) >= 2:
+                best = fitting[0]
+                for runner_up in fitting[1:]:
+                    pair = sorted([best, runner_up], key=lambda item: item[1])
+                    combined = _join_detail_sentences([pair[0][2], pair[1][2]])
+                    if len(combined) <= max_chars:
+                        chosen = pair
+                        break
+            detail = _join_detail_sentences([item[2] for item in chosen])
+            if len(detail) >= 25 and _detail_overlap(headline_words, detail) < _BIDIRECTIONAL_OVERLAP_THRESHOLD:
+                return detail
+            return ""
+        # Fallback: trim top-scoring sentence at a clean grammatical clause boundary.
+        for item in deduped:
+            clause = _trim_clean_clause(item[2], max_chars)
+            if clause and len(clause) >= 25 and _detail_overlap(headline_words, clause) < _BIDIRECTIONAL_OVERLAP_THRESHOLD:
+                return clause
+        return ""
+
     chosen = [deduped[0]]
-    if len(deduped) >= 2:
+    if max_sentences >= 2 and len(deduped) >= 2:
         best = deduped[0]
         for runner_up in deduped[1:]:
-            pair = sorted([best, runner_up], key=lambda item: (item[2].startswith("(Re "), item[1]))
+            pair = sorted([best, runner_up], key=lambda item: item[1])
             combined = _join_detail_sentences([pair[0][2], pair[1][2]])
             if len(combined) <= max_chars:
                 chosen = pair
                 break
 
     detail = _join_detail_sentences([item[2] for item in chosen])
-    if len(detail) < 25 or _detail_overlap(headline_words, detail) >= 0.65:
+    if len(detail) < 25 or _detail_overlap(headline_words, detail) >= _BIDIRECTIONAL_OVERLAP_THRESHOLD:
         return ""
     trimmed = _trim_at_boundary(detail, max_chars)
     return trimmed if len(trimmed) >= 25 else ""
 
 
-def _ntfy_body(alert: Alert) -> str:
+def _synthesize_elaborate_heading(alert: Alert) -> str:
+    """Build ONE single cohesive, elaborate, plain-English heading (<= 320 chars, zero newlines)."""
     headline = _clean_ntfy_headline(alert.title) or f"{alert.entity} {alert.category} update"
-    headline = _trim_at_boundary(headline, NTFY_HEADLINE_MAX_CHARS)
-
     raw_summary = getattr(alert, "summary", "") or ""
-    if not raw_summary:
+
+    # 1. Weave at most one concise inline plain-English gloss for an unfamiliar startup/org/product.
+    detail_summary = raw_summary
+    targets = _extract_unfamiliar_targets(headline, getattr(alert, "entity", ""))
+    for target in targets:
+        extracted_gloss = _extract_appositive_from_summary(target, raw_summary)
+        gloss = extracted_gloss or _BUILTIN_ORG_GLOSSES.get(target.casefold(), "")
+        if not gloss:
+            continue
+        # Remove bare definitional gloss lines ("<Target> is a/an ...") from the detail pool so a skipped
+        # or already-woven entity gloss never leaks awkwardly onto the " — " elaboration tail.
+        if extracted_gloss:
+            bare_gloss_re = re.compile(
+                rf"^{re.escape(target)}\s+(?:is\s+(?:a|an|the)\s+|(?:builds?|develops?|makes?|creates?|provides?|offers?)\s+)[^.!?]+\.?$",
+                re.I,
+            )
+            detail_summary = "\n".join(
+                line for line in detail_summary.splitlines()
+                if not bare_gloss_re.match(line.strip())
+            )
+        candidate = _weave_entity_gloss(headline, target, gloss)
+        if candidate != headline and len(candidate) <= NTFY_BODY_MAX_CHARS:
+            headline = candidate
+            break
+
+    if len(headline) > NTFY_BODY_MAX_CHARS:
+        return _trim_at_boundary(headline, NTFY_BODY_MAX_CHARS)
+
+    if not detail_summary.strip():
+        return _trim_at_boundary(headline, NTFY_HEADLINE_MAX_CHARS) if len(headline) > NTFY_HEADLINE_MAX_CHARS and not targets else headline
+
+    # 2. Append at most ONE genuinely additive, concrete factual clause cleanly with " — ".
+    headline_base = headline.rstrip()
+    last_word = headline_base.rsplit(None, 1)[-1].casefold() if headline_base else ""
+    if headline_base.endswith(".") and last_word not in _NTFY_ABBREVIATIONS:
+        headline_join = headline_base[:-1].rstrip()
+    else:
+        headline_join = headline_base
+
+    remaining = NTFY_BODY_MAX_CHARS - len(headline_join) - 3
+    if remaining < 35:
         return headline
 
-    remaining = NTFY_BODY_MAX_CHARS - len(headline) - 1
-    if remaining < 25:
-        return headline
-
-    detail = _select_best_detail(headline, raw_summary, max_chars=remaining)
+    detail = _select_best_detail(
+        headline,
+        detail_summary,
+        max_chars=remaining,
+        max_sentences=1,
+        require_complete=True,
+    )
     if not detail:
         return headline
-    return f"{headline}\n{detail}"
+    detail = re.sub(r"\s+[—–]\s+", ": ", detail)
+    return f"{headline_join} — {detail}"
+
+
+def _ntfy_body(alert: Alert) -> str:
+    if getattr(alert, "editorial", False):
+        editorial = _clean_editorial_heading(alert.title)
+        if editorial:
+            return _trim_at_boundary(editorial, NTFY_BODY_MAX_CHARS)
+    return _synthesize_elaborate_heading(alert)
 
 
 def _telegram_chunks(text: str, limit: int = 4096) -> list[str]:

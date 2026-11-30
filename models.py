@@ -39,3 +39,4 @@ class Alert:
     keys: tuple[str, ...]
     published_at: datetime | None = None
     summary: str = ""
+    editorial: bool = False

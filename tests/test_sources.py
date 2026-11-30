@@ -24,6 +24,8 @@ from config import (
 from sources import (
     AI_PRODUCT_TRIGGER_TERMS,
     AI_USAGE_TRIGGER_TERMS,
+    ARTICLE_SUMMARY_MAX_PARAGRAPHS,
+    ARTICLE_SUMMARY_POOL_MAX_CHARS,
     CHIP_INFRA_TRIGGER_TERMS,
     COMPANY_CATALYST_NEWS_GROUPS,
     GOOGLE_NEWS_GAP_SECONDS,
@@ -42,6 +44,7 @@ from sources import (
     enrich_x_post,
     fetch_article_summary,
     fetch_earnings_schedule,
+    fetch_entity_gloss,
     fetch_finnhub_earnings,
     fetch_gcp_status,
     fetch_gemini_changelog,
@@ -1549,6 +1552,233 @@ class SourceTests(unittest.TestCase):
                 ):
                     with self.assertRaises(ConfigurationError):
                         Settings.from_env(mode="run", dry_run=True)
+
+    def test_fetch_article_summary_deeper_2000_char_and_8_paragraph_pool(self):
+        import sources as src
+
+        self.assertEqual(ARTICLE_SUMMARY_POOL_MAX_CHARS, 2000)
+        self.assertEqual(ARTICLE_SUMMARY_MAX_PARAGRAPHS, 8)
+        session = src._session()
+
+        paragraphs = [
+            "Paragraph 1 covers Nvidia's latest strategic investment round alongside sovereign wealth funds and semiconductor suppliers targeting next-generation quantum-classical hybrid supercomputers across European laboratories.",
+            "Paragraph 2 reports that institutional investors committed $250 million in fresh equity capital, lifting total funding above half a billion dollars as hardware roadmaps converge on logical qubit milestones.",
+            "Paragraph 3 outlines how major cloud infrastructure operators plan to pair GPU clusters with cryogenic control chips to accelerate molecular simulation, materials discovery, and cryptography verification workloads.",
+            "Paragraph 4 quotes chief financial officers describing rising enterprise spending on fault-tolerant computing stacks, specialty interconnect silicon, and low-latency calibration firmware during fiscal 2027.",
+            "Paragraph 5 details manufacturing partnerships with European foundries to fabricate specialized decoder ASICs capable of processing millions of syndrome measurements per second under tight power envelopes.",
+            "Paragraph 6 notes that regulatory filings confirm board representation for lead backers while preserving independent licensing across competing trapped-ion, photonic, and neutral-atom hardware vendors.",
+            "Paragraph 7 explains that Riverlane is a Cambridge-based quantum error-correction software startup building fault-tolerant decoders for commercial quantum processors.",
+            "Paragraph 8 notes that existing cloud partners will deploy the updated control stack across pilot installations starting next quarter.",
+            "Paragraph 9 is beyond the eight-paragraph cap and should not be appended to the extracted summary pool.",
+        ]
+        html = (
+            "<html><body>"
+            "<p>By Jane Reporter</p>"
+            + "".join(f"<p>{p}</p>" for p in paragraphs)
+            + "</body></html>"
+        )
+        article_url = "https://openblog.example/deep-acquisition-article"
+        with patch.object(session, "get", return_value=response(html, article_url, "text/html; charset=utf-8")):
+            pool = fetch_article_summary(article_url)
+        self.assertGreater(len(pool), 1200)
+        self.assertLessEqual(len(pool), 2000)
+        self.assertNotIn("By Jane Reporter", pool)
+        self.assertIn("Riverlane is a Cambridge-based quantum error-correction software startup", pool)
+        self.assertIn("Paragraph 8 notes", pool)
+        self.assertNotIn("Paragraph 9 is beyond", pool)
+
+    def test_fetch_entity_gloss_valid_startup_disambiguation_homonym_and_caching(self):
+        import sources as src
+
+        session = src._session()
+
+        # 1. Valid startup/tech match with domain hint and Accept: application/json header.
+        riverlane_payload = {
+            "type": "standard",
+            "title": "Riverlane",
+            "description": "UK quantum error-correction software company",
+            "extract": "Riverlane is a UK quantum error-correction software company headquartered in Cambridge.",
+        }
+        with patch.object(session, "get", return_value=json_response(riverlane_payload)) as mock_get:
+            gloss1 = fetch_entity_gloss("Riverlane", domain_hint="quantum")
+            gloss2 = fetch_entity_gloss("Riverlane", domain_hint="quantum")
+        self.assertEqual(gloss1, "a UK quantum error-correction software company")
+        self.assertEqual(gloss2, gloss1)
+        self.assertLessEqual(len(gloss1), 90)
+        self.assertEqual(mock_get.call_count, 1)
+        self.assertEqual(
+            mock_get.call_args.args[0],
+            "https://en.wikipedia.org/api/rest_v1/page/summary/Riverlane",
+        )
+        self.assertEqual(mock_get.call_args.kwargs["headers"]["Accept"], "application/json")
+
+        # 2. AI safety organization match ("an AI ...") and tracked entity domain_hint ("Anthropic" / "Nvidia").
+        metr_payload = {
+            "type": "standard",
+            "title": "METR",
+            "description": "AI safety evaluation organization",
+            "extract": "METR (Model Evaluation & Threat Research) is a non-profit research organization that evaluates frontier AI models.",
+        }
+        with patch.object(session, "get", return_value=json_response(metr_payload)):
+            metr_gloss = fetch_entity_gloss("METR", domain_hint="AI safety")
+            metr_from_entity = fetch_entity_gloss("METR", domain_hint="Anthropic")
+        self.assertEqual(metr_gloss, "an AI safety evaluation organization")
+        self.assertEqual(metr_from_entity, "an AI safety evaluation organization")
+
+        with patch.object(session, "get", return_value=json_response(riverlane_payload)):
+            self.assertEqual(
+                fetch_entity_gloss("Riverlane", domain_hint="Nvidia"),
+                "a UK quantum error-correction software company",
+            )
+
+        # 3. Generic short description falls back to richer extract first sentence.
+        runai_payload = {
+            "type": "standard",
+            "title": "Run:ai",
+            "description": "Israeli software company",
+            "extract": "Run:ai is an Israeli software company developing GPU orchestration tools for AI workloads.",
+        }
+        with patch.object(session, "get", return_value=json_response(runai_payload)):
+            runai_gloss = fetch_entity_gloss("Run:ai", domain_hint="AI GPU")
+        self.assertEqual(
+            runai_gloss,
+            "an Israeli software company developing GPU orchestration tools for AI workloads",
+        )
+        self.assertLessEqual(len(runai_gloss), 90)
+
+        # 4. Disambiguation page (Wikipedia + empty Wikidata fallback) is rejected and cached as "".
+        disambig_payload = {
+            "type": "disambiguation",
+            "title": "Scale",
+            "description": "Topics referred to by the same term",
+            "extract": "Scale may refer to several topics.",
+        }
+        empty_wikidata = {"search": [{"id": "Q1", "label": "Scale", "description": "Wikimedia disambiguation page"}]}
+        with patch.object(
+            session,
+            "get",
+            side_effect=[json_response(disambig_payload), json_response(empty_wikidata)],
+        ) as mock_get:
+            self.assertEqual(fetch_entity_gloss("Scale"), "")
+            self.assertEqual(fetch_entity_gloss("Scale"), "")
+        self.assertEqual(mock_get.call_count, 2)
+
+        # 5. Wrong non-tech homonym is rejected across Wikipedia + Wikidata.
+        wrong_homonym = {
+            "type": "standard",
+            "title": "Orchestra",
+            "description": "Large instrumental ensemble",
+            "extract": "An orchestra is a large instrumental ensemble typical of classical music.",
+        }
+        wrong_wikidata = {"search": [{"id": "Q2", "label": "Orchestra", "description": "large instrumental ensemble"}]}
+        with patch.object(session, "get", side_effect=[json_response(wrong_homonym), json_response(wrong_wikidata)]):
+            self.assertEqual(fetch_entity_gloss("Orchestra"), "")
+
+        # 6. Tech/finance homonym mismatching domain_hint is rejected across Wikipedia + Wikidata.
+        mercury_fintech = {
+            "type": "standard",
+            "title": "Mercury",
+            "description": "American fintech banking startup",
+            "extract": "Mercury is an American fintech company offering business banking services.",
+        }
+        mercury_wikidata = {"search": [{"id": "Q3", "label": "Mercury", "description": "American fintech banking startup"}]}
+        with patch.object(session, "get", side_effect=[json_response(mercury_fintech), json_response(mercury_wikidata)]):
+            self.assertEqual(fetch_entity_gloss("Mercury", domain_hint="quantum"), "")
+
+        # 7. Timeout never raises and is not cached, allowing subsequent retry to succeed.
+        with patch.object(session, "get", side_effect=requests.Timeout()) as mock_get:
+            self.assertEqual(fetch_entity_gloss("Gigabyte", domain_hint="hardware"), "")
+        self.assertEqual(mock_get.call_count, 1)
+        gigabyte_payload = {
+            "type": "standard",
+            "title": "Gigabyte",
+            "description": "Taiwanese computer hardware manufacturer",
+            "extract": "Gigabyte Technology is a Taiwanese manufacturer of motherboards and AI servers.",
+        }
+        with patch.object(session, "get", return_value=json_response(gigabyte_payload)):
+            self.assertEqual(
+                fetch_entity_gloss("Gigabyte", domain_hint="hardware"),
+                "a Taiwanese computer hardware manufacturer",
+            )
+
+        # 8. clear_runtime_caches() clears _entity_gloss_cache.
+        self.assertGreater(len(src._entity_gloss_cache), 0)
+        clear_runtime_caches()
+        self.assertEqual(len(src._entity_gloss_cache), 0)
+
+    def test_fetch_entity_gloss_wikidata_fallback_on_404_and_homonym_rejection(self):
+        import sources as src
+
+        session = src._session()
+        wiki_404 = Response()
+        wiki_404.status_code = 404
+        wiki_404.url = "https://en.wikipedia.org/api/rest_v1/page/summary/Riverlane"
+
+        # 1. Wikipedia 404 falls back to Wikidata wbsearchentities, skipping place/person homonyms and caching result.
+        wikidata_riverlane = {
+            "search": [
+                {
+                    "id": "Q10",
+                    "label": "Riverlane",
+                    "description": "street in Cambridge, UK",
+                },
+                {
+                    "id": "Q55829791",
+                    "label": "Riverlane",
+                    "description": "quantum computing company based in Cambridge, UK",
+                    "match": {"type": "label", "language": "en", "text": "Riverlane"},
+                },
+            ]
+        }
+        with patch.object(
+            session,
+            "get",
+            side_effect=[wiki_404, json_response(wikidata_riverlane)],
+        ) as mock_get:
+            gloss1 = fetch_entity_gloss("Riverlane", domain_hint="Nvidia")
+            gloss2 = fetch_entity_gloss("Riverlane", domain_hint="Nvidia")
+        self.assertEqual(gloss1, "a quantum computing company based in Cambridge, UK")
+        self.assertEqual(gloss2, gloss1)
+        self.assertLessEqual(len(gloss1), 90)
+        self.assertEqual(mock_get.call_count, 2)
+        self.assertEqual(mock_get.call_args_list[1].args[0], "https://www.wikidata.org/w/api.php")
+        self.assertEqual(
+            mock_get.call_args_list[1].kwargs["params"],
+            {
+                "action": "wbsearchentities",
+                "search": "Riverlane",
+                "language": "en",
+                "format": "json",
+                "limit": "5",
+            },
+        )
+
+        # 2. Wikidata person, place, disambiguation, unrelated-label, and domain_hint mismatches are all rejected.
+        wikidata_homonyms = {
+            "search": [
+                {"id": "Q101", "label": "Helios", "description": "Wikimedia disambiguation page"},
+                {"id": "Q102", "label": "Helios", "description": "British computer scientist and AI researcher"},
+                {"id": "Q103", "label": "Helios", "description": "small village in southern Greece"},
+                {"id": "Q104", "label": "Helios Restaurant", "description": "AI-themed dining company"},
+            ]
+        }
+        with patch.object(
+            session,
+            "get",
+            side_effect=[wiki_404, json_response(wikidata_homonyms)],
+        ) as mock_get:
+            self.assertEqual(fetch_entity_gloss("Helios", domain_hint="Nvidia"), "")
+            self.assertEqual(fetch_entity_gloss("Helios", domain_hint="Nvidia"), "")
+        self.assertEqual(mock_get.call_count, 2)
+
+        # 3. Wikidata company mismatching explicit domain_hint is rejected.
+        wikidata_fintech = {
+            "search": [
+                {"id": "Q201", "label": "Atlas", "description": "American fintech payments company"},
+            ]
+        }
+        with patch.object(session, "get", side_effect=[wiki_404, json_response(wikidata_fintech)]):
+            self.assertEqual(fetch_entity_gloss("Atlas", domain_hint="quantum"), "")
 
 
 if __name__ == "__main__":

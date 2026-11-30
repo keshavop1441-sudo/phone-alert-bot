@@ -194,8 +194,8 @@ class NotifierTests(unittest.TestCase):
         self.assertLessEqual(len(body), 180)
 
     @patch("notifier.requests.post")
-    def test_ntfy_body_two_line_explanatory_and_redundancy_suppression(self, post):
-        post.return_value = Mock(status_code=200, json=lambda: {"event": "message", "id": "two-line-1"})
+    def test_ntfy_body_single_elaborate_heading_and_redundancy_suppression(self, post):
+        post.return_value = Mock(status_code=200, json=lambda: {"event": "message", "id": "single-heading-1"})
         explanatory = replace(
             ALERT,
             entity="DeepSeek",
@@ -212,12 +212,10 @@ class NotifierTests(unittest.TestCase):
         self.notifier.send("ntfy", explanatory)
         headers = post.call_args.kwargs["headers"]
         body = post.call_args.kwargs["data"].decode("utf-8")
-        lines = body.splitlines()
-        self.assertEqual(len(lines), 2)
-        self.assertEqual(lines[0], explanatory.title)
-        self.assertIn("third-party safety evaluation", lines[1])
-        self.assertIn("stronger guardrails", lines[1])
-        self.assertLessEqual(len(body), 360)
+        self.assertNotIn("\n", body)
+        self.assertTrue(body.startswith(explanatory.title + " — "))
+        self.assertIn("third-party safety evaluation", body)
+        self.assertLessEqual(len(body), NTFY_BODY_MAX_CHARS)
         self.assertNotIn("Source:", body)
         self.assertNotIn("Time:", body)
         self.assertNotIn("http", body)
@@ -225,7 +223,7 @@ class NotifierTests(unittest.TestCase):
         self.assertEqual(headers["X-Click"], explanatory.url)
         self.assertEqual(headers["X-Tags"], "robot")
 
-        # Redundant summary (word overlap >= 0.70) emits only Line 1 without repeating.
+        # Redundant summary (bidirectional overlap >= 0.55) emits only the clean headline without repeating.
         redundant = replace(
             ALERT,
             title="Nvidia acquires Run:ai to expand AI cluster orchestration",
@@ -235,7 +233,7 @@ class NotifierTests(unittest.TestCase):
         self.assertEqual(redundant_body, redundant.title)
         self.assertNotIn("\n", redundant_body)
 
-        # Summary starting with headline prefix strips the prefix and keeps fresh detail.
+        # Summary starting with headline prefix strips the prefix and weaves fresh detail cleanly into one heading.
         prefixed = replace(
             ALERT,
             title="Genie 4 generally available",
@@ -244,22 +242,24 @@ class NotifierTests(unittest.TestCase):
         prefixed_body = _ntfy_body(prefixed)
         self.assertEqual(
             prefixed_body,
-            "Genie 4 generally available\nReleased real-time interactive world generation across the Gemini API.",
+            "Genie 4 generally available — Released real-time interactive world generation across the Gemini API.",
         )
+        self.assertNotIn("\n", prefixed_body)
 
-        # Long 2-line body stays <= 360 chars without cutting a word mid-token.
+        # Long summary picks the complete factual sentence within <= 320 chars without mid-word/mid-sentence cutoff.
         long_summary = (
             "The new architecture cuts memory bandwidth bottlenecks across multi-node training clusters "
             "while enabling deterministic fp8 checkpoints for enterprise workloads and sovereign clouds. "
             + ("additional context " * 20)
         )
         bounded = _ntfy_body(replace(ALERT, title="Nvidia unveils Rubin Ultra rack architecture", summary=long_summary))
-        self.assertIn("\n", bounded)
+        self.assertNotIn("\n", bounded)
+        self.assertIn(" — The new architecture cuts memory bandwidth bottlenecks", bounded)
         self.assertLessEqual(len(bounded), NTFY_BODY_MAX_CHARS)
         self.assertFalse(bounded.endswith("additional conte…"))
 
-    def test_ntfy_body_never_leaves_unclosed_parenthetical_in_quote_summary(self):
-        # Multi-sentence quoted tweet inside (...) must not split mid-parenthetical, and cheerleading is stripped.
+    def test_ntfy_body_strips_raw_re_dialogue_and_never_leaves_unclosed_parens(self):
+        # Raw "(Re ...)" dialogue quotes and PR cheerleading are stripped completely; output is one clean heading.
         quoted = replace(
             ALERT,
             entity="Nvidia",
@@ -271,51 +271,38 @@ class NotifierTests(unittest.TestCase):
             ),
         )
         body = _ntfy_body(quoted)
-        lines = body.splitlines()
-        self.assertEqual(len(lines), 2)
-        self.assertFalse(lines[0].startswith("@nvidiaai:"))
-        self.assertNotIn("joined the Nemotron family", lines[1])
-        self.assertNotIn("@Kongkong", lines[1])
-        self.assertEqual(lines[1].count("("), lines[1].count(")"))
-        self.assertIn("Powered entirely by Nemotron reasoning and image synthesis.)", lines[1])
+        self.assertNotIn("\n", body)
+        self.assertFalse(body.startswith("@nvidiaai:"))
+        self.assertNotIn("joined the Nemotron family", body)
+        self.assertNotIn("@Kongkong", body)
+        self.assertNotIn("(Re", body)
+        self.assertEqual(body.count("("), body.count(")"))
+        self.assertLessEqual(len(body), NTFY_BODY_MAX_CHARS)
 
-        # Word-boundary truncation inside a long parenthetical closes cleanly as "…)" and stays <= 380 chars.
-        long_quote = replace(
+        # Long parenthetical inside a real factual clause never produces unclosed parentheses or exceeds 320 chars.
+        long_detail = replace(
             quoted,
-            title="@nvidiaai: " + ("Nemotron visual model release update " * 4).strip(),
+            title="@nvidiaai: Nemotron visual model release update",
             summary=(
-                "Demo context (Re @Kongkong: Pixel as Code. Powered entirely by Nemotron reasoning and multi-step image "
-                "synthesis across architectural CAD diagrams, floor plans, schematic blueprints, interactive dashboards, "
-                "and collaborative visual workflows for enterprise engineering teams.)"
+                "The release cuts inference memory costs by 40% for enterprise cloud developers deploying visual "
+                "models across multi-node GPU clusters (including automated reasoning controls for CAD diagrams)."
             ),
         )
-        long_body = _ntfy_body(long_quote)
+        long_body = _ntfy_body(long_detail)
+        self.assertNotIn("\n", long_body)
         self.assertLessEqual(len(long_body), NTFY_BODY_MAX_CHARS)
-        line2 = long_body.splitlines()[1]
-        self.assertNotIn("@Kongkong", line2)
-        self.assertEqual(line2.count("("), line2.count(")"))
-        self.assertTrue(line2.endswith("…)"))
-
-        # Dangling <15c open parenthetical at boundary is dropped cleanly instead of emitting "(Re…".
-        dangling_quote = replace(
-            quoted,
-            title="@nvidiaai: " + ("A" * 160),
-            summary=(
-                "The new release cuts inference memory costs by 40% for enterprise cloud developers deploying visual "
-                "models across multi-node GPU clusters with automated reasoning controls across enterprise teams today "
-                "(Re: Extra context here.)"
-            ),
-        )
-        dangling_body = _ntfy_body(dangling_quote)
-        self.assertLessEqual(len(dangling_body), NTFY_BODY_MAX_CHARS)
-        dangling_l2 = dangling_body.splitlines()[1]
-        self.assertEqual(dangling_l2.count("("), dangling_l2.count(")"))
+        self.assertEqual(long_body.count("("), long_body.count(")"))
+        self.assertIn("cuts inference memory costs by 40%", long_body)
 
     def test_plain_english_jargon_translation_lead_ins_and_idempotency(self):
         cases = [
             (
                 "@_mohansolo: Just to make clear what happened here: the account ban was related to account inactivity.",
-                "Varun Mohan: The account ban was related to account inactivity.",
+                "Varun Mohan clarified that the account ban was related to account inactivity.",
+            ),
+            (
+                "@thsottiaux: We made a billing mistake at launch of GPT-6.2 that incorrectly discounted Astra and Sol usage.",
+                "Tibo (OpenAI) said a billing mistake at launch of GPT-6.2 incorrectly discounted Astra and Sol usage.",
             ),
             (
                 "@legit_api: Anthropic has added a new Opus Next ckpt in stealth testing",
@@ -366,7 +353,7 @@ class NotifierTests(unittest.TestCase):
                 self.assertEqual(_plain_english(translated), translated)
 
     def test_select_best_detail_prefers_factual_substance_and_strips_pr_fluff(self):
-        # 1. @_mohansolo ban tweet -> Varun Mohan label, lead-in stripped, PR sign-off dropped!
+        # 1. @_mohansolo ban tweet -> clean third-person news heading, lead-in converted, PR sign-off dropped!
         mohan_alert = replace(
             ALERT,
             entity="Alphabet / Google",
@@ -380,13 +367,14 @@ class NotifierTests(unittest.TestCase):
         mohan_body = _ntfy_body(mohan_alert)
         self.assertEqual(
             mohan_body,
-            "Varun Mohan: The account ban was related to account inactivity and trial activation after a long time and not Antigravity usage.",
+            "Varun Mohan clarified that the account ban was related to account inactivity and trial activation after a long time, not Antigravity usage.",
         )
         self.assertNotIn("\n", mohan_body)
         self.assertNotIn("@_mohansolo", mohan_body)
+        self.assertNotIn("Varun Mohan:", mohan_body)
         self.assertNotIn("Will continue to take", mohan_body)
 
-        # 2. @legit_api Opus Next tweet -> no @legit_api prefix, ckpt/JV/xhigh translated cleanly!
+        # 2. @legit_api Opus Next tweet -> single elaborate heading, no @legit_api prefix, ckpt/JV/xhigh translated!
         legit_alert = replace(
             ALERT,
             entity="Anthropic",
@@ -398,14 +386,13 @@ class NotifierTests(unittest.TestCase):
             ),
         )
         legit_body = _ntfy_body(legit_alert)
-        legit_lines = legit_body.splitlines()
-        self.assertEqual(len(legit_lines), 2)
-        self.assertEqual(legit_lines[0], "Anthropic has added a new Opus Next test checkpoint in stealth testing")
+        self.assertNotIn("\n", legit_body)
+        self.assertTrue(legit_body.startswith("Anthropic has added a new Opus Next test checkpoint in stealth testing — "))
         self.assertNotIn("@legit_api", legit_body)
         self.assertNotIn("ckpt", legit_body.lower())
         self.assertNotIn("xhigh", legit_body.lower())
-        self.assertIn("thinking budget of 30 on max-effort mode", legit_lines[1])
-        self.assertIn("final test checkpoints before a public release", legit_lines[1])
+        self.assertIn("thinking budget of 30 on max-effort mode", legit_body)
+        self.assertIn("final test checkpoints before a public release", legit_body)
         self.assertLessEqual(len(legit_body), NTFY_BODY_MAX_CHARS)
 
         # 3. @nvidiaai Nemotron tweet -> no @nvidiaai prefix, cheerleading stripped!
@@ -425,7 +412,7 @@ class NotifierTests(unittest.TestCase):
         self.assertNotIn("@nvidiaai", nvidia_body)
         self.assertNotIn("joined the Nemotron family", nvidia_body)
 
-        # 4. @testingcatalog tweet -> no @testingcatalog prefix, zero '> ', teaser stripped, Hermes kept!
+        # 4. @testingcatalog tweet -> single cohesive heading, no @testingcatalog prefix, zero '> ', teaser stripped!
         tc_alert = replace(
             ALERT,
             entity="Alphabet / Google",
@@ -437,10 +424,12 @@ class NotifierTests(unittest.TestCase):
             ),
         )
         tc_body = _ntfy_body(tc_alert)
-        tc_lines = tc_body.splitlines()
-        self.assertEqual(len(tc_lines), 2)
-        self.assertEqual(tc_lines[0], "Google AI subscription support is coming to OpenClaw from December 2, it seems.")
-        self.assertEqual(tc_lines[1], "Besides that, we know that Google AI sub support is in the works on Hermes as well.")
+        self.assertNotIn("\n", tc_body)
+        self.assertEqual(
+            tc_body,
+            "Google AI subscription support is coming to OpenClaw from December 2, it seems — "
+            "Besides that, we know that Google AI sub support is in the works on Hermes as well.",
+        )
         self.assertNotIn("> ", tc_body)
         self.assertNotIn("teasers", tc_body)
 
@@ -467,7 +456,7 @@ class NotifierTests(unittest.TestCase):
             "",
         )
 
-        # 6. Joined newline-separated sentences without trailing period get a clean period separator.
+        # 6. Joined newline-separated sentences without trailing period get a clean period separator when max_sentences=2.
         joined_x = _select_best_detail(
             "Anthropic has added a new Opus Next test checkpoint in stealth testing",
             (
@@ -475,6 +464,7 @@ class NotifierTests(unittest.TestCase):
                 "they usually raise these effort levels for the final ckpts before a public release"
             ),
             max_chars=300,
+            max_sentences=2,
         )
         self.assertIn("so it is likely to think longer. They usually raise these effort levels", joined_x)
 
@@ -482,18 +472,18 @@ class NotifierTests(unittest.TestCase):
         scmp_picked = _select_best_detail(
             "DeepSeek flags safety concerns ahead of flagship AI launch",
             (
-                "A third-party safety evaluation of DeepSeek's flagship V4 Pro model flagged autonomous replication concerns before public release. "
+                "A third-party audit of DeepSeek's V4 Pro model found autonomous replication risks before public release. "
                 "The researchers said the model showed \"limited ability\" to copy itself across 40% of clusters though it resisted..."
             ),
             max_chars=170,
         )
-        self.assertIn("flagship V4 Pro model", scmp_picked)
+        self.assertIn("V4 Pro model found autonomous replication risks", scmp_picked)
         self.assertFalse(scmp_picked.endswith("resisted..."))
 
-        # 8. Raw @handles and "Update on this:" inside quote notes are stripped; redundant promo quotes drop cleanly.
+        # 8. Raw "(Re ...)" dialogue notes are rejected completely!
         self.assertEqual(
             _plain_english("(Re @itsnoahd: Update on this: This account has since been unbanned and I am back in action.)"),
-            "(Re: This account has since been unbanned and I am back in action.)",
+            "",
         )
         self.assertEqual(
             _select_best_detail(
@@ -534,7 +524,7 @@ class NotifierTests(unittest.TestCase):
             tf_pool,
             max_chars=240,
         )
-        self.assertIn("amended complaint accusing NVIDIA of seeding pirated books via BitTorrent", tf_picked)
+        self.assertIn("sharing datasets with Adobe researchers", tf_picked)
         self.assertNotIn("Judge Jon Tigar denied it", tf_picked)
 
         # TechCrunch vague ledes still yield to concrete factual sentences at position 1.
@@ -548,6 +538,242 @@ class NotifierTests(unittest.TestCase):
         )
         self.assertIn("pressured hardware suppliers", tc_openai_picked)
         self.assertNotIn("fired back", tc_openai_picked)
+
+    def test_audit_regressions_bidirectional_overlap_anecdotes_glosses_and_editorial_passthrough(self):
+        # 1. Meta #1: padded headline paraphrase rejected by bidirectional overlap >= 0.55 -> clean single heading only!
+        meta_alert = replace(
+            ALERT,
+            entity="Meta",
+            category="REGULATORY",
+            title="Meta makes it easier to report illegal content, avoids EU tech fine",
+            summary=(
+                "Meta Platforms Inc. has pledged to make it easier for users in Europe to file complaints "
+                "over content moderation and to flag illegal content, avoiding a potential fine in the European Union."
+            ),
+        )
+        meta_body = _ntfy_body(meta_alert)
+        self.assertEqual(meta_body, meta_alert.title)
+        self.assertNotIn("\n", meta_body)
+
+        # 2. Verge #3: snarky echo ("on-again, off-again CEO") rejected in favor of concrete Congress schedule!
+        verge_alert = replace(
+            ALERT,
+            entity="Nvidia",
+            category="REGULATORY",
+            title="Jensen Huang scheduled to testify before Congress this week",
+            summary=(
+                "Nvidia's on-again, off-again CEO is scheduled to testify before both houses of Congress this week. "
+                "Huang will appear in a closed-door House hearing Tuesday and a public Senate hearing Thursday, "
+                "while General Counsel Tim Teter testifies Wednesday."
+            ),
+        )
+        verge_body = _ntfy_body(verge_alert)
+        self.assertNotIn("\n", verge_body)
+        self.assertNotIn("on-again, off-again", verge_body)
+        self.assertIn("closed-door House hearing Tuesday", verge_body)
+        self.assertIn("Tim Teter testifies Wednesday", verge_body)
+        self.assertLessEqual(len(verge_body), NTFY_BODY_MAX_CHARS)
+
+        # 3. TechCrunch #4: mid-article anecdote ("For example, Pietro Schirano...") & "appear to cover" rejected
+        # in favor of the concrete 295-session independent study!
+        tc_sabotage = replace(
+            ALERT,
+            entity="Anthropic",
+            category="CONTROVERSY",
+            title="Anthropic denies that Claude is 'trained to sabotage work'",
+            summary=(
+                "Anthropic has been trying to address accusations that its Claude AI models are sabotaging user work. "
+                "The complaints appear to cover varied use cases. "
+                "For example, Pietro Schirano, a startup founder, claimed 'If you use Claude models for AI research...' "
+                "An independent study across 295 coding sessions found no evidence of sabotage and Claude completed more tasks."
+            ),
+        )
+        tc_body = _ntfy_body(tc_sabotage)
+        self.assertNotIn("\n", tc_body)
+        self.assertNotIn("Pietro Schirano", tc_body)
+        self.assertNotIn("appear to cover", tc_body)
+        self.assertIn("295 coding sessions found no evidence of sabotage", tc_body)
+        self.assertLessEqual(len(tc_body), NTFY_BODY_MAX_CHARS)
+
+        # 4. Decoder #5: editorializing fluff ("raises broader questions", "shows Europe's dependence") rejected
+        # in favor of METR's concrete criticism, AND METR gets an inline plain-English explanation!
+        decoder_metr = replace(
+            ALERT,
+            entity="Anthropic",
+            category="CONTROVERSY",
+            title="Anthropic's METR safety report omits key evaluation data",
+            summary=(
+                "The decision raises broader questions about transparency and shows Europe's dependence on US AI labs. "
+                "METR criticized Anthropic for cutting the 'most informative' evidence from the safety assessment."
+            ),
+        )
+        metr_body = _ntfy_body(decoder_metr)
+        self.assertNotIn("\n", metr_body)
+        self.assertNotIn("raises broader questions", metr_body)
+        self.assertNotIn("dependence", metr_body)
+        self.assertIn("METR (an independent AI safety evaluator)", metr_body)
+        self.assertIn("cutting the 'most informative' evidence", metr_body)
+        self.assertLessEqual(len(metr_body), NTFY_BODY_MAX_CHARS)
+
+        # 5. Startup acquisition / valuation weaves inline explanation of what the startup does without repeating it!
+        riverlane = replace(
+            ALERT,
+            entity="Nvidia",
+            category="FUNDING",
+            title="Nvidia-backed UK quantum startup Riverlane valued at $1.2 billion",
+            summary="Riverlane builds quantum error-correction software.",
+        )
+        riverlane_body = _ntfy_body(riverlane)
+        self.assertEqual(
+            riverlane_body,
+            "Nvidia-backed UK quantum startup Riverlane (which builds quantum error-correction software) valued at $1.2 billion",
+        )
+        self.assertNotIn("\n", riverlane_body)
+
+        orchestra = replace(
+            ALERT,
+            entity="OpenAI",
+            category="DEAL / M&A",
+            title="OpenAI acquires Orchestra Bio",
+            summary=(
+                "Orchestra Bio, a biotech startup building AI-guided clinical trials, will join OpenAI's healthcare team "
+                "in a deal valued at $450 million."
+            ),
+        )
+        orchestra_body = _ntfy_body(orchestra)
+        self.assertNotIn("\n", orchestra_body)
+        self.assertIn("Orchestra Bio (a biotech startup building AI-guided clinical trials)", orchestra_body)
+        self.assertLessEqual(len(orchestra_body), NTFY_BODY_MAX_CHARS)
+
+        # 6. editorial=True LLM headings pass through _ntfy_body() verbatim (whitespace/URL cleaned, <= 320 chars)!
+        llm_heading = (
+            "Nvidia-backed UK quantum startup Riverlane (which builds quantum error-correction software) "
+            "reached a $1.2 billion valuation to scale fault-tolerant chip decoders"
+        )
+        editorial_alert = replace(
+            ALERT,
+            title=f"{llm_heading}  https://reuters.com/riverlane",
+            summary="Ignored legacy summary that must never be re-appended.",
+            editorial=True,
+        )
+        editorial_body = _ntfy_body(editorial_alert)
+        self.assertEqual(editorial_body, llm_heading)
+        self.assertNotIn("\n", editorial_body)
+        self.assertNotIn("Ignored legacy summary", editorial_body)
+        self.assertNotIn("http", editorial_body)
+
+    def test_verifier_round2_regressions_aws_quick_gigabyte_riverlane_and_openai_vague_lede(self):
+        # 1. AWS Quick: 3rd-person present verbs ("announces", "unveils") + Microsoft/Word/Excel nouns score high.
+        aws_cnbc = replace(
+            ALERT,
+            entity="Amazon",
+            category="PRODUCT / CHIP",
+            title="AWS Quick’s new AI-native productivity tools transform how work gets done",
+            summary="Amazon announces alternatives to Microsoft's Word, Excel and PowerPoint inside AWS Quick.",
+        )
+        aws_body = _ntfy_body(aws_cnbc)
+        self.assertNotIn("\n", aws_body)
+        self.assertIn("Amazon announces alternatives to Microsoft's Word, Excel and PowerPoint", aws_body)
+        self.assertLessEqual(len(aws_body), NTFY_BODY_MAX_CHARS)
+
+        # 2. Gigabyte #2: strips redundant nationality ("Taiwan's ... Taiwanese") AND rejects dangling "This is despite..."
+        # so the real lead (Blackwell chips + Chinese data center + Alice Huang) wins cleanly!
+        gigabyte = replace(
+            ALERT,
+            entity="Nvidia",
+            category="CONTROVERSY",
+            title="Taiwan's Gigabyte traces banned Nvidia chips reportedly in China to Malaysian customer",
+            summary=(
+                "Nvidia's Blackwell AI chips were installed in a Chinese data center linked to Alice Huang, a suspected spy. "
+                "This is despite the high-performance AI server chips being under export controls."
+            ),
+        )
+        giga_body = _ntfy_body(gigabyte)
+        self.assertNotIn("\n", giga_body)
+        self.assertIn("Taiwan's Gigabyte (a server maker)", giga_body)
+        self.assertNotIn("Taiwanese server maker", giga_body)
+        self.assertNotIn("This is despite", giga_body)
+        self.assertIn("installed in a Chinese data center linked to Alice Huang, a suspected spy", giga_body)
+        self.assertLessEqual(len(giga_body), NTFY_BODY_MAX_CHARS)
+
+        # Dangling discourse-referent openers are rejected at ANY position (0 or 1+).
+        for dangling in (
+            "This is despite the high-performance AI server chips being under export controls.",
+            "This comes after regulators tightened semiconductor export limits last month.",
+            "This follows an earlier antitrust inquiry into cloud licensing practices.",
+            "That marks the third consecutive quarter of record AI data center spending.",
+        ):
+            with self.subTest(dangling=dangling):
+                self.assertEqual(
+                    _select_best_detail("Nvidia expands AI chip oversight", dangling),
+                    "",
+                )
+
+        # 3. Riverlane descriptor dedup: generic Wikidata "<same-domain> company based in Cambridge, UK" does NOT
+        # echo "UK quantum start-up", while a headline WITHOUT inline descriptor DOES weave it!
+        riverlane_with_desc = replace(
+            ALERT,
+            entity="Nvidia",
+            category="FUNDING",
+            title="Nvidia-backed UK quantum start-up Riverlane valued at $1.2 billion after fund raising",
+            summary="Riverlane is a quantum computing company based in Cambridge, UK.",
+        )
+        rl_desc_body = _ntfy_body(riverlane_with_desc)
+        self.assertNotIn("UK)", rl_desc_body)
+        self.assertNotIn("a quantum computing company based in Cambridge, UK", rl_desc_body)
+
+        riverlane_bare = replace(
+            ALERT,
+            entity="Nvidia",
+            category="FUNDING",
+            title="Nvidia invests $100M in Riverlane",
+            summary="Riverlane is a quantum computing company based in Cambridge, UK.",
+        )
+        rl_bare_body = _ntfy_body(riverlane_bare)
+        self.assertEqual(
+            rl_bare_body,
+            "Nvidia invests $100M in Riverlane (a quantum computing company based in Cambridge, UK)",
+        )
+
+        # 4. OpenAI #11: vague-lede cliché ("has fired back") is rejected even when pushed to position == 1!
+        openai_only_vague = replace(
+            ALERT,
+            entity="OpenAI",
+            category="MAJOR NEWS",
+            title="OpenAI’s new countersuit accuses Apple of ‘unlawfully pressuring vendors’",
+            summary=(
+                "OpenAI’s new countersuit accuses Apple of ‘unlawfully pressuring vendors’.\n"
+                "After Apple sued OpenAI this summer over allegations that the AI company had stolen trade secrets, "
+                "OpenAI has fired back with a countersuit of its own."
+            ),
+        )
+        openai_body = _ntfy_body(openai_only_vague)
+        self.assertEqual(openai_body, openai_only_vague.title)
+        self.assertNotIn("fired back", openai_body)
+
+        openai_with_fact = replace(
+            openai_only_vague,
+            summary=(
+                openai_only_vague.summary
+                + "\nThe filing alleges Apple blocked hardware suppliers from supporting rival AI assistants on iOS."
+            ),
+        )
+        openai_fact_body = _ntfy_body(openai_with_fact)
+        self.assertNotIn("\n", openai_fact_body)
+        self.assertNotIn("fired back", openai_fact_body)
+        self.assertIn("blocked hardware suppliers from supporting rival AI assistants", openai_fact_body)
+
+        # 5. Internal em-dash inside a fused detail clause normalizes to ": " so headings never double em-dash.
+        double_dash = replace(
+            ALERT,
+            entity="Nvidia",
+            category="CONTROVERSY",
+            title="Taiwan's Gigabyte traces banned Nvidia chips reportedly in China to Malaysian customer",
+            summary="Banned Nvidia Blackwell AI racks surface in China — data center tied to $14M loan and alleged spy Alice Huang",
+        )
+        dd_body = _ntfy_body(double_dash)
+        self.assertEqual(dd_body.count(" — "), 1)
+        self.assertIn("surface in China: data center tied to $14M loan", dd_body)
 
     @patch("notifier.requests.post")
     def test_ntfy_idn_click_url_is_punycoded_and_ascii_safe(self, post):
