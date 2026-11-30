@@ -29,30 +29,38 @@ def _ai_tracker_accounts() -> frozenset[str]:
 
 # Short ticker symbols must appear as uppercase symbols, never as words in prose.
 ENTITY_ALIASES = {
-    "Nvidia": (r"NVIDIA", r"(?-i:NVDA)"),
-    "Amazon": (r"Amazon(?:\.com)?", r"Amazon Web Services", r"(?-i:AWS)", r"(?-i:AMZN)"),
-    "Alphabet / Google": (r"Alphabet", r"Google(?:\s+(?:DeepMind|AI Studio))?", r"DeepMind", r"(?-i:GOOGL?)"),
-    "Microsoft": (r"Microsoft", r"(?-i:MSFT)"),
-    "OpenAI": (r"OpenAI",),
+    "Nvidia": (r"NVIDIA", r"(?-i:NVDA)", r"Jensen Huang"),
+    "Amazon": (r"Amazon(?:\.com)?", r"Amazon Web Services", r"(?-i:AWS)", r"(?-i:AMZN)", r"Andy Jassy"),
+    "Alphabet / Google": (
+        r"Alphabet",
+        r"Google(?:\s+(?:DeepMind|AI Studio))?",
+        r"DeepMind",
+        r"(?-i:GOOGL?)",
+        r"Sundar Pichai",
+        r"Demis Hassabis",
+    ),
+    "Microsoft": (r"Microsoft", r"(?-i:MSFT)", r"Satya Nadella"),
+    "OpenAI": (r"OpenAI", r"Sam Altman", r"Greg Brockman"),
     "Anthropic": (
         r"Anthropic",
         r"Claude(?:\s+(?:Code|AI|Platform|Opus|Sonnet|Haiku|Fable|Mythos|\d+(?:\.\d+)*))",
+        r"Dario Amodei",
     ),
     "Thinking Machines Lab": (r"Thinking Machines(?:\s+Lab)?", r"Mira Murati"),
-    "Meta": (r"Meta(?:\s+(?:AI|Platforms|Superintelligence Labs))?", r"(?-i:META)"),
+    "Meta": (r"Meta(?:\s+(?:AI|Platforms|Superintelligence Labs))?", r"(?-i:META)", r"Mark Zuckerberg"),
     "xAI": (r"xAI",),
-    "AMD": (r"Advanced Micro Devices", r"(?-i:AMD)"),
-    "Intel": (r"Intel(?:\s+Corp\.?)?", r"(?-i:INTC)"),
-    "Micron": (r"Micron(?:\s+Technology)?", r"(?-i:MU)"),
+    "AMD": (r"Advanced Micro Devices", r"(?-i:AMD)", r"Lisa Su"),
+    "Intel": (r"Intel(?:\s+Corp\.?)?", r"(?-i:INTC)", r"Lip[- ]Bu Tan"),
+    "Micron": (r"Micron(?:\s+Technology)?", r"(?-i:MU)", r"Sanjay Mehrotra"),
     "SK Hynix": (r"SK[ -]?Hynix", r"Hynix", r"000660(?:\.KS)?"),
     "Samsung": (r"Samsung(?:\s+(?:Electronics|Semiconductor|Foundry))?", r"005930(?:\.KS)?"),
     "SanDisk": (r"SanDisk", r"(?-i:SNDK)"),
     "Western Digital": (r"Western Digital", r"(?-i:WDC)"),
     "TSMC": (r"Taiwan Semiconductor(?:\s+Manufacturing)?", r"TSMC", r"(?-i:TSM)"),
     "Broadcom": (r"Broadcom", r"(?-i:AVGO)"),
-    "DeepSeek": (r"DeepSeek(?:[- ]?(?:[vVrR]\d+(?:\.\d+)*))?",),
-    "Alibaba": (r"Alibaba(?:\s+Cloud)?", r"Qwen(?:\d+(?:\.\d+)*)?", r"(?-i:BABA)"),
-    "Moonshot AI": (r"Moonshot AI", r"Kimi(?:\d+(?:\.\d+)*)?"),
+    "DeepSeek": (r"DeepSeek(?:[- ]?(?:[vVrR]\d+(?:\.\d+)*))?", r"Liang Wenfeng"),
+    "Alibaba": (r"Alibaba(?:\s+Cloud)?", r"Qwen(?:\d+(?:\.\d+)*)?", r"(?-i:BABA)", r"Eddie Wu", r"Joe Tsai"),
+    "Moonshot AI": (r"Moonshot AI", r"Kimi(?:\d+(?:\.\d+)*)?", r"Yang Zhilin"),
     "Zhipu AI": (r"Zhipu(?:\s+AI)?", r"Z\.ai", r"GLM[- ]?\d+(?:\.\d+)*"),
     "ByteDance": (r"ByteDance", r"Doubao", r"Seedance"),
 }
@@ -465,6 +473,13 @@ REGULATORY = (
     ),
     ("enforcement", r"\b(?:enforcement action|cease[- ]and[- ]desist|administrative proceedings|settles? (?:the |an? )?(?:sec|ftc|doj|antitrust|regulatory) (?:charges?|case|lawsuit)|(?:sec|ftc|doj|eu(?: commission)?|european commission)\b.{0,65}\b(?:charges?|sues?|fines?|penali[sz]es?|files?)\b)"),
     ("investigation", r"\b(?:sec|securities and exchange commission|doj|justice department|ftc|european commission|regulators?|samr)\b.{0,80}\b(?:probes?|investigat\w+)\b|\b(?:formal|regulatory|sec|ftc|doj)\s+(?:probes?|investigat\w+)\b|\b(?:probed|investigated) by (?:the )?(?:sec|ftc|doj|eu)\b"),
+    (
+        "congress-testimony",
+        r"\b(?:(?:scheduled|set|expected|called|summoned|subpoenaed)\s+to\s+testify|"
+        r"testif(?:y|ies|ied|ying))\s+before\s+(?:the\s+)?(?:u\.?s\.?\s+)?(?:congress|senate|house|lawmakers|parliament)\b|"
+        r"\b(?:summoned|grilled)\s+by\s+(?:congress|senators|lawmakers|parliament)\b|"
+        r"\b(?:congress|senate|house|senators|lawmakers|parliament)\s+(?:summons?|grills?)\b",
+    ),
 )
 
 EARNINGS_REPORT = re.compile(
@@ -574,10 +589,23 @@ PRODUCT_CHIP_TERM = re.compile(
     r"\b(?:blackwell|rubin|vera rubin|hopper|gb200|gb300|b200|b300|h200|cuda|nvlink|tensorrt|dgx|hgx|"
     r"hbm\d*\w*|dram|nand|gddr\d*|ddr\d*|ssd|nvme|flash memory|wafer|foundry|2nm|1\.8nm|18a|14a|gaa|euv|cowos|"
     r"instinct|mi3\d\d\w*|mi4\d\d\w*|epyc|ryzen|rocm|xeon|core ultra|gaudi|panther lake|clearwater forest|"
-    r"trainium\d*|inferentia|graviton\d*|aws|bedrock|tpu(?:\s+v\d+)?|trillium|ironwood|azure|copilot|mtia|"
-    r"ai chip|ai accelerator|gpu|npu|processor|semiconductor|data center|supercomputer|ai cluster|ai server|"
+    r"trainium\d*|inferentia|graviton\d*|aws|bedrock|tpus?(?:\s+v\d+)?|trillium|ironwood|azure|copilot|mtia|maia\d*|"
+    r"ai chips?|ai accelerators?|gpu|npu|processor|semiconductor|data center|supercomputer|ai cluster|ai server|"
     r"humanoid\s+robots?|computing\s+capacity|compute\s+capacity|bundles|agent\s+creation|"
     r"antigravity|claude\s+code|codex|gemini\s+cli)\b",
+    re.I,
+)
+EXTERNAL_CHIP_SALES = re.compile(
+    r"\b(?:"
+    r"(?:prepar(?:es?|ed|ing)|plans?|planned|planning|begins?|began|beginning|starts?|started|starting|"
+    r"moves?|moved|moving|readies|readying|agrees?|agreed|set)\s+to\s+sell|"
+    r"(?:begins?|began|starts?|started)\s+selling|"
+    r"(?<!wants )(?<!needs )(?<!hopes )(?<!ought )(?<!likely )(?<!expected )(?<!trying )(?<!seeking )(?<!asked )(?<!urged )to\s+sell|"
+    r"will\s+sell|sells|selling"
+    r")\b.{0,45}\b(?:"
+    r"externally|external\s+customers?|outside\s+customers?|"
+    r"third[- ]party(?:\s+(?:customers?|clients?|buyers?))?|to\s+compete\s+with"
+    r")\b",
     re.I,
 )
 CHIP_SUPPLY_ENTITIES = frozenset({
@@ -1355,7 +1383,7 @@ def _issuer(
         if classification == "regulatory" and LEADING_REGULATORY_ACTION.search(prefix + " "):
             return entity if not NON_ISSUER_ACTION.search(prefix) else ""
         if classification == "regulatory" and not NON_ISSUER_ACTION.search(prefix):
-            if re.search(r"\b(?:sec|doj|ftc|regulators?|commission|export controls?)\b", prefix, re.I) and index <= 76:
+            if re.search(r"\b(?:sec|doj|ftc|regulators?|commission|export controls?|congress|senate|house|lawmakers|parliament)\b", prefix, re.I) and index <= 76:
                 return entity
         if classification == "releases" and re.fullmatch(r"(?:introducing|meet|announcing|released)\s*", prefix, re.I):
             return entity
@@ -1869,7 +1897,7 @@ def _news_match(
         if (
             not AI_DERIVATIVE.search(title)
             and not NON_FINANCIAL_GUIDANCE.search(title)
-            and PRODUCT_CHIP_VERB.search(title)
+            and (PRODUCT_CHIP_VERB.search(title) or EXTERNAL_CHIP_SALES.search(title))
             and PRODUCT_CHIP_TERM.search(title)
             and (entity := _issuer(title, hinted_entity, "releases", allowed_entities=allowed_entities))
         ):

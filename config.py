@@ -280,6 +280,15 @@ def _ntfy_min_urgency() -> str:
     return value
 
 
+def _quiet_hours_utc() -> str:
+    value = _env("QUIET_HOURS_UTC")
+    if not value:
+        return ""
+    if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]-(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
+        raise ConfigurationError("QUIET_HOURS_UTC must use HH:MM-HH:MM in 24-hour UTC time (for example 22:00-06:00).")
+    return value
+
+
 def _enabled_entities() -> tuple[str, ...]:
     raw = _env("WATCHLIST_ENTITIES")
     if not raw:
@@ -311,6 +320,7 @@ class Settings:
     ntfy_url: str = field(default="", repr=False)
     ntfy_token: str = field(default="", repr=False)
     ntfy_min_urgency: str = "high"
+    quiet_hours_utc: str = ""
     whatsapp_access_token: str = field(default="", repr=False)
     whatsapp_phone_number_id: str = ""
     whatsapp_test_waba_id: str = ""
@@ -394,6 +404,7 @@ class Settings:
             "ntfy_url": ntfy_url,
             "ntfy_token": _env("NTFY_TOKEN"),
             "ntfy_min_urgency": _ntfy_min_urgency(),
+            "quiet_hours_utc": _quiet_hours_utc(),
             "whatsapp_access_token": _env("WHATSAPP_ACCESS_TOKEN"),
             "whatsapp_phone_number_id": _env("WHATSAPP_PHONE_NUMBER_ID"),
             "whatsapp_test_waba_id": _env("WHATSAPP_TEST_WABA_ID"),

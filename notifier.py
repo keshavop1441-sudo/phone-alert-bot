@@ -111,6 +111,35 @@ _NTFY_CATEGORY_TAGS = {
 }
 
 
+_QUIET_HOURS_RE = re.compile(r"^\s*(\d{2}):(\d{2})\s*-\s*(\d{2}):(\d{2})\s*$")
+
+
+def _in_quiet_hours(window: str, now: datetime | None = None) -> bool:
+    """Return True when *now* (UTC) falls inside a 'HH:MM-HH:MM' quiet window."""
+    if not isinstance(window, str) or not window.strip():
+        return False
+    match = _QUIET_HOURS_RE.match(window)
+    if not match:
+        return False
+    start_hour, start_minute, end_hour, end_minute = (int(part) for part in match.groups())
+    if not (0 <= start_hour <= 23 and 0 <= start_minute <= 59 and 0 <= end_hour <= 23 and 0 <= end_minute <= 59):
+        return False
+    start_total = start_hour * 60 + start_minute
+    end_total = end_hour * 60 + end_minute
+    if start_total == end_total:
+        return False
+    if now is None:
+        current = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        current = now.replace(tzinfo=timezone.utc)
+    else:
+        current = now.astimezone(timezone.utc)
+    current_total = current.hour * 60 + current.minute
+    if start_total < end_total:
+        return start_total <= current_total < end_total
+    return current_total >= start_total or current_total < end_total
+
+
 def _ntfy_tags(alert: Alert) -> str:
     if alert.urgency.upper() == "CRITICAL":
         return "rotating_light"
@@ -421,6 +450,54 @@ def _plain_english(text: str) -> str:
         ),
         body,
     )
+    if "annual recurring revenue" not in body.casefold():
+        body = re.sub(
+            r"\bARR\b",
+            lambda m: _capitalize_at_boundary("annual recurring revenue (ARR)", m.string, m.start()),
+            body,
+            count=1,
+        )
+    body = re.sub(
+        r"\bcapex\b",
+        lambda m: (
+            "Capital spending"
+            if m.group(0)[0].isupper()
+            else _capitalize_at_boundary("capital spending", m.string, m.start())
+        ),
+        body,
+        flags=re.I,
+    )
+    if "packaging" not in body.casefold():
+        body = re.sub(
+            r"\bCoWoS\b",
+            lambda m: _capitalize_at_boundary("advanced chip packaging (CoWoS)", m.string, m.start()),
+            body,
+            count=1,
+            flags=re.I,
+        )
+    if "justice department" not in body.casefold():
+        body = re.sub(
+            r"\b(?:U\.?S\.?\s+)?DOJ\b",
+            "US Justice Department",
+            body,
+            count=1,
+        )
+    lower_body = body.casefold()
+    if "antitrust" not in lower_body and "trade commission" not in lower_body:
+        body = re.sub(
+            r"\b(?:U\.?S\.?\s+)?FTC\b",
+            "US antitrust regulator (FTC)",
+            body,
+            count=1,
+        )
+    lower_body = body.casefold()
+    if ("antigravity" in lower_body or "agent" in lower_body) and "agent protocol" not in lower_body:
+        body = re.sub(
+            r"\bACP\b",
+            lambda m: _capitalize_at_boundary("agent protocol (ACP)", m.string, m.start()),
+            body,
+            count=1,
+        )
 
     body = _capitalize_sentence_start(body)
     body = " ".join(body.split()).strip()
@@ -910,6 +987,13 @@ class Notifier:
             raise DeliveryError("An ntfy topic URL is required.", uncertain=False)
 
         is_critical = alert.urgency.upper() == "CRITICAL"
+        quiet_hours_utc = getattr(self.settings, "quiet_hours_utc", "")
+        if is_critical:
+            priority = "5"
+        elif _in_quiet_hours(quiet_hours_utc):
+            priority = "2"
+        else:
+            priority = "4"
         try:
             url = _source_url(alert.url)
             encoded_title = Header(_ntfy_title(alert), "utf-8").encode(linesep=" ")
@@ -917,7 +1001,7 @@ class Notifier:
             headers = {
                 "Content-Type": "text/plain; charset=utf-8",
                 "X-Title": encoded_title,
-                "X-Priority": "5" if is_critical else "4",
+                "X-Priority": priority,
                 "X-Tags": _ntfy_tags(alert),
             }
             if url:

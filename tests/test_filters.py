@@ -1632,5 +1632,76 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(self.scorer.evaluate(self.alert), (True, "Nvidia reports record earnings"))
 
 
+class CeoTestimonyAndCommercializationTests(unittest.TestCase):
+    def test_ceo_name_mapping_and_congressional_testimony(self):
+        verge_testimony = classify(candidate(
+            "Jensen Huang scheduled to testify before Congress this week",
+            source="The Verge",
+        ))
+        self.assertIsNotNone(verge_testimony)
+        self.assertEqual((verge_testimony.entity, verge_testimony.category, verge_testimony.urgency), ("Nvidia", "REGULATORY", "CRITICAL"))
+        self.assertTrue(any(key.startswith("event:") for key in verge_testimony.keys))
+
+        cases = [
+            ("Sam Altman summoned to testify before Senate over AI safety", "OpenAI", "REGULATORY", "CRITICAL"),
+            ("Senate grills Dario Amodei over frontier AI safeguards", "Anthropic", "REGULATORY", "CRITICAL"),
+            ("Dario Amodei summoned by Parliament over AI deployment", "Anthropic", "REGULATORY", "CRITICAL"),
+            ("Lisa Su unveils Instinct MI450 accelerator for cloud clusters", "AMD", "PRODUCT / CHIP", "HIGH"),
+            ("Andy Jassy commits $25 billion to AI infrastructure expansion", "Amazon", "MAJOR NEWS", "HIGH"),
+            ("Sundar Pichai unveils Gemini 3.5 Pro model", "Alphabet / Google", "AI RELEASE", "HIGH"),
+            ("Demis Hassabis introduces Gemini 3.5 Flash for developers", "Alphabet / Google", "AI RELEASE", "HIGH"),
+            ("Satya Nadella unveils Maia 2 AI chip for Azure clusters", "Microsoft", "PRODUCT / CHIP", "HIGH"),
+            ("Mark Zuckerberg announces Llama 5 open-weights model", "Meta", "AI RELEASE", "HIGH"),
+            ("Greg Brockman launches GPT-5.6 for developers", "OpenAI", "AI RELEASE", "HIGH"),
+            ("Lip-Bu Tan begins 18A mass production for foundry customers", "Intel", "PRODUCT / CHIP", "HIGH"),
+            ("Sanjay Mehrotra announces HBM4 mass production ramp", "Micron", "PRODUCT / CHIP", "HIGH"),
+            ("Liang Wenfeng releases DeepSeek-V4 open-weights model", "DeepSeek", "AI RELEASE", "HIGH"),
+            ("Eddie Wu launches Qwen4 flagship model", "Alibaba", "AI RELEASE", "HIGH"),
+            ("Joe Tsai commits $10 billion to cloud data centers", "Alibaba", "MAJOR NEWS", "HIGH"),
+            ("Yang Zhilin releases Kimi K3 reasoning model", "Moonshot AI", "AI RELEASE", "HIGH"),
+        ]
+        for headline, expected_entity, expected_category, expected_urgency in cases:
+            with self.subTest(headline=headline):
+                alert = classify(candidate(headline, source="Reuters"))
+                self.assertIsNotNone(alert)
+                self.assertEqual((alert.entity, alert.category, alert.urgency), (expected_entity, expected_category, expected_urgency))
+
+        # Ambiguous first-name-only / non-testimony chatter stays blocked.
+        self.assertIsNone(classify(candidate("Jensen scheduled to speak at tech conference this week", source="The Verge")))
+        self.assertIsNone(classify(candidate("Opinion: Why Jensen Huang should testify before Congress", source="The Verge")))
+
+    def test_external_ai_chip_commercialization_moves(self):
+        amazon = classify(candidate(
+            "Amazon prepares to sell Trainium AI chips externally to compete with Nvidia",
+            source="Reuters",
+        ))
+        self.assertIsNotNone(amazon)
+        self.assertEqual((amazon.entity, amazon.category, amazon.urgency), ("Amazon", "PRODUCT / CHIP", "HIGH"))
+        self.assertTrue(any(key.startswith("event:") for key in amazon.keys))
+
+        others = [
+            ("Amazon begins to sell Trainium2 chips to external customers", "Amazon"),
+            ("Google plans to sell TPU chips to outside customers", "Alphabet / Google"),
+            ("Amazon to sell Trainium AI chips to third-party customers", "Amazon"),
+        ]
+        for headline, expected_entity in others:
+            with self.subTest(headline=headline):
+                alert = classify(candidate(headline, source="Bloomberg"))
+                self.assertIsNotNone(alert)
+                self.assertEqual((alert.entity, alert.category, alert.urgency), (expected_entity, "PRODUCT / CHIP", "HIGH"))
+
+        # Opinion pieces, questions, speculative phrasing, and non-chip sales stay blocked.
+        blocked = [
+            "Opinion: Amazon prepares to sell Trainium AI chips externally",
+            "Could Amazon sell Trainium AI chips externally?",
+            "Amazon should sell Trainium AI chips externally to compete with Nvidia",
+            "Analysts say Amazon needs to sell Trainium chips externally",
+            "Amazon prepares to sell books externally to compete with rivals",
+        ]
+        for headline in blocked:
+            with self.subTest(blocked=headline):
+                self.assertIsNone(classify(candidate(headline, source="Reuters")))
+
+
 if __name__ == "__main__":
     unittest.main()

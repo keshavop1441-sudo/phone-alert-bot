@@ -16,6 +16,7 @@ from notifier import (
     DeliveryError,
     NTFY_BODY_MAX_CHARS,
     Notifier,
+    _in_quiet_hours,
     _ntfy_body,
     _plain_english,
     _select_best_detail,
@@ -944,4 +945,134 @@ class WhatsAppTests(unittest.TestCase):
         with self.assertRaises(DeliveryError) as failure:
             Notifier(self.settings).send("whatsapp", ALERT)
         self.assertTrue(failure.exception.uncertain)
+
+
+class ExpandedPlainEnglishAndQuietHoursTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state_path = Path(directory.name) / "alerts.sqlite3"
+        self.settings = Settings(
+            notification_channels=("ntfy",),
+            send_spacing_seconds=0,
+            state_path=self.state_path,
+            ntfy_url="https://ntfy.example/topic",
+            ntfy_token="test-ntfy-token",
+        )
+
+    def test_expanded_jargon_translation_and_idempotency(self):
+        cases = [
+            (
+                "Anthropic reaches $10B ARR across enterprise accounts",
+                "Anthropic reaches $10B annual recurring revenue (ARR) across enterprise accounts",
+            ),
+            (
+                "Anthropic reaches $10B annual recurring revenue (ARR) across enterprise accounts",
+                "Anthropic reaches $10B annual recurring revenue (ARR) across enterprise accounts",
+            ),
+            (
+                "Meta boosts 2026 capex to $65B for AI data centers",
+                "Meta boosts 2026 capital spending to $65B for AI data centers",
+            ),
+            (
+                "Capex surges 40% at Amazon Web Services",
+                "Capital spending surges 40% at Amazon Web Services",
+            ),
+            (
+                "TSMC expands CoWoS capacity by 50% for Nvidia GPUs",
+                "TSMC expands advanced chip packaging (CoWoS) capacity by 50% for Nvidia GPUs",
+            ),
+            (
+                "AMD Instinct MI400 faces CoWoS packaging bottleneck",
+                "AMD Instinct MI400 faces CoWoS packaging bottleneck",
+            ),
+            (
+                "DOJ files complaint against Google search deals",
+                "US Justice Department files complaint against Google search deals",
+            ),
+            (
+                "US DOJ probes Nvidia over AI accelerator supply",
+                "US Justice Department probes Nvidia over AI accelerator supply",
+            ),
+            (
+                "US Justice Department (DOJ) probes Nvidia",
+                "US Justice Department (DOJ) probes Nvidia",
+            ),
+            (
+                "FTC opens inquiry into Microsoft cloud licensing",
+                "US antitrust regulator (FTC) opens inquiry into Microsoft cloud licensing",
+            ),
+            (
+                "FTC files antitrust lawsuit against Meta Platforms",
+                "FTC files antitrust lawsuit against Meta Platforms",
+            ),
+            (
+                "Federal Trade Commission (FTC) reviews AI partnership",
+                "Federal Trade Commission (FTC) reviews AI partnership",
+            ),
+            (
+                'Google Antigravity ACP using "custom-agent" consumes 4x quota per token',
+                'Google Antigravity agent protocol (ACP) using "custom-agent" consumes 4x quota per token',
+            ),
+            (
+                "ACP expands retail distribution network",
+                "ACP expands retail distribution network",
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                once = _plain_english(raw)
+                self.assertEqual(once, expected)
+                # Strictly idempotent: running a second time produces the exact same string.
+                self.assertEqual(_plain_english(once), once)
+
+    def test_in_quiet_hours_normal_and_midnight_wrap(self):
+        self.assertFalse(_in_quiet_hours("", datetime(2026, 11, 24, 3, 0, tzinfo=timezone.utc)))
+        self.assertFalse(_in_quiet_hours("invalid", datetime(2026, 11, 24, 3, 0, tzinfo=timezone.utc)))
+        self.assertFalse(_in_quiet_hours("01:00-01:00", datetime(2026, 11, 24, 1, 0, tzinfo=timezone.utc)))
+        self.assertFalse(_in_quiet_hours("25:00-07:00", datetime(2026, 11, 24, 3, 0, tzinfo=timezone.utc)))
+
+        # Normal window: 01:00-07:00 UTC
+        self.assertFalse(_in_quiet_hours("01:00-07:00", datetime(2026, 11, 24, 0, 59, tzinfo=timezone.utc)))
+        self.assertTrue(_in_quiet_hours("01:00-07:00", datetime(2026, 11, 24, 1, 0, tzinfo=timezone.utc)))
+        self.assertTrue(_in_quiet_hours("01:00-07:00", datetime(2026, 11, 24, 6, 59, tzinfo=timezone.utc)))
+        self.assertFalse(_in_quiet_hours("01:00-07:00", datetime(2026, 11, 24, 7, 0, tzinfo=timezone.utc)))
+
+        # Midnight-wrapping window: 19:30-01:30 UTC
+        self.assertFalse(_in_quiet_hours("19:30-01:30", datetime(2026, 11, 24, 19, 29, tzinfo=timezone.utc)))
+        self.assertTrue(_in_quiet_hours("19:30-01:30", datetime(2026, 11, 24, 19, 30, tzinfo=timezone.utc)))
+        self.assertTrue(_in_quiet_hours("19:30-01:30", datetime(2026, 11, 24, 23, 59, tzinfo=timezone.utc)))
+        self.assertTrue(_in_quiet_hours("19:30-01:30", datetime(2026, 11, 25, 0, 30, tzinfo=timezone.utc)))
+        self.assertTrue(_in_quiet_hours("19:30-01:30", datetime(2026, 11, 25, 1, 29, tzinfo=timezone.utc)))
+        self.assertFalse(_in_quiet_hours("19:30-01:30", datetime(2026, 11, 25, 1, 30, tzinfo=timezone.utc)))
+        self.assertFalse(_in_quiet_hours("19:30-01:30", datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc)))
+
+    @patch("notifier.requests.post")
+    def test_ntfy_quiet_hours_silences_high_but_keeps_critical_at_max_priority(self, post):
+        post.return_value = Mock(status_code=200, json=lambda: {"event": "message", "id": "qh-1"})
+
+        class _QuietSettings:
+            def __init__(self, base: Settings, quiet_hours_utc: str) -> None:
+                self._base = base
+                self.quiet_hours_utc = quiet_hours_utc
+
+            def __getattr__(self, name: str):
+                return getattr(self._base, name)
+
+        quiet_notifier = Notifier(_QuietSettings(self.settings, "19:30-01:30"))
+        high_alert = replace(ALERT, urgency="HIGH")
+        critical_alert = replace(ALERT, urgency="CRITICAL")
+
+        # Inside midnight-wrapping quiet window (22:00 UTC): HIGH -> "2", CRITICAL -> "5"
+        with patch("notifier._in_quiet_hours", side_effect=lambda w: _in_quiet_hours(w, datetime(2026, 11, 24, 22, 0, tzinfo=timezone.utc))):
+            quiet_notifier.send("ntfy", high_alert)
+            self.assertEqual(post.call_args.kwargs["headers"]["X-Priority"], "2")
+
+            quiet_notifier.send("ntfy", critical_alert)
+            self.assertEqual(post.call_args.kwargs["headers"]["X-Priority"], "5")
+
+        # Outside quiet window (12:00 UTC): HIGH -> "4"
+        with patch("notifier._in_quiet_hours", side_effect=lambda w: _in_quiet_hours(w, datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc))):
+            quiet_notifier.send("ntfy", high_alert)
+            self.assertEqual(post.call_args.kwargs["headers"]["X-Priority"], "4")
 

@@ -16,9 +16,11 @@ from unittest.mock import Mock, patch
 from bot import (
     _candidate_alerts,
     _clean_detail_text,
+    _fuse_sibling_summaries,
     _publisher_tier,
     _story_tokens,
     check_telegram,
+    collect,
     deliver,
     find_chat_ids,
     reminder_alerts,
@@ -1546,7 +1548,7 @@ class BotTests(unittest.TestCase):
         gh_body = _ntfy_body(by_url["https://github.com/google-antigravity/antigravity-cli/issues/1890"])
         gh_lines = gh_body.splitlines()
         self.assertEqual(len(gh_lines), 2)
-        self.assertEqual(gh_lines[0], 'Google Antigravity ACP using "custom-agent" consumes 4x quota per token')
+        self.assertEqual(gh_lines[0], 'Google Antigravity agent protocol (ACP) using "custom-agent" consumes 4x quota per token')
         self.assertIn("billed four times, exhausting user quota 4x faster", gh_lines[1])
 
     def test_social_quote_extraction_drops_raw_handles_chatter_and_promo_repeats(self):
@@ -1639,3 +1641,132 @@ class BotTests(unittest.TestCase):
             nvidia_lines[1],
             "(Re: Today we're sharing our first Nemotron image model for non-commercial research and evaluation.)",
         )
+
+    def test_fuse_sibling_summaries_enriches_paywalled_winner_without_cross_pollination(self):
+        reuters_winner = Alert(
+            title="Taiwan's Gigabyte traces banned Nvidia chips reportedly in China to Malaysian customer",
+            url="https://www.reuters.com/technology/gigabyte-traces-banned-nvidia-chips-2026-11-24/",
+            entity="Nvidia",
+            category="CONTROVERSY",
+            urgency="CRITICAL",
+            source="Reuters",
+            keys=("url:reuters-smuggling", "event:nvidia-smuggling"),
+            published_at=NOW - timedelta(minutes=3),
+            summary="",
+        )
+        decoder_sibling = Alert(
+            title="Gigabyte traced restricted Nvidia AI chips found in China to a Malaysian buyer",
+            url="https://the-decoder.com/gigabyte-nvidia-chips-malaysia/",
+            entity="Nvidia",
+            category="CONTROVERSY",
+            urgency="CRITICAL",
+            source="The Decoder",
+            keys=("url:decoder-smuggling", "event:nvidia-smuggling"),
+            published_at=NOW - timedelta(minutes=4),
+            summary=(
+                "Server maker Gigabyte confirmed the restricted Blackwell systems were shipped through an "
+                "authorized Malaysian distributor in compliance with export controls before resurfacing in Shanghai."
+            ),
+        )
+        unrelated_nvidia = Alert(
+            title="Nvidia launches Rubin Ultra rack architecture for cloud clusters",
+            url="https://www.tomshardware.com/nvidia-rubin-ultra-rack",
+            entity="Nvidia",
+            category="PRODUCT / CHIP",
+            urgency="HIGH",
+            source="Tom's Hardware",
+            keys=("url:rubin-ultra", "event:nvidia-chip-rubin"),
+            published_at=NOW - timedelta(minutes=2),
+            summary=(
+                "The Rubin Ultra rack doubles HBM4 memory bandwidth and cuts training power usage by 35% "
+                "across hyperscale AI data centers starting next quarter."
+            ),
+        )
+        empty_unrelated = Alert(
+            title="Nvidia announces new quarterly dividend increase for shareholders",
+            url="https://www.reuters.com/markets/nvidia-dividend-2026/",
+            entity="Nvidia",
+            category="GOVERNANCE",
+            urgency="HIGH",
+            source="Reuters",
+            keys=("url:reuters-dividend", "event:nvidia-dividend"),
+            published_at=NOW - timedelta(minutes=1),
+            summary="",
+        )
+
+        fused = _fuse_sibling_summaries([reuters_winner, unrelated_nvidia, decoder_sibling, empty_unrelated])
+
+        # Reuters winner keeps its headline & reuters.com click URL and inherits The Decoder's rich summary.
+        self.assertEqual(fused[0].title, reuters_winner.title)
+        self.assertEqual(fused[0].url, reuters_winner.url)
+        self.assertEqual(fused[0].source, "Reuters")
+        self.assertIn("authorized Malaysian distributor", fused[0].summary)
+        body = _ntfy_body(fused[0])
+        self.assertEqual(len(body.splitlines()), 2)
+        self.assertEqual(body.splitlines()[0], reuters_winner.title)
+        self.assertIn("Malaysian distributor", body.splitlines()[1])
+
+        # Unrelated Nvidia story (empty summary) does NOT inherit unrelated Rubin or Gigabyte summaries.
+        self.assertEqual(fused[3].summary, "")
+
+        # Token-similarity match (even with distinct event keys) also fuses sibling context.
+        token_winner = Alert(
+            title="Amazon prepares to sell Trainium AI chips externally to compete with Nvidia",
+            url="https://www.reuters.com/technology/amazon-trainium-external-sales/",
+            entity="Amazon",
+            category="PRODUCT / CHIP",
+            urgency="HIGH",
+            source="Reuters",
+            keys=("url:reuters-trainium",),
+            published_at=NOW - timedelta(minutes=3),
+            summary="",
+        )
+        token_sibling = Alert(
+            title="Amazon prepares to sell Trainium AI chips externally against Nvidia",
+            url="https://www.cnbc.com/2026/11/24/amazon-trainium-chips-external.html",
+            entity="Amazon",
+            category="PRODUCT / CHIP",
+            urgency="HIGH",
+            source="CNBC",
+            keys=("url:cnbc-trainium",),
+            published_at=NOW - timedelta(minutes=4),
+            summary=(
+                "AWS has pitched standalone Trainium3 server racks to enterprise buyers outside its cloud "
+                "platform, marking a major shift in custom silicon commercialization."
+            ),
+        )
+        token_fused = _fuse_sibling_summaries([token_winner, token_sibling])
+        self.assertEqual(token_fused[0].url, token_winner.url)
+        self.assertIn("standalone Trainium3 server racks", token_fused[0].summary)
+
+    def test_collect_wires_thread_safe_http_cache_and_logs_degraded_health(self):
+        seen_caches = []
+
+        def fake_get_sources(_settings, *, http_cache=None):
+            seen_caches.append(http_cache)
+            return [
+                ("ok-source", lambda _now: [STORY]),
+                ("bad-1", lambda _now: (_ for _ in ()).throw(RuntimeError("boom-1"))),
+                ("bad-2", lambda _now: (_ for _ in ()).throw(RuntimeError("boom-2"))),
+            ]
+
+        fake_get = Mock(return_value=("etag-1", "Wed, 24 Nov 2026 12:00:00 GMT"))
+        fake_set = Mock()
+        with (
+            patch("bot.get_sources", new=fake_get_sources),
+            patch.object(AlertState, "get_feed_cache", fake_get, create=True),
+            patch.object(AlertState, "set_feed_cache", fake_set, create=True),
+            self.assertLogs("phone-alerts", level="WARNING") as logs,
+        ):
+            _, successes, total = collect(self.settings, NOW, dry_run=False)
+            self.assertEqual((successes, total), (1, 3))
+            live_cache = seen_caches[-1]
+            self.assertIsNotNone(live_cache)
+            self.assertEqual(live_cache.get_feed_cache("https://example.com/feed.xml"), ("etag-1", "Wed, 24 Nov 2026 12:00:00 GMT"))
+            live_cache.set_feed_cache("https://example.com/feed.xml", "etag-2", None, NOW)
+            fake_set.assert_called_once()
+
+            collect(self.settings, NOW, dry_run=True)
+            self.assertIsNone(seen_caches[-1])
+
+        self.assertIn("Source health degraded: only 1/3 sources succeeded.", "\n".join(logs.output))

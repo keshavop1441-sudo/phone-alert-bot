@@ -3,11 +3,13 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+import inspect
 import logging
 import os
 import re
 import sqlite3
 import sys
+import threading
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 
@@ -405,8 +407,49 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def collect(settings: Settings, now: datetime) -> tuple[list[Candidate | EarningsEvent], int, int]:
-    sources = get_sources(settings)
+class _ThreadSafeFeedCache:
+    """Serialize SQLite HTTP conditional-GET cache access across fetch worker threads."""
+
+    def __init__(self, state_path) -> None:
+        self._state_path = state_path
+        self._lock = threading.Lock()
+
+    def get_feed_cache(self, url: str):
+        with self._lock:
+            with AlertState(self._state_path) as state:
+                getter = getattr(state, "get_feed_cache", None)
+                return getter(url) if callable(getter) else None
+
+    def set_feed_cache(self, url: str, etag: str | None, last_modified: str | None, now: datetime) -> None:
+        with self._lock:
+            with AlertState(self._state_path) as state:
+                setter = getattr(state, "set_feed_cache", None)
+                if callable(setter):
+                    setter(url, etag, last_modified, now)
+
+
+def _accepts_http_cache(fn) -> bool:
+    try:
+        return "http_cache" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def collect(
+    settings: Settings,
+    now: datetime,
+    *,
+    dry_run: bool = False,
+) -> tuple[list[Candidate | EarningsEvent], int, int]:
+    if _accepts_http_cache(get_sources):
+        http_cache = (
+            _ThreadSafeFeedCache(settings.state_path)
+            if (not dry_run and hasattr(AlertState, "get_feed_cache") and hasattr(AlertState, "set_feed_cache"))
+            else None
+        )
+        sources = get_sources(settings, http_cache=http_cache)
+    else:
+        sources = get_sources(settings)
     candidates = []
     successes = 0
     with ThreadPoolExecutor(max_workers=settings.fetch_workers) as executor:
@@ -422,7 +465,10 @@ def collect(settings: Settings, now: datetime) -> tuple[list[Candidate | Earning
                 status = getattr(getattr(error, "response", None), "status_code", None)
                 detail = f"HTTP {status}" if isinstance(status, int) else type(error).__name__
                 LOG.warning("Source %s failed (%s).", name, detail)
-    return candidates, successes, len(sources)
+    total = len(sources)
+    if total > 0 and successes * 2 < total:
+        LOG.warning("Source health degraded: only %d/%d sources succeeded.", successes, total)
+    return candidates, successes, total
 
 
 def reminder_alerts(
@@ -951,6 +997,55 @@ def _entity_run_cap(entity: str) -> int:
     return MAX_ALERTS_PER_COMPANY_RUN
 
 
+def _fuse_sibling_summaries(alerts: list[Alert]) -> list[Alert]:
+    """Attach rich non-redundant sibling summaries onto paywalled/empty-summary winners."""
+    if len(alerts) < 2:
+        return list(alerts)
+    fused = list(alerts)
+    event_sets = [
+        frozenset(key for key in alert.keys if key.startswith("event:"))
+        for alert in fused
+    ]
+    token_sets = [
+        _story_tokens(alert.entity, alert.title) if _uses_story_dedup(alert) else frozenset()
+        for alert in fused
+    ]
+    for idx, winner in enumerate(fused):
+        winner_summary = _clean_detail_text(getattr(winner, "summary", "") or "")
+        winner_redundant = bool(winner_summary) and _detail_word_overlap(winner.title, winner_summary) >= 0.70
+        if len(winner_summary) >= 60 and not winner_redundant:
+            continue
+        winner_events = event_sets[idx]
+        winner_tokens = token_sets[idx]
+        fallback_summary = ""
+        chosen_summary = ""
+        for sib_idx in range(idx + 1, len(fused)):
+            sibling = fused[sib_idx]
+            if sibling.entity != winner.entity:
+                continue
+            sib_events = event_sets[sib_idx]
+            same_event = bool(winner_events and sib_events and not winner_events.isdisjoint(sib_events))
+            same_story = False
+            if not same_event and winner_tokens and token_sets[sib_idx]:
+                same_story = tokens_similar(winner_tokens, token_sets[sib_idx])
+            if not (same_event or same_story):
+                continue
+            sib_summary = _clean_detail_text(getattr(sibling, "summary", "") or "")
+            if len(sib_summary) < 60:
+                continue
+            if _detail_word_overlap(winner.title, sib_summary) >= 0.70:
+                continue
+            if not fallback_summary:
+                fallback_summary = sib_summary
+            if _select_best_detail(winner.title, sib_summary):
+                chosen_summary = sib_summary
+                break
+        replacement = chosen_summary or fallback_summary
+        if replacement:
+            fused[idx] = replace(winner, summary=replacement)
+    return fused
+
+
 @dataclass
 class DeliveryCounts:
     duplicate: int = 0
@@ -1135,7 +1230,7 @@ def _write_poll_summary(
 
 def run_once(settings: Settings, *, dry_run: bool = False, now: datetime | None = None) -> int:
     clock = now or utc_now()
-    records, successes, total = collect(settings, clock)
+    records, successes, total = collect(settings, clock, dry_run=dry_run)
     counts = DeliveryCounts()
     if not successes:
         LOG.error("No configured source could be read.")
@@ -1171,6 +1266,7 @@ def run_once(settings: Settings, *, dry_run: bool = False, now: datetime | None 
                 LOG.error("Telegram baseline could not be established.")
                 return 1
             alerts = [alert for alert in alerts if alert.published_at and alert.published_at > baseline]
+    alerts = _fuse_sibling_summaries(sorted(alerts, key=_alert_priority_key))
     delivered, errors = deliver(alerts, settings, Notifier(settings), check_time, dry_run, counts=counts)
     _write_poll_summary(successes, total, len(alerts), delivered, errors, counts, dry_run=dry_run)
     date_only = sum(event.starts_at is None for event in events)

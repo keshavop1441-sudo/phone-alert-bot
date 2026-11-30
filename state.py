@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
+import threading
 from uuid import uuid4
 
 
@@ -11,6 +12,7 @@ WHATSAPP_DAILY_LIMIT = 20
 WHATSAPP_MIN_INTERVAL_SECONDS = 60
 WHATSAPP_DAILY_WINDOW_SECONDS = 24 * 60 * 60
 RECENT_STORY_TTL_HOURS = 36
+FEED_CACHE_TTL_DAYS = 7
 SIMILAR_MIN_SHARED = 3
 SIMILAR_JACCARD_THRESHOLD = 0.45
 SIMILAR_OVERLAP_THRESHOLD = 0.65
@@ -52,7 +54,8 @@ class AlertState:
 
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(path, timeout=15)
+        self._lock = threading.RLock()
+        self.db = sqlite3.connect(path, timeout=15, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=DELETE")
         self.db.execute(
             """
@@ -313,6 +316,54 @@ class AlertState:
                 "INSERT OR REPLACE INTO recent_stories VALUES (?, ?, ?, ?)",
                 (channel, entity, serialized, expires_at),
             )
+
+    def _feed_cache_tables(self) -> None:
+        self.db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS feed_http_cache (
+                url_hash TEXT PRIMARY KEY,
+                etag TEXT NOT NULL,
+                last_modified TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            )
+            """
+        )
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS feed_http_cache_expires ON feed_http_cache(expires_at)"
+        )
+
+    def get_feed_cache(self, url: str) -> tuple[str, str]:
+        url_hash = _hash(url)
+        with self._lock:
+            with self.db:
+                self._feed_cache_tables()
+            row = self.db.execute(
+                "SELECT etag, last_modified FROM feed_http_cache WHERE url_hash = ?",
+                (url_hash,),
+            ).fetchone()
+        if not row:
+            return ("", "")
+        return (str(row[0] or ""), str(row[1] or ""))
+
+    def set_feed_cache(self, url: str, etag: str, last_modified: str, now: datetime) -> None:
+        etag_clean = (etag or "").strip()
+        lm_clean = (last_modified or "").strip()
+        now_ts = int(now.timestamp())
+        expires_at = int((now + timedelta(days=FEED_CACHE_TTL_DAYS)).timestamp())
+        url_hash = _hash(url)
+        with self._lock:
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                self._feed_cache_tables()
+                self.db.execute("DELETE FROM feed_http_cache WHERE expires_at <= ?", (now_ts,))
+                if etag_clean or lm_clean:
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO feed_http_cache VALUES (?, ?, ?, ?, ?)",
+                        (url_hash, etag_clean, lm_clean, now_ts, expires_at),
+                    )
+                else:
+                    self.db.execute("DELETE FROM feed_http_cache WHERE url_hash = ?", (url_hash,))
 
 
 def _hash(key: str) -> str:

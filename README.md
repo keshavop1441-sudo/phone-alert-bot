@@ -25,7 +25,7 @@ This Python bot sends high-signal technology and market news to Telegram and, du
 
 1. Install the free **ntfy** app on Android or iOS. Generate a long random topic name in PowerShell with `'alerts-' + [guid]::NewGuid().ToString('N').Substring(0, 24)` and subscribe to that topic in the app. Treat this topic name like an unlisted link; anyone who knows it can read or publish to it. For ACL-protected self-hosted or supporter topics, also set `NTFY_TOKEN`. [ntfy configuration and access control](https://docs.ntfy.sh/config/#access-control)
 2. In `.env`, set `NOTIFICATION_CHANNELS=ntfy`, `NTFY_URL=https://ntfy.sh/<your-topic>`, and `NTFY_MIN_URGENCY=high` (receives both `HIGH` and `CRITICAL` alerts including earnings reminders and AI releases; set `critical` for `CRITICAL`-only).
-3. Lock your phone and run `.\.venv\Scripts\python.exe bot.py --test`. `CRITICAL` alerts use priority `5` and `HIGH` alerts use priority `4`. Each push uses a compact entity-first title (`Entity · Category`) and a one-line headline body capped at 160 characters. Tapping the notification opens the article link via `X-Click`. Confirm the alert rings on your phone. [ntfy message priority](https://docs.ntfy.sh/publish/#message-priority)
+3. Lock your phone and run `.\.venv\Scripts\python.exe bot.py --test`. `CRITICAL` alerts use priority `5` and `HIGH` alerts use priority `4`. Each push uses a compact entity-first title (`Entity · Category`) and a plain-English headline + detail body with decoded direct article links via `X-Click`. Set optional `QUIET_HOURS_UTC` (e.g. `18:00-02:00` in 24-hour UTC, wrap-around midnight supported) to downgrade non-critical (`HIGH`) alerts to silent priority `2` during sleep hours while `CRITICAL` alerts still ring at priority `5`. Confirm the alert rings on your phone. [ntfy message priority](https://docs.ntfy.sh/publish/#message-priority)
 
 ### WhatsApp (optional)
 
@@ -187,7 +187,7 @@ The workflow at `.github/workflows/alerts.yml` supports **both** a `$0` GitHub-h
 For `$0` GitHub-hosted laptop-off polling:
 1. Push to a **Private** GitHub repository (`git init -b main`, `git add .`, `git commit`, push — `.gitignore` keeps `.env`, `.venv/`, and `*.sqlite3` private).
 2. Under **Settings → Secrets and variables → Actions → Secrets**, add `NTFY_URL` (and optionally `SEC_USER_AGENT`, `FINNHUB_API_KEY`, `NTFY_TOKEN`).
-3. Under **Variables**, set `NOTIFICATION_CHANNELS=ntfy`, `NTFY_MIN_URGENCY=high`, and `HOSTED_POLL_ENABLED=true` (plus `WATCHLIST_ENTITIES` if overriding the default watchlist, which includes Thinking Machines Lab and major AI policy shocks).
+3. Under **Variables**, set `NOTIFICATION_CHANNELS=ntfy`, `NTFY_MIN_URGENCY=high`, and `HOSTED_POLL_ENABLED=true` (plus optional `QUIET_HOURS_UTC` such as `18:00-02:00`, and `WATCHLIST_ENTITIES` if overriding the default watchlist, which includes Thinking Machines Lab and major AI policy shocks).
 
 Or for a dedicated self-hosted Linux runner:
 
@@ -217,6 +217,8 @@ The workflow stores its database under `${XDG_STATE_HOME:-$HOME/.local/state}/ph
 | Filtering | The rules select governance, regulatory actions, material filings, earnings and guidance, market-relevant Trump posts, and major AI releases, pricing, quotas and free-tier changes. They reject many previews, opinion pieces, stock recaps and rumors. Rule-based classification can miss unusual headlines. |
 | Feed balance | Per poll run, commentator and macro entities (`Jim Cramer`, `Michael Burry`, `Donald Trump`, `US Inflation`, `Fed Rate`) are capped at 1 alert each, while company-specific alerts are prioritized ahead of commentator chatter at equal urgency (up to 2 distinct alerts per company per run). |
 | Repeat prevention | SQLite keeps exact alert identity across runs. Event matching also groups common rewrite variants for 36 hours. When a connection ends without confirmation, the bot keeps the attempt in state to avoid a potentially duplicate push. This can suppress a message that never reached the phone. |
+| Feed caching & speed | Direct RSS/Atom and Hugging Face feeds send conditional `If-None-Match` / `If-Modified-Since` headers backed by a 7-day SQLite cache (`feed_http_cache`) to skip unchanged `304 Not Modified` feeds. Per-process bounded caches prevent duplicate Google News URL decodes, X post enrichments, and article summary fetches within a run. |
+| Plain English & quiet hours | Alerts automatically expand common finance/AI jargon into plain English and decode Google News redirects to direct publisher links. Setting `QUIET_HOURS_UTC` (`HH:MM-HH:MM`) downgrades `HIGH` alerts to silent ntfy priority `2` during that UTC window while keeping `CRITICAL` alerts at priority `5`. |
 | Reminder timing | A reminder is eligible at 24 hours and 1 hour before its published timestamp. A delayed run has 45 and 30 minutes respectively to catch up. Date-only entries are counted in the log. |
 | Phone verification | `--test` always makes a fresh test send. Use it after setting up the bot or changing phone notification settings. |
 

@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -33,8 +34,10 @@ from sources import (
     OFFICIAL_MACRO_FEEDS,
     OFFICIAL_MIRROR_FEEDS,
     REUTERS_NEWS_GROUPS,
+    RUNTIME_CACHE_MAX_ENTRIES,
     SOCIAL_NEWS_GROUPS,
     TIER1_DIRECT_FEEDS,
+    clear_runtime_caches,
     decode_google_news_url,
     enrich_x_post,
     fetch_article_summary,
@@ -56,6 +59,7 @@ from sources import (
     fetch_x_api,
     get_sources,
 )
+from state import AlertState
 
 NOW = datetime(2026, 11, 24, 12, tzinfo=UTC)
 PUBDATE = "Tue, 24 Nov 2026 11:30:00 GMT"
@@ -79,6 +83,12 @@ def rss(entries):
 
 
 class SourceTests(unittest.TestCase):
+    def setUp(self):
+        clear_runtime_caches()
+
+    def tearDown(self):
+        clear_runtime_caches()
+
     def test_sec_atom_matches_cik_and_submissions_match_accession(self):
         index = "https://www.sec.gov/Archives/edgar/data/1045810/000104581026000090/0001045810-26-000090-index.htm"
         atom = f"""<feed xmlns="http://www.w3.org/2005/Atom">
@@ -714,6 +724,7 @@ class SourceTests(unittest.TestCase):
         self.assertIn("SIG_VALUE", mock_post.call_args.kwargs["data"]["f.req"])
 
         # Network or parse errors return original URL cleanly without raising.
+        clear_runtime_caches()
         with patch("sources._get", side_effect=requests.Timeout()):
             self.assertEqual(decode_google_news_url(gnews_url), gnews_url)
         with patch("sources._get", return_value=response("<html>no attrs</html>", content_type="text/html")):
@@ -741,6 +752,7 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(info["url"], "https://x.com/thsottiaux/status/2125784147889393806")
 
         # Fallback to oEmbed when fxtwitter fails.
+        clear_runtime_caches()
         oembed_payload = {
             "author_name": "Tibo",
             "author_url": "https://twitter.com/thsottiaux",
@@ -762,6 +774,7 @@ class SourceTests(unittest.TestCase):
 
         # Media URLs (/photo/1, /video/1) canonicalize to /status/<id>.
         for suffix in ("/photo/1", "/video/1"):
+            clear_runtime_caches()
             media_payload = {
                 "tweet": {
                     "id": "2126406628249575466",
@@ -780,6 +793,7 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(media_info["url"], "https://x.com/btibor91/status/2126406628249575466")
 
         # Total failure returns None without raising.
+        clear_runtime_caches()
         with patch("sources._get", side_effect=[requests.Timeout(), requests.ConnectionError()]):
             self.assertIsNone(enrich_x_post("https://x.com/thsottiaux/status/2125784147889393806"))
 
@@ -807,6 +821,7 @@ class SourceTests(unittest.TestCase):
         self.assertIn("technical overview", info["article_preview"])
 
         # Missing quote/article and oEmbed fallback both default new keys to "".
+        clear_runtime_caches()
         oembed_payload = {
             "author_name": "NVIDIA AI",
             "author_url": "https://x.com/nvidiaai",
@@ -1279,6 +1294,7 @@ class SourceTests(unittest.TestCase):
         self.assertIn("each tool call is billed four times, exhausting user quota 4x faster", gh_summary)
 
         # 3. GitHub React SSR embedded JSON markdown body also extracts clean prose under template headings.
+        clear_runtime_caches()
         gh_react_md = (
             "## Environment Context\n"
             "OS: Linux x86_64\n"
@@ -1301,6 +1317,7 @@ class SourceTests(unittest.TestCase):
         self.assertIn("counts cached prompt tokens four times per request, draining daily token limits 4x faster", gh_react_summary)
 
         # 4. Bold **Summary** under "### Steps to Reproduce" AND "### Actual Behavior / Error Screenshots" both extract cleanly.
+        clear_runtime_caches()
         gh_issue_1890_md = (
             "### Environment Context\n"
             "OS: Linux x86_64 (Fedora 45)\n"
@@ -1325,6 +1342,213 @@ class SourceTests(unittest.TestCase):
         self.assertIn("consumes exactly 4.00× Gemini weekly and 5-hour quota per token", gh_1890_summary)
         self.assertIn("custom-agent", gh_1890_summary)
         self.assertIn("bills cached input tokens four times per turn", gh_1890_summary)
+
+    def test_runtime_caches_deduplicate_decode_enrich_and_article_summary(self):
+        import sources as src
+
+        # 1. Google News URL decode cache avoids back-to-back network decodes for the same token.
+        gnews_url_1 = "https://news.google.com/rss/articles/CBMiCACHETOKEN?oc=5"
+        gnews_url_2 = "https://news.google.com/articles/CBMiCACHETOKEN"
+        html_page = response(
+            '<div data-n-a-sg="SIG_CACHE" data-n-a-ts="1795800000"></div>',
+            "https://news.google.com/rss/articles/CBMiCACHETOKEN",
+            content_type="text/html",
+        )
+        inner = json.dumps(["garturlres", "https://www.reuters.com/tech/cached-story", 1])
+        batch_body = ")]}'\n\n" + json.dumps([["wrb.fr", "Fbv4je", inner, None, None, None, "generic"]])
+        batch_resp = response(
+            batch_body,
+            "https://news.google.com/_/DotsSplashUi/data/batchexecute",
+            content_type="application/json",
+        )
+        with (
+            patch("sources._get", return_value=html_page) as mock_get,
+            patch("sources._post", return_value=batch_resp) as mock_post,
+        ):
+            self.assertEqual(decode_google_news_url(gnews_url_1), "https://www.reuters.com/tech/cached-story")
+            self.assertEqual(decode_google_news_url(gnews_url_2), "https://www.reuters.com/tech/cached-story")
+        self.assertEqual(mock_get.call_count, 1)
+        self.assertEqual(mock_post.call_count, 1)
+
+        # 2. X enrichment cache deduplicates across x.com/twitter.com/media variants and returns a copy.
+        fx_payload = {
+            "tweet": {
+                "id": "2126999999999999999",
+                "text": "Gemini 4 Pro rate limits doubled for developer accounts.",
+                "created_at": "Mon Nov 30 06:00:00 +0000 2026",
+                "author": {"screen_name": "OfficialLoganK", "name": "Logan Kilpatrick"},
+            }
+        }
+        with patch("sources._get", return_value=json_response(fx_payload)) as mock_get:
+            first = enrich_x_post("https://twitter.com/OfficialLoganK/status/2126999999999999999")
+            first["text"] = "mutated locally"
+            second = enrich_x_post("https://x.com/officiallogank/status/2126999999999999999/photo/1")
+        self.assertEqual(mock_get.call_count, 1)
+        self.assertEqual(second["text"], "Gemini 4 Pro rate limits doubled for developer accounts.")
+
+        # 3. Article summary cache deduplicates completed fetches while allowing retry after Timeout.
+        session = src._session()
+        article_url = "https://openblog.example/cached-article"
+        article_html = (
+            '<html><head><meta property="og:description" '
+            'content="Anthropic reduced Claude API prompt caching prices by 50 percent across all tiers.">'
+            "</head></html>"
+        )
+        with patch.object(session, "get", side_effect=requests.Timeout()) as mock_get:
+            self.assertEqual(fetch_article_summary(article_url), "")
+        self.assertEqual(mock_get.call_count, 1)
+        with patch.object(
+            session, "get", return_value=response(article_html, article_url, "text/html; charset=utf-8")
+        ) as mock_get:
+            first_summary = fetch_article_summary(article_url)
+            second_summary = fetch_article_summary(article_url)
+        self.assertEqual(mock_get.call_count, 1)
+        self.assertEqual(first_summary, second_summary)
+        self.assertIn("reduced Claude API prompt caching prices", first_summary)
+
+        # 4. Cache size is bounded to RUNTIME_CACHE_MAX_ENTRIES and clear_runtime_caches resets all three.
+        for i in range(RUNTIME_CACHE_MAX_ENTRIES + 10):
+            src._cache_set(src._decoded_url_cache, f"tok-{i}", f"https://example.com/{i}")
+        self.assertEqual(len(src._decoded_url_cache), RUNTIME_CACHE_MAX_ENTRIES)
+        self.assertNotIn("tok-0", src._decoded_url_cache)
+        self.assertIn(f"tok-{RUNTIME_CACHE_MAX_ENTRIES + 9}", src._decoded_url_cache)
+
+        clear_runtime_caches()
+        self.assertEqual(len(src._decoded_url_cache), 0)
+        self.assertEqual(len(src._enriched_x_cache), 0)
+        self.assertEqual(len(src._article_summary_cache), 0)
+
+    def test_feed_http_cache_sqlite_conditional_get_and_304_not_modified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "state.sqlite3"
+            with AlertState(db_path) as state:
+                journal_mode = state.db.execute("PRAGMA journal_mode").fetchone()
+                self.assertEqual(journal_mode, ("delete",))
+
+                # Cache miss -> ("", ""), store -> hit, prune after >7 days.
+                self.assertEqual(state.get_feed_cache("https://example.com/rss"), ("", ""))
+                state.set_feed_cache("https://example.com/old", '"old-etag"', "Mon, 23 Nov 2026 00:00:00 GMT", NOW)
+                self.assertEqual(
+                    state.get_feed_cache("https://example.com/old"),
+                    ('"old-etag"', "Mon, 23 Nov 2026 00:00:00 GMT"),
+                )
+                later = NOW + timedelta(days=8)
+                state.set_feed_cache("https://example.com/fresh", '"fresh-etag"', "", later)
+                self.assertEqual(state.get_feed_cache("https://example.com/old"), ("", ""))
+                self.assertEqual(state.get_feed_cache("https://example.com/fresh"), ('"fresh-etag"', ""))
+
+                # Thread-safety check across ThreadPoolExecutor workers.
+                def worker(idx: int) -> tuple[str, str]:
+                    u = f"https://example.com/thread/{idx}"
+                    state.set_feed_cache(u, f'"etag-{idx}"', "", later)
+                    return state.get_feed_cache(u)
+
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    results = list(pool.map(worker, range(12)))
+                self.assertEqual(results, [(f'"etag-{i}"', "") for i in range(12)])
+
+                # Conditional GET flow via get_sources(http_cache=state) for TIER1_DIRECT_FEEDS and HF_ORGS.
+                feeds = dict(get_sources(Settings(), http_cache=state))
+                cnbc_url = "https://www.cnbc.com/id/19854910/device/rss/rss.html"
+                xml_1 = rss(
+                    f'<item><title>Nvidia unveils Rubin GPU</title>'
+                    f'<link>https://www.cnbc.com/2026/11/24/rubin.html</link><pubDate>{PUBDATE}</pubDate></item>'
+                )
+                resp_200 = response(xml_1, cnbc_url)
+                resp_200.headers["ETag"] = '"cnbc-v1"'
+                resp_200.headers["Last-Modified"] = "Tue, 24 Nov 2026 11:30:00 GMT"
+
+                resp_304 = Response()
+                resp_304.status_code = 304
+                resp_304.url = cnbc_url
+
+                xml_2 = rss(
+                    f'<item><title>Nvidia raises full-year guidance</title>'
+                    f'<link>https://www.cnbc.com/2026/11/24/guidance.html</link><pubDate>{PUBDATE}</pubDate></item>'
+                )
+                resp_200_updated = response(xml_2, cnbc_url)
+                resp_200_updated.headers["ETag"] = '"cnbc-v2"'
+                resp_200_updated.headers["Last-Modified"] = "Tue, 24 Nov 2026 12:00:00 GMT"
+
+                with patch("sources._get", side_effect=[resp_200, resp_304, resp_200_updated]) as mock_get:
+                    first_items = feeds["CNBC Tech"](NOW)
+                    second_items = feeds["CNBC Tech"](NOW + timedelta(minutes=10))
+                    third_items = feeds["CNBC Tech"](NOW + timedelta(minutes=20))
+
+                self.assertEqual(len(first_items), 1)
+                self.assertEqual(first_items[0].title, "Nvidia unveils Rubin GPU")
+                self.assertEqual(second_items, [])
+                self.assertEqual(len(third_items), 1)
+                self.assertEqual(third_items[0].title, "Nvidia raises full-year guidance")
+
+                self.assertNotIn("headers", mock_get.call_args_list[0].kwargs)
+                self.assertEqual(
+                    mock_get.call_args_list[1].kwargs["headers"],
+                    {"If-None-Match": '"cnbc-v1"', "If-Modified-Since": "Tue, 24 Nov 2026 11:30:00 GMT"},
+                )
+                self.assertEqual(
+                    mock_get.call_args_list[2].kwargs["headers"],
+                    {"If-None-Match": '"cnbc-v1"', "If-Modified-Since": "Tue, 24 Nov 2026 11:30:00 GMT"},
+                )
+                self.assertEqual(
+                    state.get_feed_cache(cnbc_url),
+                    ('"cnbc-v2"', "Tue, 24 Nov 2026 12:00:00 GMT"),
+                )
+
+                # Hugging Face orgs get distinct cache keys and short-circuit on HTTP 304.
+                hf_models = [{"id": "Qwen/Qwen4", "tags": ["safetensors"], "createdAt": "2026-11-24T10:00:00Z"}]
+                hf_200 = json_response(hf_models)
+                hf_200.headers["ETag"] = '"hf-qwen-1"'
+                hf_304 = Response()
+                hf_304.status_code = 304
+                hf_304.url = "https://huggingface.co/api/models"
+                with patch("sources._get", side_effect=[hf_200, hf_304]) as mock_get:
+                    hf_first = feeds["Hugging Face: Qwen"](NOW)
+                    hf_second = feeds["Hugging Face: Qwen"](NOW + timedelta(minutes=10))
+                self.assertEqual(len(hf_first), 1)
+                self.assertEqual(hf_second, [])
+                self.assertEqual(mock_get.call_args_list[1].kwargs["headers"], {"If-None-Match": '"hf-qwen-1"'})
+                self.assertEqual(
+                    state.get_feed_cache("https://huggingface.co/api/models?author=Qwen"),
+                    ('"hf-qwen-1"', ""),
+                )
+                self.assertEqual(
+                    state.get_feed_cache("https://huggingface.co/api/models?author=nvidia"),
+                    ("", ""),
+                )
+
+    def test_quiet_hours_utc_config_validation(self):
+        self.assertEqual(Settings().quiet_hours_utc, "")
+        with patch("config.load_dotenv"), patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(Settings.from_env(mode="run", dry_run=True).quiet_hours_utc, "")
+
+        for valid in ("09:00-17:30", "00:00-23:59", "22:00-06:00", "18:30-01:45"):
+            with self.subTest(valid=valid):
+                with (
+                    patch("config.load_dotenv"),
+                    patch.dict(os.environ, {"QUIET_HOURS_UTC": valid}, clear=True),
+                ):
+                    settings = Settings.from_env(mode="run", dry_run=True)
+                self.assertEqual(settings.quiet_hours_utc, valid)
+
+        for invalid in (
+            "24:00-06:00",
+            "22:60-06:00",
+            "22:00-24:00",
+            "22:00-06:60",
+            "9:00-17:00",
+            "22:00",
+            "22:00 to 06:00",
+            "ab:cd-ef:gh",
+            "-06:00",
+        ):
+            with self.subTest(invalid=invalid):
+                with (
+                    patch("config.load_dotenv"),
+                    patch.dict(os.environ, {"QUIET_HOURS_UTC": invalid}, clear=True),
+                ):
+                    with self.assertRaises(ConfigurationError):
+                        Settings.from_env(mode="run", dry_run=True)
 
 
 if __name__ == "__main__":

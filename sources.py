@@ -1,6 +1,7 @@
 """Read-only news, filings, posts, and earnings sources."""
 
 import calendar
+from collections import OrderedDict
 import json
 import logging
 import random
@@ -384,6 +385,13 @@ _gnews_lock = threading.Lock()
 _gnews_next = 0.0
 _session_lock = threading.Lock()
 _http_session: requests.Session | None = None
+_http_cache_lock = threading.Lock()
+RUNTIME_CACHE_MAX_ENTRIES = 256
+_CACHE_MISS = object()
+_runtime_cache_lock = threading.Lock()
+_decoded_url_cache: OrderedDict[str, str] = OrderedDict()
+_enriched_x_cache: OrderedDict[str, dict] = OrderedDict()
+_article_summary_cache: OrderedDict[str, str] = OrderedDict()
 ANTHROPIC_RELEASE_NOTES_PREFIX = re.compile(r"^claude\s+platform\s+release\s+notes\b", re.I)
 RELEASE_NOTE_DATE_ONLY = re.compile(
     r"^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
@@ -403,6 +411,102 @@ def _session() -> requests.Session:
                 session.mount("http://", adapter)
                 _http_session = session
     return _http_session
+
+
+def _cache_get(cache: OrderedDict, key: str):
+    with _runtime_cache_lock:
+        if key not in cache:
+            return _CACHE_MISS
+        cache.move_to_end(key)
+        value = cache[key]
+        return dict(value) if isinstance(value, dict) else value
+
+
+def _cache_set(cache: OrderedDict, key: str, value) -> None:
+    stored = dict(value) if isinstance(value, dict) else value
+    with _runtime_cache_lock:
+        cache[key] = stored
+        cache.move_to_end(key)
+        while len(cache) > RUNTIME_CACHE_MAX_ENTRIES:
+            cache.popitem(last=False)
+
+
+def clear_runtime_caches() -> None:
+    """Clear thread-safe per-process decode, X enrichment, and article summary caches."""
+    with _runtime_cache_lock:
+        _decoded_url_cache.clear()
+        _enriched_x_cache.clear()
+        _article_summary_cache.clear()
+
+
+def _read_http_cache(http_cache: object | None, cache_key: str) -> tuple[str, str]:
+    if http_cache is None:
+        return ("", "")
+    getter = getattr(http_cache, "get_feed_cache", None)
+    if not callable(getter):
+        return ("", "")
+    try:
+        with _http_cache_lock:
+            result = getter(cache_key)
+        if isinstance(result, tuple) and len(result) == 2:
+            return (str(result[0] or "").strip(), str(result[1] or "").strip())
+    except Exception as error:
+        LOG.debug("Feed HTTP cache read failed (%s).", type(error).__name__)
+    return ("", "")
+
+
+def _write_http_cache(
+    http_cache: object | None, cache_key: str, response: requests.Response, now: datetime,
+) -> None:
+    if http_cache is None:
+        return
+    setter = getattr(http_cache, "set_feed_cache", None)
+    if not callable(setter):
+        return
+    etag = str(response.headers.get("ETag") or "").strip()
+    last_modified = str(response.headers.get("Last-Modified") or "").strip()
+    if not etag and not last_modified:
+        return
+    try:
+        with _http_cache_lock:
+            setter(cache_key, etag, last_modified, now)
+    except Exception as error:
+        LOG.debug("Feed HTTP cache write failed (%s).", type(error).__name__)
+
+
+def _get_conditional(
+    url: str,
+    timeout: float,
+    *,
+    now: datetime,
+    http_cache: object | None = None,
+    cache_key: str | None = None,
+    headers: dict | None = None,
+    params: dict | None = None,
+    sec: bool = False,
+) -> requests.Response | None:
+    request_headers = dict(headers) if headers else {}
+    key = cache_key or url
+    if http_cache is not None:
+        etag, last_modified = _read_http_cache(http_cache, key)
+        if etag:
+            request_headers["If-None-Match"] = etag
+        if last_modified:
+            request_headers["If-Modified-Since"] = last_modified
+    kwargs: dict = {}
+    if request_headers:
+        kwargs["headers"] = request_headers
+    if params is not None:
+        kwargs["params"] = params
+    if sec:
+        kwargs["sec"] = True
+    response = _get(url, timeout, **kwargs)
+    if http_cache is not None:
+        if response.status_code == 304:
+            return None
+        if response.status_code == 200:
+            _write_http_cache(http_cache, key, response, now)
+    return response
 
 
 def _pace_sec() -> None:
@@ -564,16 +668,24 @@ def _rss_candidates(response: requests.Response, source: str, *, kind="news", en
     return items
 
 
-def fetch_official_rss(_now: datetime, *, name: str, url: str, entity: str,
-                       timeout: float, verified: bool = True) -> list[Candidate]:
-    response = _get(url, timeout)
+def fetch_official_rss(now: datetime, *, name: str, url: str, entity: str,
+                       timeout: float, verified: bool = True,
+                       http_cache: object | None = None) -> list[Candidate]:
+    response = _get_conditional(url, timeout, now=now, http_cache=http_cache)
+    if response is None:
+        return []
     return _rss_candidates(response, name, entity=entity, verified=verified)
 
 
 def fetch_official_macro(
     now: datetime, *, name: str, url: str, entity: str, timeout: float, max_age_minutes: int,
+    http_cache: object | None = None,
 ) -> list[Candidate]:
-    records = fetch_official_rss(now, name=name, url=url, entity=entity, timeout=timeout)
+    records = fetch_official_rss(
+        now, name=name, url=url, entity=entity, timeout=timeout, http_cache=http_cache,
+    )
+    if not records:
+        return []
 
     def load_text(release_url: str) -> str:
         parsed = urlsplit(release_url)
@@ -624,8 +736,11 @@ def fetch_gcp_status(
     url: str = GCP_STATUS_FEED[1],
     entity: str = GCP_STATUS_FEED[2],
     timeout: float = 10.0,
+    http_cache: object | None = None,
 ) -> list[Candidate]:
-    response = _get(url, min(timeout, 5))
+    response = _get_conditional(url, min(timeout, 5), now=now, http_cache=http_cache)
+    if response is None:
+        return []
     items = []
     for entry in _feeds_entries(response)[:25]:
         title = _plain(entry.get("title", ""))
@@ -782,6 +897,9 @@ def decode_google_news_url(url: str, timeout: float = 10.0) -> str:
         if not match:
             return url
         token = match.group(1)
+        cached = _cache_get(_decoded_url_cache, token)
+        if cached is not _CACHE_MISS:
+            return cached
         page = _get(
             f"https://news.google.com/rss/articles/{token}",
             timeout,
@@ -847,6 +965,7 @@ def decode_google_news_url(url: str, timeout: float = 10.0) -> str:
                     if isinstance(decoded, list) and len(decoded) >= 2 and isinstance(decoded[1], str):
                         candidate_url = decoded[1].strip()
                         if _http_url(candidate_url) and (urlsplit(candidate_url).hostname or "").lower() != "news.google.com":
+                            _cache_set(_decoded_url_cache, token, candidate_url)
                             return candidate_url
     except Exception:
         return url
@@ -1057,6 +1176,11 @@ def enrich_x_post(url: str, timeout: float = 10.0) -> dict | None:
     except Exception:
         return None
 
+    cache_key = f"{handle.lower()}:{post_id}"
+    cached = _cache_get(_enriched_x_cache, cache_key)
+    if cached is not _CACHE_MISS:
+        return cached
+
     # Primary: fxtwitter (returns full untruncated note_tweet text).
     try:
         payload = _get(f"https://api.fxtwitter.com/{handle}/status/{post_id}", timeout).json()
@@ -1077,7 +1201,7 @@ def enrich_x_post(url: str, timeout: float = 10.0) -> dict | None:
             article_obj = tweet.get("article") if isinstance(tweet.get("article"), dict) else {}
             article_preview = _clean_x_post_text(str(article_obj.get("preview_text") or ""))
             if text and screen_name:
-                return {
+                result = {
                     "handle": screen_name.lower(),
                     "author": author_name or screen_name,
                     "text": text,
@@ -1087,6 +1211,8 @@ def enrich_x_post(url: str, timeout: float = 10.0) -> dict | None:
                     "quote_text": quote_text,
                     "article_preview": article_preview,
                 }
+                _cache_set(_enriched_x_cache, cache_key, result)
+                return result
     except Exception:
         pass
 
@@ -1111,7 +1237,7 @@ def enrich_x_post(url: str, timeout: float = 10.0) -> dict | None:
         text = _clean_x_post_text(_plain(para.group(1)) if para else _plain(raw_html))
         if not text:
             return None
-        return {
+        result = {
             "handle": oembed_handle.lower(),
             "author": author_name or oembed_handle,
             "text": text,
@@ -1121,6 +1247,8 @@ def enrich_x_post(url: str, timeout: float = 10.0) -> dict | None:
             "quote_text": "",
             "article_preview": "",
         }
+        _cache_set(_enriched_x_cache, cache_key, result)
+        return result
     except Exception:
         return None
 
@@ -1515,6 +1643,9 @@ def fetch_article_summary(url: str, timeout: float = 4.0) -> str:
     """Fetch a clean multi-paragraph explanatory pool from an open article or GitHub issue HTML page."""
     if _is_article_summary_skipped_host(url):
         return ""
+    cached = _cache_get(_article_summary_cache, url)
+    if cached is not _CACHE_MISS:
+        return cached
     response = None
     try:
         response = _session().get(
@@ -1529,12 +1660,15 @@ def fetch_article_summary(url: str, timeout: float = 4.0) -> str:
             stream=True,
         )
         if not (200 <= response.status_code < 300):
+            _cache_set(_article_summary_cache, url, "")
             return ""
         if response.url and _is_article_summary_skipped_host(response.url):
+            _cache_set(_article_summary_cache, url, "")
             return ""
         content_type = str(response.headers.get("Content-Type") or "")
         media_type = content_type.split(";", 1)[0].strip().lower()
         if media_type and media_type not in {"text/html", "application/xhtml+xml"} and not media_type.startswith("text/"):
+            _cache_set(_article_summary_cache, url, "")
             return ""
         if getattr(response, "raw", None) is not None or getattr(response, "_content_consumed", False):
             chunks: list[bytes] = []
@@ -1553,6 +1687,7 @@ def fetch_article_summary(url: str, timeout: float = 4.0) -> str:
         else:
             raw_bytes = (response.content or b"")[:ARTICLE_SUMMARY_MAX_BYTES]
         if not raw_bytes:
+            _cache_set(_article_summary_cache, url, "")
             return ""
         encoding = response.encoding if "charset=" in content_type.lower() and response.encoding else "utf-8"
         html = raw_bytes.decode(encoding, errors="replace")
@@ -1571,7 +1706,9 @@ def fetch_article_summary(url: str, timeout: float = 4.0) -> str:
         parser.close()
         final_url = response.url if response is not None and response.url else url
         if _is_github_issue_url(url) or _is_github_issue_url(final_url):
-            return _extract_github_issue_summary(parser, html)
+            summary = _extract_github_issue_summary(parser, html)
+            _cache_set(_article_summary_cache, url, summary)
+            return summary
 
         segments: list[str] = []
         meta_lead = ""
@@ -1593,10 +1730,11 @@ def fetch_article_summary(url: str, timeout: float = 4.0) -> str:
                 para_count += 1
                 if para_count >= ARTICLE_SUMMARY_MAX_PARAGRAPHS:
                     break
-        return _merge_summary_pool(segments, max_chars=ARTICLE_SUMMARY_POOL_MAX_CHARS)
+        summary = _merge_summary_pool(segments, max_chars=ARTICLE_SUMMARY_POOL_MAX_CHARS)
+        _cache_set(_article_summary_cache, url, summary)
+        return summary
     except Exception:
         return ""
-    return ""
 
 
 def _gnews_get(timeout: float, params: dict) -> requests.Response:
@@ -1699,9 +1837,13 @@ def fetch_google_news_social(
     return items
 
 
-def fetch_sec_regulator(_now: datetime, *, name: str, url: str, timeout: float,
-                        user_agent: str) -> list[Candidate]:
-    response = _get(url, timeout, headers={"User-Agent": user_agent}, sec=True)
+def fetch_sec_regulator(now: datetime, *, name: str, url: str, timeout: float,
+                        user_agent: str, http_cache: object | None = None) -> list[Candidate]:
+    response = _get_conditional(
+        url, timeout, now=now, http_cache=http_cache, headers={"User-Agent": user_agent}, sec=True,
+    )
+    if response is None:
+        return []
     return _rss_candidates(response, name, kind="regulator", verified=True)
 
 
@@ -1801,14 +1943,21 @@ def fetch_sec_company(now: datetime, *, ticker: str, cik: int, timeout: float,
     return items
 
 
-def fetch_hugging_face(_now: datetime, *, org: str, entity: str, timeout: float) -> list[Candidate]:
-    response = _get(
-        "https://huggingface.co/api/models", timeout,
+def fetch_hugging_face(now: datetime, *, org: str, entity: str, timeout: float,
+                       http_cache: object | None = None) -> list[Candidate]:
+    response = _get_conditional(
+        "https://huggingface.co/api/models",
+        timeout,
+        now=now,
+        http_cache=http_cache,
+        cache_key=f"https://huggingface.co/api/models?author={quote(org)}",
         params={
             "author": org, "sort": "createdAt", "direction": -1, "limit": 20,
             "expand[]": ["createdAt", "disabled", "gated", "private", "tags", "pipeline_tag"],
         },
     )
+    if response is None:
+        return []
     models = response.json()
     if not isinstance(models, list):
         raise ValueError("Hugging Face did not return a model list")
@@ -1940,11 +2089,13 @@ def fetch_usage_announcements(
     return items
 
 
-def fetch_rss_bridge(_now: datetime, *, platform: str, account: str, url: str,
-                     timeout: float) -> list[Candidate]:
+def fetch_rss_bridge(now: datetime, *, platform: str, account: str, url: str,
+                     timeout: float, http_cache: object | None = None) -> list[Candidate]:
     if platform not in {"x", "truth"} or account not in SOCIAL_ACCOUNTS:
         raise ValueError("Invalid RSS bridge platform or account")
-    response = _get(url, timeout)
+    response = _get_conditional(url, timeout, now=now, http_cache=http_cache)
+    if response is None:
+        return []
     items = []
     entries = _feeds_entries(response)
     attributed = 0
@@ -2135,26 +2286,27 @@ def fetch_earnings_schedule(_now: datetime, *, path: Path) -> list[EarningsEvent
     return events
 
 
-def get_sources(settings: Settings) -> list[Source]:
+def get_sources(settings: Settings, *, http_cache: object | None = None) -> list[Source]:
     """Return independently callable adapters so slow and failed feeds are isolated."""
     timeout = settings.http_timeout
     enabled = frozenset(settings.enabled_entities)
     # Schedule fast non-Google-News adapters first so worker threads complete direct
     # RSS/API feeds concurrently while Google News queries pace cleanly afterwards.
     sources = [
-        (name, partial(fetch_official_rss, name=name, url=url, entity=entity, timeout=timeout))
+        (name, partial(fetch_official_rss, name=name, url=url, entity=entity, timeout=timeout, http_cache=http_cache))
         for name, url, entity in OFFICIAL_FEEDS
         if entity in enabled
     ]
     if enabled:
         sources.extend(
-            (name, partial(fetch_official_rss, name=publisher, url=url, entity="", timeout=timeout, verified=False))
+            (name, partial(fetch_official_rss, name=publisher, url=url, entity="", timeout=timeout, verified=False, http_cache=http_cache))
             for name, url, publisher in TIER1_DIRECT_FEEDS
         )
     sources.extend(
         (
             name, partial(fetch_official_macro, name=name, url=url, entity=entity,
-                          timeout=timeout, max_age_minutes=max(settings.news_max_age_minutes, MAJOR_NEWS_MAX_AGE_MINUTES)),
+                          timeout=timeout, max_age_minutes=max(settings.news_max_age_minutes, MAJOR_NEWS_MAX_AGE_MINUTES),
+                          http_cache=http_cache),
         )
         for name, url, entity in OFFICIAL_MACRO_FEEDS
         if entity in enabled
@@ -2173,6 +2325,7 @@ def get_sources(settings: Settings) -> list[Source]:
                 url=GCP_STATUS_FEED[1],
                 entity=GCP_STATUS_FEED[2],
                 timeout=timeout,
+                http_cache=http_cache,
             ),
         ))
     if "Alphabet / Google" in enabled:
@@ -2181,7 +2334,7 @@ def get_sources(settings: Settings) -> list[Source]:
             partial(fetch_gemini_changelog, url=GEMINI_CHANGELOG_URL, timeout=timeout),
         ))
     sources.extend(
-        (name, partial(fetch_official_rss, name=name, url=url, entity=entity, timeout=timeout, verified=False))
+        (name, partial(fetch_official_rss, name=name, url=url, entity=entity, timeout=timeout, verified=False, http_cache=http_cache))
         for name, url, entity in OFFICIAL_MIRROR_FEEDS
         if entity in enabled
     )
@@ -2202,7 +2355,7 @@ def get_sources(settings: Settings) -> list[Source]:
             partial(fetch_hacker_news, url=HACKER_NEWS_URL, timeout=timeout),
         ))
     sources.extend(
-        (f"Hugging Face: {org}", partial(fetch_hugging_face, org=org, entity=entity, timeout=timeout))
+        (f"Hugging Face: {org}", partial(fetch_hugging_face, org=org, entity=entity, timeout=timeout, http_cache=http_cache))
         for org, entity in HF_ORGS.items()
         if entity in enabled
     )
@@ -2220,7 +2373,7 @@ def get_sources(settings: Settings) -> list[Source]:
             if WATCHLIST[ticker] in enabled
         )
         sources.extend(
-            (name, partial(fetch_sec_regulator, name=name, url=url, **sec))
+            (name, partial(fetch_sec_regulator, name=name, url=url, http_cache=http_cache, **sec))
             for name, url in REGULATOR_FEEDS
         )
     if settings.finnhub_api_key:
@@ -2232,7 +2385,7 @@ def get_sources(settings: Settings) -> list[Source]:
         account = bridge["account"].lstrip("@").lower()
         sources.append((
             f"RSS bridge {index}: {platform} @{account}",
-            partial(fetch_rss_bridge, platform=platform, account=account, url=bridge["url"], timeout=timeout),
+            partial(fetch_rss_bridge, platform=platform, account=account, url=bridge["url"], timeout=timeout, http_cache=http_cache),
         ))
     if settings.x_bearer_token and settings.x_accounts:
         sources.append((
