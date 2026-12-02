@@ -57,6 +57,12 @@ COMMENTATOR_MACRO_ENTITIES = frozenset({
 })
 MAX_ALERTS_PER_COMMENTATOR_RUN = 1
 MAX_ALERTS_PER_COMPANY_RUN = 2
+MAX_NEWS_PER_POLL = 3
+MAX_NEWS_PER_DAY = 8
+MAX_GENERAL_NEWS_PER_DAY = 4
+MATERIAL_NEWS_CATEGORIES = frozenset({
+    "AI ACCESS", "AI PRICING", "DEAL / M&A", "EARNINGS", "FUNDING", "MAJOR NEWS", "SUPPLY CHAIN",
+})
 
 TIER1_PUBLISHERS = frozenset({
     "reuters",
@@ -298,6 +304,7 @@ _ENTITY_EXTRA_TOKENS: dict[str, frozenset[str]] = {
 MAX_ENRICH_DECODES_PER_RUN = 15
 MAX_SOCIAL_DECODES_PER_RUN = 10
 MAX_MATCHED_DECODES_PER_RUN = 10
+MAX_FINAL_LINK_DECODES_PER_RUN = 4
 MAX_ARTICLE_SUMMARY_FETCHES_PER_RUN = 8
 MAX_ENTITY_GLOSS_FETCHES_PER_RUN = 3
 ARTICLE_SUMMARY_MIN_CHARS = 320
@@ -984,14 +991,21 @@ def _valid_link(url: str) -> bool:
         return False
 
 
-def _alert_priority_key(alert: Alert) -> tuple[int, int, int]:
+def _alert_priority_key(alert: Alert) -> tuple[int, int, int, bool]:
     urgency_rank = 0 if alert.urgency.upper() == "CRITICAL" else 1
     if alert.category in {"AI POLICY", "FED RATE", "US INFLATION"} and urgency_rank == 0:
         entity_rank = 0
     else:
         entity_rank = 2 if alert.entity in COMMENTATOR_MACRO_ENTITIES else 1
-    category_rank = 0 if alert.category in {"EARNINGS REMINDER", "AI ACCESS", "AI OUTAGE"} else 1
-    return (urgency_rank, entity_rank, category_rank)
+    if alert.category in {"EARNINGS REMINDER", "AI ACCESS", "AI OUTAGE"}:
+        category_rank = 0
+    elif _is_material_news(alert):
+        category_rank = 1
+    elif alert.category in {"AI LEAK", "AI RESEARCH"}:
+        category_rank = 3
+    else:
+        category_rank = 2
+    return (urgency_rank, entity_rank, category_rank, _is_google_news_article_url(alert.url))
 
 
 def _entity_run_cap(entity: str) -> int:
@@ -1000,25 +1014,36 @@ def _entity_run_cap(entity: str) -> int:
     return MAX_ALERTS_PER_COMPANY_RUN
 
 
+def _is_material_news(alert: Alert) -> bool:
+    return alert.category in MATERIAL_NEWS_CATEGORIES or (
+        alert.category in {"AI RELEASE", "PRODUCT / CHIP"} and any(key.startswith("story:") for key in alert.keys)
+    )
+
+
+def _daily_news_limit(alert: Alert) -> int | None:
+    if alert.urgency.upper() == "CRITICAL" or alert.category in {"EARNINGS REMINDER", "TEST"}:
+        return None
+    return MAX_NEWS_PER_DAY if _is_material_news(alert) else min(MAX_GENERAL_NEWS_PER_DAY, MAX_NEWS_PER_DAY)
+
+
 def _fuse_sibling_summaries(alerts: list[Alert]) -> list[Alert]:
-    """Fuse all non-redundant sibling outlet summaries onto each winning alert so synthesis & LLM see every fact."""
+    """Give earlier reports the other coverage's context and exact deduplication keys."""
     if len(alerts) < 2:
         return list(alerts)
     fused = list(alerts)
     orig_summaries = [_clean_detail_text(getattr(alert, "summary", "") or "") for alert in fused]
-    event_sets = [
-        frozenset(key for key in alert.keys if key.startswith("event:"))
-        for alert in fused
-    ]
+    key_sets = [frozenset(alert.keys) for alert in fused]
     token_sets = [
         _story_tokens(alert.entity, alert.title) if _uses_story_dedup(alert) else frozenset()
         for alert in fused
     ]
     for idx, winner in enumerate(fused):
         winner_summary = orig_summaries[idx]
-        winner_events = event_sets[idx]
+        winner_keys = key_sets[idx]
         winner_tokens = token_sets[idx]
         winner_has_detail = bool(winner_summary and _select_best_detail(winner.title, winner_summary))
+        aliases = list(winner.keys)
+        canonical_url = winner.url
 
         factual_siblings: list[str] = []
         extra_siblings: list[str] = []
@@ -1026,15 +1051,14 @@ def _fuse_sibling_summaries(alerts: list[Alert]) -> list[Alert]:
 
         for sib_idx in range(idx + 1, len(fused)):
             sibling = fused[sib_idx]
-            if sibling.entity != winner.entity:
-                continue
-            sib_events = event_sets[sib_idx]
-            same_event = bool(winner_events and sib_events and not winner_events.isdisjoint(sib_events))
-            same_story = False
-            if not same_event and winner_tokens and token_sets[sib_idx]:
-                same_story = tokens_similar(winner_tokens, token_sets[sib_idx])
+            same_event = not winner_keys.isdisjoint(key_sets[sib_idx])
+            same_story = sibling.entity == winner.entity and tokens_similar(winner_tokens, token_sets[sib_idx])
             if not (same_event or same_story):
                 continue
+            if same_event:
+                aliases.extend(sibling.keys)
+                if _is_google_news_article_url(canonical_url) and not _is_google_news_article_url(sibling.url):
+                    canonical_url = sibling.url
             sib_summary = orig_summaries[sib_idx]
             if len(sib_summary) >= 35:
                 sib_has_detail = bool(_select_best_detail(winner.title, sib_summary))
@@ -1068,7 +1092,10 @@ def _fuse_sibling_summaries(alerts: list[Alert]) -> list[Alert]:
                 seen_chunks.append(sib_title)
                 factual_siblings.append(sib_title)
 
+        merged_keys = tuple(dict.fromkeys(aliases))
         if not factual_siblings and not extra_siblings:
+            if merged_keys != winner.keys or canonical_url != winner.url:
+                fused[idx] = replace(winner, keys=merged_keys, url=canonical_url)
             continue
 
         # Order concrete factual sibling summaries ahead of PR-fluff winner summaries while keeping full context.
@@ -1092,8 +1119,7 @@ def _fuse_sibling_summaries(alerts: list[Alert]) -> list[Alert]:
             combined_parts.append(part)
             total_len += addition
         merged = "\n".join(combined_parts)
-        if merged and merged != getattr(winner, "summary", ""):
-            fused[idx] = replace(winner, summary=merged)
+        fused[idx] = replace(winner, summary=merged, keys=merged_keys, url=canonical_url)
     return fused
 
 
@@ -1102,6 +1128,8 @@ class DeliveryCounts:
     duplicate: int = 0
     channel_filtered: int = 0
     capped: int = 0
+    daily_capped: int = 0
+    unresolved_link: int = 0
     unavailable: int = 0
     deferred: int = 0
     importance_filtered: int = 0
@@ -1250,6 +1278,19 @@ def _enrich_winner_alert(
     return current
 
 
+def _resolve_delivery_link(alert: Alert, timeout: float, budget: list[int]) -> Alert | None:
+    if not _is_google_news_article_url(alert.url):
+        return alert
+    if budget[0] >= MAX_FINAL_LINK_DECODES_PER_RUN:
+        return None
+    budget[0] += 1
+    url = _decode_google_news_url(alert.url, timeout=min(timeout, 3.0))
+    if _is_google_news_article_url(url):
+        return None
+    key = f"url:{_digest(_clean_url(url))}"
+    return replace(alert, url=url, keys=tuple(dict.fromkeys((*alert.keys, key))))
+
+
 def deliver(
     alerts: list[Alert], settings: Settings, notifier: Notifier, now: datetime, dry_run: bool,
     *, counts: DeliveryCounts | None = None, with_llm: bool = False,
@@ -1261,6 +1302,7 @@ def deliver(
     skip_host_check = getattr(_sources, "_is_article_summary_skipped_host", None)
     fetch_budget = [0]
     gloss_budget = [0]
+    link_budget = [0]
 
     if dry_run:
         importance = (
@@ -1271,6 +1313,7 @@ def deliver(
         local_keys = set()
         local_stories: dict[str, list[frozenset[str]]] = {}
         entity_counts: dict[str, int] = {}
+        news_count = 0
         for alert in prioritized:
             if not notifier.channels(alert):
                 counts.channel_filtered += 1
@@ -1283,6 +1326,17 @@ def deliver(
                 continue
             tokens = _story_tokens(alert.entity, alert.title) if _uses_story_dedup(alert) else frozenset()
             if tokens and any(tokens_similar(tokens, prior) for prior in local_stories.get(alert.entity, ())):
+                counts.duplicate += 1
+                continue
+            limited = _daily_news_limit(alert) is not None
+            if limited and news_count >= MAX_NEWS_PER_POLL:
+                counts.capped += 1
+                continue
+            alert = _resolve_delivery_link(alert, timeout, link_budget)
+            if alert is None:
+                counts.unresolved_link += 1
+                continue
+            if not local_keys.isdisjoint(alert.keys):
                 counts.duplicate += 1
                 continue
             alert = _enrich_winner_alert(
@@ -1302,6 +1356,7 @@ def deliver(
             if len(tokens) >= SIMILAR_MIN_SHARED:
                 local_stories.setdefault(alert.entity, []).append(tokens)
             entity_counts[alert.entity] = entity_counts.get(alert.entity, 0) + 1
+            news_count += int(limited)
         return 0, 0
 
     importance = (
@@ -1314,6 +1369,7 @@ def deliver(
     # during the same run. The next run may retry clearly rejected attempts.
     unavailable = set()
     entity_counts: dict[str, int] = {}
+    news_counts: dict[str, int] = {}
     sent_stories: dict[tuple[str, str], list[frozenset[str]]] = {}
     with AlertState(settings.state_path) as state:
         for alert in prioritized:
@@ -1342,8 +1398,27 @@ def deliver(
             if not channels:
                 counts.duplicate += 1
                 continue
+            daily_limit = _daily_news_limit(alert)
+            if daily_limit is not None:
+                channels = tuple(channel for channel in channels if news_counts.get(channel, 0) < MAX_NEWS_PER_POLL)
+                if not channels:
+                    counts.capped += 1
+                    continue
+                channels = tuple(channel for channel in channels if not state.news_limit_reached(channel, now, daily_limit))
+                if not channels:
+                    counts.daily_capped += 1
+                    continue
+            linked_alert = _resolve_delivery_link(alert, timeout, link_budget)
+            if linked_alert is None:
+                counts.unresolved_link += 1
+                continue
+            if linked_alert is not alert:
+                channels = tuple(channel for channel in channels if not state.seen(channel, linked_alert.keys, now))
+                if not channels:
+                    counts.duplicate += 1
+                    continue
             alert = _enrich_winner_alert(
-                alert,
+                linked_alert,
                 timeout=timeout,
                 fetch_budget=fetch_budget,
                 gloss_budget=gloss_budget,
@@ -1355,9 +1430,11 @@ def deliver(
                 continue
             alert_accepted = False
             for channel in channels:
-                claim = state.claim(channel, alert.keys, now)
+                claim = state.claim(channel, alert.keys, now, daily_news_limit=daily_limit)
                 if not claim:
                     continue
+                if daily_limit is not None:
+                    news_counts[channel] = news_counts.get(channel, 0) + 1
                 try:
                     notifier.send(channel, alert)
                 except DeliveryError as error:
@@ -1365,6 +1442,8 @@ def deliver(
                         state.complete(claim, uncertain=True)
                     else:
                         state.release(claim)
+                        if daily_limit is not None:
+                            news_counts[channel] -= 1
                     if not error.per_alert:
                         unavailable.add(channel)
                     if isinstance(error, DeliveryDeferred):
@@ -1400,6 +1479,8 @@ def _write_poll_summary(
         f"- Duplicate alerts: {counts.duplicate}\n"
         f"- Below destination threshold or channel disabled: {counts.channel_filtered}\n"
         f"- Deferred by per-run caps: {counts.capped}\n"
+        f"- Deferred by rolling daily news cap: {counts.daily_capped}\n"
+        f"- Skipped because no direct source link resolved: {counts.unresolved_link}\n"
         f"- Deferred by destination limits: {counts.deferred}\n"
         f"- Skipped after destination failure: {counts.unavailable}\n"
         f"- Filtered by optional relevance judge: {counts.importance_filtered}\n"

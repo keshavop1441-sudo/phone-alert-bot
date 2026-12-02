@@ -231,7 +231,8 @@ _NTFY_FLUFF_RE = re.compile(
     r"\bmore\s+(?:details|updates|info)\s+(?:coming\s+)?soon\b|"
     r"\bwe['’]?ll\s+share\s+more\s+soon\b|"
     r"\bdid(?:n['’]?t|\s+not)\s+expect\s+(?:so\s+many|this\s+many|this\s+to)\b|"
-    r"\bdesigned\s+to\s+transform\s+how\s+teams\b"
+    r"\bdesigned\s+to\s+transform\s+how\s+teams\b|"
+    r"\benhance\b.{0,80}\bcompliance programs\b.{0,90}\benabling deep integration\b"
     r")",
     re.I,
 )
@@ -240,6 +241,7 @@ _DETAIL_COPYPASTE_REJECT_RE = re.compile(
     r"^\s*\(Re(?:\s+[^:()]{1,40})?:\s*|"
     r"^\s*(?:for\s+example|for\s+instance|as\s+an\s+example),?\b|"
     r"^\s*according\s+to\s+|"
+    r"\((?:globe newswire|business wire|pr newswire)\)|"
     r"^\s*(?:this|that|it)\s+(?:is\s+despite|was\s+despite|comes|follows|marks)\b|"
     r"\braises\s+broader\s+questions\b|"
     r"\bshows\s+europe['’]?s\s+dependence\b|"
@@ -435,6 +437,7 @@ _WELL_KNOWN_ENTITIES = frozenset({
 _BUILTIN_ORG_GLOSSES: dict[str, str] = {
     "metr": "an independent AI safety evaluator",
     "gigabyte": "a Taiwanese server maker",
+    "aws quick": "Amazon's AI productivity suite",
 }
 _GLOSS_VERB_PREFIX_RE = re.compile(
     r"^(?:builds?|develops?|makes?|creates?|provides?|offers?|runs?|operates?|"
@@ -1061,6 +1064,11 @@ def _target_already_explained(headline: str, summary: str, target: str) -> bool:
     if re.search(rf"\b{escaped}\s*\([^)]{{6,}}\)", headline, re.I):
         return True
     if re.search(rf"\b{escaped}\s*,\s*(?:a|an|the|which)\s+", headline, re.I):
+        return True
+    if re.search(
+        rf"\b{escaped}\s+(?:(?:productivity|office|workplace)\s+){{1,2}}(?:software|suite|apps?)\b",
+        headline, re.I,
+    ):
         return True
     if target.casefold() in _BUILTIN_ORG_GLOSSES:
         return True

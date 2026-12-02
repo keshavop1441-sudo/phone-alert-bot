@@ -19,6 +19,83 @@ def candidate(title, *, url="https://example.org/news/1", kind="news", source="R
 
 
 class RuleTests(unittest.TestCase):
+    def test_forecasts_retail_discounts_and_promotional_updates_do_not_push(self):
+        for title, fields in (
+            ("Wall St brokerages expect Fed to raise rates in 2027 as inflation persists", {}),
+            ("AceMagic's Panther Lake mini PC gets $260 discount on Amazon", {"source": "Tom's Hardware"}),
+            ("Get the latest updates on how Amazon supports small businesses, creates jobs and develops educational programs near AWS data centers", {"entity": "Amazon", "verified": True}),
+            ("We're now live! Watch NVIDIA leaders live from GTC", {"kind": "social", "account": "@nvidiaai", "verified": True}),
+            ("OpenAI struggles to close $20 billion funding round as investors balk at its valuation", {"source": "The Decoder"}),
+            ("OpenAI struggles to close $20 billion fundraise as investor doubts grow, FT reports", {}),
+            ("Amazon boasts about having an insane 1T base model that beats Kimi-K3 but then don't release it", {"kind": "social", "account": "@testingcatalog", "verified": True}),
+        ):
+            with self.subTest(title=title):
+                self.assertIsNone(classify(candidate(title, **fields)))
+
+    def test_multi_company_tracker_recap_cannot_misattribute_quota_news(self):
+        fields = dict(kind="social", source="X: AI Leak & Release Trackers", account="@testingcatalog", verified=True)
+        quota = (
+            "Antigravity reset Gemini quota again and is removing Gemini 3.8 Flash "
+            "and Gemini 4 Argon from the selector."
+        )
+        for recap in (
+            f"AI updates today\n- Anthropic releases the Claude Watch app.\n- {quota}\n- OpenAI announces a model.",
+            f"Anthropic releases the Claude Watch app. {quota} OpenAI announces a model.",
+        ):
+            self.assertIsNone(classify(candidate(recap, **fields)))
+        alert = classify(candidate(quota, **fields))
+        self.assertEqual((alert.entity, alert.category), ("Alphabet / Google", "AI ACCESS"))
+
+    def test_orbital_hardware_rewrites_share_an_identity_but_ground_launch_does_not(self):
+        headlines = (
+            "NVIDIA Launches Vera Rubin NVL72 Space Computing Platform in Partnership With SpaceX",
+            "Nvidia develops GPU system for space that will launch next year with SpaceX",
+            "Nvidia unveils Kyber Galaxy to put 72 Rubin GPUs on solar-powered SpaceX satellites",
+            "NVIDIA and AWS Bring Vera Rubin to General Availability on Amazon EC2",
+        )
+        alerts = [
+            classify(candidate(title, url=f"https://example.org/{i}", entity="Nvidia", verified=True))
+            for i, title in enumerate(headlines)
+        ]
+        for alert in alerts:
+            self.assertIsNotNone(alert)
+        for alert in alerts[:3]:
+            self.assertIn("story:rubin-orbital-computing", alert.keys)
+        self.assertNotIn("story:rubin-orbital-computing", alerts[3].keys)
+
+    def test_partners_share_an_expansion_story_across_entities(self):
+        openai = classify(candidate(
+            "OpenAI and AWS expand partnership at re:Invent",
+            source="OpenAI News", verified=True, url="https://openai.example/aws",
+        ))
+        aws = classify(candidate(
+            "Amazon's AWS expands its partnership with OpenAI", url="https://reuters.example/partnership",
+        ))
+        self.assertNotEqual(openai.entity, aws.entity)
+        self.assertEqual(
+            {key for key in openai.keys if key.startswith("story:")},
+            {key for key in aws.keys if key.startswith("story:")},
+        )
+        self.assertTrue(any(key.startswith("story:partnership-expansion:") for key in openai.keys))
+
+    def test_corporate_compliance_rewrites_leave_the_subpoena_distinct(self):
+        press_release = classify(candidate(
+            "NVIDIA Announces Expanded National Security and Export Controls Compliance Programs",
+            source="Nvidia Press Releases", entity="Nvidia", verified=True, url="https://nvidia.example/compliance",
+        ))
+        rewrite = classify(candidate(
+            "Nvidia cracks down on Chinese chip smuggling with new GPU tracking mandate",
+            source="The Register", url="https://register.example/tracking",
+        ))
+        subpoena = classify(candidate(
+            "DOJ Sent Nvidia Subpoenas for Help in Chip Smuggling Probes",
+            source="Bloomberg", url="https://bloomberg.example/subpoena",
+        ))
+        self.assertIn("story:nvidia-export-compliance", press_release.keys)
+        self.assertIn("story:nvidia-export-compliance", rewrite.keys)
+        self.assertTrue(set(press_release.keys).isdisjoint(subpoena.keys))
+        self.assertTrue(set(rewrite.keys).isdisjoint(subpoena.keys))
+
     def test_one_liner_drops_technical_and_editorial_asides(self):
         self.assertIsNone(
             classify(candidate("NVIDIA Beats Earnings Expectations as Stock Tests 2022 Oversold Levels"))

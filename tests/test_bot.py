@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from bot import (
+    DeliveryCounts,
     _candidate_alerts,
     _clean_detail_text,
     _fuse_sibling_summaries,
@@ -425,9 +426,126 @@ class BotTests(unittest.TestCase):
         delivered, errors = deliver(
             [cramer, nvda_1, nvda_2, nvda_3, msft], self.settings, self.notifier, NOW, False
         )
-        self.assertEqual((delivered, errors), (4, 0))
+        self.assertEqual((delivered, errors), (3, 0))
         sent = [call.args[1] for call in self.notifier.send.call_args_list]
-        self.assertEqual(sent, [nvda_1, nvda_2, msft, cramer])
+        self.assertEqual(sent, [nvda_2, nvda_1, msft])
+
+    def test_rolling_news_limit_survives_polls_and_leaves_critical_and_reminders_eligible(self):
+        news = [
+            replace(ALERT, entity=f"Company {index}", category="MAJOR NEWS", keys=(f"url:news:{index}",))
+            for index in range(10)
+        ]
+        self.notifier.channels.return_value = ("ntfy",)
+        self.assertEqual(deliver(news[:3], self.settings, self.notifier, NOW, False), (3, 0))
+        self.assertEqual(
+            deliver(news[3:6], self.settings, self.notifier, NOW + timedelta(hours=1), False), (3, 0)
+        )
+        critical = replace(ALERT, urgency="CRITICAL", keys=("url:breaking",))
+        reminder = replace(ALERT, category="EARNINGS REMINDER", keys=("reminder:nvda",))
+        counts = DeliveryCounts()
+        self.assertEqual(
+            deliver([*news[6:], critical, reminder], self.settings, self.notifier,
+                    NOW + timedelta(hours=2), False, counts=counts),
+            (4, 0),
+        )
+        self.assertEqual(counts.daily_capped, 2)
+        self.assertEqual(
+            [call.args[1] for call in self.notifier.send.call_args_list[-4:]],
+            [critical, reminder, *news[6:8]],
+        )
+        self.assertEqual(
+            deliver(news[8:], self.settings, self.notifier, NOW + timedelta(hours=24), False), (2, 0)
+        )
+
+    def test_general_news_does_not_fill_the_day_before_a_material_launch(self):
+        general = [replace(ALERT, entity=f"Company {i}", keys=(f"url:general:{i}",)) for i in range(6)]
+        self.notifier.channels.return_value = ("ntfy",)
+        self.assertEqual(deliver(general[:3], self.settings, self.notifier, NOW, False), (3, 0))
+        self.assertEqual(
+            deliver(general[3:], self.settings, self.notifier, NOW + timedelta(hours=1), False), (1, 0)
+        )
+        launch = replace(ALERT, category="AI RELEASE", keys=("url:model-new", "story:model-new"))
+        self.assertEqual(
+            deliver([general[-1], launch], self.settings, self.notifier, NOW + timedelta(hours=2), False), (1, 0)
+        )
+        self.notifier.send.assert_called_with("ntfy", launch)
+
+    def test_news_limit_reserves_a_slot_atomically_and_releases_rejected_attempts(self):
+        first, second = ("url:one",), ("url:two",)
+        with AlertState(self.path) as writer, AlertState(self.path) as reader:
+            claim = writer.claim("ntfy", first, NOW, daily_news_limit=1)
+            self.assertIsNotNone(claim)
+            self.assertIsNone(reader.claim("ntfy", second, NOW, daily_news_limit=1))
+            self.assertIsNotNone(reader.claim("telegram", second, NOW, daily_news_limit=1))
+            writer.release(claim)
+            claim = reader.claim("ntfy", second, NOW, daily_news_limit=1)
+            self.assertIsNotNone(claim)
+            reader.complete(claim, uncertain=True)
+            self.assertTrue(writer.news_limit_reached("ntfy", NOW, 1))
+
+    def test_one_story_across_source_category_changes_and_cache_restart(self):
+        first = Candidate(
+            "Amazon releases its first open-weight model, Ergo, to protect enterprise data",
+            "https://techcrunch.example/ergo-launch", "TechCrunch", "news", NOW,
+        )
+        recap = Candidate(
+            "Amazon's Ergo open-weight model outperforms rivals on coding benchmarks",
+            "https://the-decoder.example/ergo-comparison", "The Decoder", "news", NOW,
+        )
+        other = Candidate(
+            "Amazon unveils Trainium3SR AI accelerator for inference",
+            "https://aws.example/trainium", "AWS News", "news", NOW, entity="Amazon", verified=True,
+        )
+        self.notifier.channels.return_value = ("ntfy",)
+        first_alert, recap_alert = _candidate_alerts([first, recap], self.settings, NOW)
+        self.assertEqual({first_alert.category, recap_alert.category}, {"AI RELEASE", "AI RESEARCH"})
+        self.assertEqual(
+            deliver([first_alert], self.settings, self.notifier, NOW, False), (1, 0)
+        )
+        counts = DeliveryCounts()
+        next_poll = NOW + timedelta(hours=40)
+        variants = _candidate_alerts(
+            [replace(recap, published_at=next_poll), replace(other, published_at=next_poll)], self.settings, next_poll,
+        )
+        self.assertEqual(
+            deliver(_fuse_sibling_summaries(variants), self.settings, self.notifier, next_poll, False, counts=counts),
+            (1, 0),
+        )
+        self.assertEqual(counts.duplicate, 1)
+        self.assertEqual(self.notifier.send.call_args.args[1].url, other.url)
+
+    def test_exact_sibling_with_direct_link_preserves_keys_across_entities(self):
+        first = replace(
+            ALERT, url="https://news.google.com/rss/articles/CBMiWrapper",
+            entity="OpenAI", title="OpenAI and AWS expand their cloud partnership",
+            keys=("url:wrapper", "story:partnership-expansion"),
+        )
+        sibling = replace(
+            first, entity="Amazon", url="https://aws.example/openai",
+            keys=("url:direct", "story:partnership-expansion"),
+        )
+        first, sibling = _fuse_sibling_summaries([first, sibling])
+        self.assertEqual(first.url, sibling.url)
+        self.assertIn("url:direct", first.keys)
+        self.notifier.channels.return_value = ("ntfy",)
+        self.assertEqual(deliver([first, sibling], self.settings, self.notifier, NOW, False), (1, 0))
+        self.assertEqual(
+            deliver([replace(sibling, keys=("url:direct",))], self.settings, self.notifier,
+                    NOW + timedelta(days=4), False),
+            (0, 0),
+        )
+
+    def test_unresolved_news_url_is_held_until_it_can_point_to_the_source(self):
+        wrapped = replace(ALERT, url="https://news.google.com/rss/articles/CBMiUnresolved")
+        self.notifier.channels.return_value = ("ntfy",)
+        counts = DeliveryCounts()
+        with patch("bot._decode_google_news_url", return_value=wrapped.url):
+            self.assertEqual(deliver([wrapped], self.settings, self.notifier, NOW, False, counts=counts), (0, 0))
+        self.notifier.send.assert_not_called()
+        self.assertEqual(counts.unresolved_link, 1)
+        with patch("bot._decode_google_news_url", return_value=ALERT.url):
+            self.assertEqual(deliver([wrapped], self.settings, self.notifier, NOW, False), (1, 0))
+        self.assertEqual(self.notifier.send.call_args.args[1].url, ALERT.url)
 
     def test_per_alert_delivery_error_does_not_disable_channel(self):
         second = Alert("Nvidia appoints CEO", "https://example.com/nvidia/new-ceo", "Nvidia",
@@ -1399,10 +1517,15 @@ class BotTests(unittest.TestCase):
             for i, ent in enumerate(distinct_entities)
         ]
         self.notifier.send.reset_mock()
-        with patch(
-            "bot._sources.fetch_article_summary",
-            side_effect=lambda url, timeout=4.0: f"Detailed benchmark breakdown for {url.rsplit('/', 1)[-1]} showing 3x throughput gains.",
-        ) as mock_fetch:
+        with (
+            patch("bot.MAX_NEWS_PER_POLL", 10),
+            patch("bot.MAX_NEWS_PER_DAY", 20),
+            patch("bot.MAX_GENERAL_NEWS_PER_DAY", 20),
+            patch(
+                "bot._sources.fetch_article_summary",
+                side_effect=lambda url, timeout=4.0: f"Detailed benchmark breakdown for {url.rsplit('/', 1)[-1]} showing 3x throughput gains.",
+            ) as mock_fetch,
+        ):
             delivered, errors = deliver(ten_winners, self.settings, self.notifier, NOW + timedelta(minutes=5), False)
         self.assertEqual((delivered, errors), (10, 0))
         self.assertEqual(mock_fetch.call_count, 8)
@@ -1613,6 +1736,7 @@ class BotTests(unittest.TestCase):
             patch("bot._sources.decode_google_news_url", side_effect=lambda url, timeout=10.0: decoded_map.get(url, url), create=True),
             patch("bot._sources.enrich_x_post", side_effect=lambda url, timeout=10.0: enriched_map.get(url), create=True),
             patch("bot._sources.fetch_article_summary", return_value=gh_prose),
+            patch("bot.MAX_NEWS_PER_POLL", 4),
         ):
             alerts = _candidate_alerts(candidates, self.settings, NOW)
             deliver(alerts, self.settings, self.notifier, NOW, False)

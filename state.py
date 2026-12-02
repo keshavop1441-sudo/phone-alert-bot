@@ -12,6 +12,8 @@ WHATSAPP_DAILY_LIMIT = 20
 WHATSAPP_MIN_INTERVAL_SECONDS = 60
 WHATSAPP_DAILY_WINDOW_SECONDS = 24 * 60 * 60
 RECENT_STORY_TTL_HOURS = 36
+IDENTIFIED_STORY_TTL_HOURS = 72
+NEWS_LIMIT_WINDOW_HOURS = 24
 FEED_CACHE_TTL_DAYS = 7
 SIMILAR_MIN_SHARED = 3
 SIMILAR_JACCARD_THRESHOLD = 0.45
@@ -88,13 +90,21 @@ class AlertState:
             (channel, *hashes, int(now.timestamp())),
         ).fetchone() is not None
 
-    def claim(self, channel: str, keys: tuple[str, ...], now: datetime) -> str | None:
+    def claim(
+        self, channel: str, keys: tuple[str, ...], now: datetime, *, daily_news_limit: int | None = None,
+    ) -> str | None:
         claim_id = uuid4().hex
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             self.db.execute("DELETE FROM deliveries WHERE expires_at <= ?", (int(now.timestamp()),))
             if self.seen(channel, keys, now):
                 return None
+            if daily_news_limit is not None:
+                if self.news_limit_reached(channel, now, daily_news_limit):
+                    return None
+                self.db.execute("DELETE FROM news_claims WHERE expires_at <= ?", (int(now.timestamp()),))
+                expires_at = int((now + timedelta(hours=NEWS_LIMIT_WINDOW_HOURS)).timestamp())
+                self.db.execute("INSERT INTO news_claims VALUES (?, ?, ?)", (claim_id, channel, expires_at))
             self.db.executemany(
                 "INSERT INTO deliveries VALUES (?, ?, ?, 'claimed', ?)",
                 ((channel, _hash(key), claim_id, _expiry(key, now)) for key in dict.fromkeys(keys)),
@@ -111,6 +121,25 @@ class AlertState:
     def release(self, claim_id: str) -> None:
         with self.db:
             self.db.execute("DELETE FROM deliveries WHERE claim_id = ?", (claim_id,))
+            self._news_claims_table()
+            self.db.execute("DELETE FROM news_claims WHERE claim_id = ?", (claim_id,))
+
+    def _news_claims_table(self) -> None:
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS news_claims (
+                claim_id TEXT PRIMARY KEY,
+                channel TEXT NOT NULL,
+                expires_at INTEGER NOT NULL
+            )"""
+        )
+
+    def news_limit_reached(self, channel: str, now: datetime, limit: int) -> bool:
+        self._news_claims_table()
+        (used,) = self.db.execute(
+            "SELECT COUNT(*) FROM news_claims WHERE channel = ? AND expires_at > ?",
+            (channel, int(now.timestamp())),
+        ).fetchone()
+        return used >= limit
 
     def reserve_whatsapp_attempt(self, sender_id: str, now: float) -> str:
         attempt = uuid4().hex
@@ -371,6 +400,10 @@ def _hash(key: str) -> str:
 
 
 def _expiry(key: str, now: datetime) -> int:
+    if key.startswith("story:"):
+        return int((now + timedelta(hours=IDENTIFIED_STORY_TTL_HOURS)).timestamp())
+    if key.startswith("recap:"):
+        return int((now + timedelta(hours=NEWS_LIMIT_WINDOW_HOURS)).timestamp())
     if key.startswith(("event:", "title:")):
-        return int((now + timedelta(hours=36)).timestamp())
+        return int((now + timedelta(hours=RECENT_STORY_TTL_HOURS)).timestamp())
     return (2 ** 63) - 1

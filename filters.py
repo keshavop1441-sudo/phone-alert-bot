@@ -101,6 +101,14 @@ NON_NEWS_TEASER = re.compile(
     r")\b",
     re.I,
 )
+NON_NEWS_HEADLINE = re.compile(
+    r"^(?:get the latest updates on\b|relax,\s+|"
+    r"we(?:['’]re| are) now live[!.]?\s+(?:watch|join)\b|"
+    r"\w+ was (?:a|another) (?:big|busy|packed) (?:week|month) for\b)|"
+    r"\b(?:gets?|take|save)\s+\$[\d,.]+\s+(?:discount|off)\b.{0,45}\b(?:on|at) Amazon\b|"
+    r"\bbut (?:then )?(?:do|does|did)(?:n['’]t| not) release it\b",
+    re.I,
+)
 COMING_SOON_TEASER = re.compile(r"\bcoming\s+soon\b", re.I)
 CONCRETE_RELEASE_OR_DATE = re.compile(
     r"\b(?:"
@@ -548,6 +556,12 @@ FUNDING = re.compile(
     rf"\b(?:valued at|valuation (?:hits?|reaches?|tops?|jumps? to|rises? to|soars? to|of))\b.{{0,35}}"
     rf"{_MONEY_BILLION}|"
     r"\b(?:share\s+(?:sale|sales|placement)|convertible\s+bonds?)\b",
+    re.I,
+)
+FUNDING_NOT_CLOSED = re.compile(
+    r"\b(?:struggles?|struggling|unable|fails?|failed) to (?:complete|close|raise|secure)\b.{0,65}"
+    r"\b(?:round|funding|fundrais(?:e|ing)|financing|valuation)\b|"
+    r"\binvestor doubts? grow\b.{0,45}\b(?:valuation|funding|cash needs)\b",
     re.I,
 )
 DEAL_MA_ACQUISITION = re.compile(
@@ -1022,6 +1036,7 @@ SOCIAL_WEEKLY_DIGEST = re.compile(
     r"\b(?:this week|week\s+\d+|weekly\s+(?:roundup|recap|digest))\b",
     re.I,
 )
+SOCIAL_LIST_ITEM = re.compile(r"(?:^|\n)\s*(?:[-*•]|\d{1,2}[.)])\s+", re.M)
 SOCIAL_RELEASE = re.compile(
     rf"\b(?:{_GUARDED_LAUNCH}(?:es|ed|ing)?|(?<!\bpreviously )releas(?:e(?!\s+notes\b)|es|ed|ing)|"
     r"(?<!\bpreviously )unveil(?:s|ed|ing)?|(?<!\bpreviously )introduc(?:e|es|ed|ing)|"
@@ -1235,7 +1250,9 @@ FED_OFFICIAL_REMARKS = re.compile(
 FED_SPECULATION = re.compile(
     r"\b(?:looks? locked in|likely|expected to|odds of|traders? bet(?:ting)?|"
     r"could|may|might|weighs?|preview|seen (?:cutting|hiking|raising|holding)|"
-    r"bets? on|priced in|pricing in|chance of|probability of)\b",
+    r"bets? on|priced in|pricing in|chance of|probability of|"
+    r"(?:expect(?:s|ed)?|predict(?:s|ed)?|forecasts?)\s+(?:that\s+)?(?:the\s+)?(?:fed|federal reserve)\s+"
+    r"(?:to|will|would|is likely to))\b",
     re.I,
 )
 FED_CONFIRMED_DECISION = re.compile(
@@ -1933,7 +1950,7 @@ def _news_match(
         ):
             return entity, "DEAL / M&A", "HIGH", _deal_identity(title, entity)
 
-        if FUNDING.search(title) and (
+        if FUNDING.search(title) and not FUNDING_NOT_CLOSED.search(title) and (
             entity := _issuer(title, hinted_entity, "deal", allowed_entities=allowed_entities)
         ):
             return entity, "FUNDING", "HIGH", "funding-round"
@@ -2229,7 +2246,7 @@ def _lead_summary_sentences(title: str, summary: str) -> list[str]:
 
 def _is_non_news_teaser(title: str, summary: str = "") -> bool:
     combined = f"{title} {summary}" if summary else title
-    if NON_NEWS_TEASER.search(combined):
+    if NON_NEWS_HEADLINE.search(title) or NON_NEWS_TEASER.search(combined):
         return True
     if COMING_SOON_TEASER.search(title) and not (
         CONCRETE_RELEASE_OR_DATE.search(combined) or LEAK_SIGNAL.search(combined)
@@ -2372,6 +2389,11 @@ def _classification_with_title(
                 return None, ""
             weekly_digest = bool(SOCIAL_WEEKLY_DIGEST.search(story))
             if is_tracker:
+                if (
+                    len(SOCIAL_LIST_ITEM.findall(f"{candidate.title}\n{candidate.summary}")) >= 2
+                    and sum(bool(pattern.search(story)) for pattern in ENTITY_PATTERNS.values()) >= 2
+                ):
+                    return None, ""
                 if not noise:
                     controversy = _controversy_match(
                         story, entity, candidate.source, True, allowed_entities=allowed_entities,
@@ -2386,6 +2408,9 @@ def _classification_with_title(
                         if leak is not None:
                             return leak, ""
                 if entity in AI_ENTITIES and (access := _access_evidence(story)):
+                    owner = _infer_entity_from_text(access)
+                    if owner and owner != entity:
+                        return None, ""
                     return (entity, "AI ACCESS", "HIGH", _access_identity(entity, story, access)), ""
                 if not noise and not weekly_digest and not SOCIAL_RETROSPECTIVE.search(story):
                     named_model = _model_identity(story)
@@ -2592,6 +2617,72 @@ def _display_title(candidate: Candidate, title: str, entity: str, category: str)
     return _format_oneliner(result)
 
 
+_RELEASE_COVERAGE = frozenset({"AI RELEASE", "AI RESEARCH", "PRODUCT / CHIP"})
+_REPEATED_COVERAGE_TOPICS = (
+    ("Amazon", _RELEASE_COVERAGE, "ergo-model",
+     r"(?=.*\bergo\b)(?=.*\b(?:open[- ]weights?|coding)\b).*\bmodels?\b|"
+     r"\bfirst open[- ]weights? (?:ai )?model\b"),
+    ("Amazon", frozenset({"AI RELEASE", "PRODUCT / CHIP"}), "trainium3-inference",
+     r"\btrainium\s*3sr\b|(?=.*\btrainium\s*3\b).*\b(?:inference|chip system)\b"),
+    ("Nvidia", frozenset({"AI RELEASE", "PRODUCT / CHIP"}), "rubin-orbital-computing",
+     r"\bkyber galaxy\b|(?=.*\b(?:space|orbital)\b).*\b(?:rubin|gpus?|supercomputer|data cent(?:er|re)s?|computing)\b"),
+    ("Alphabet / Google", frozenset({"AI RELEASE"}), "search-training-control",
+     r"(?=.*\bsearch\b)(?=.*\b(?:history|activity)\b)(?=.*\b(?:training|train)\b).*\b(?:opt[- ]out|control)\b"),
+    ("Anthropic", frozenset({"AI RESEARCH", "CONTROVERSY"}), "quantum-encryption-research",
+     r"(?=.*\b(?:encrypt\w*|cryptograph\w*)\b).*\b(?:post[- ]quantum|quantum[- ]proof|lattice[- ]based|theoretical|disclosure.{0,45}rsa)\b"),
+)
+_PARTNERSHIP_EXPANSION = re.compile(
+    r"\bexpand(?:s|ed|ing)?\b[^.!?;]{0,60}\bpartnership\b",
+    re.I,
+)
+_ANTIGRAVITY_QUOTA_TOP_UP = re.compile(
+    r"(?=.*\b(?:antigravity|agy)\b)(?=.*\bgemini\b)(?=.*\bquotas?\b).*\breset(?:s|ting)?\b",
+    re.I,
+)
+_NAMED_MODEL_LAUNCH = re.compile(
+    r"\b(?:launch(?:es|ed|ing)?|releas(?:es?|ed|ing)|unveil(?:s|ed|ing)?|introduc(?:es?|ed|ing)|"
+    r"open[- ]sourc(?:es?|ed|ing)|debuts?|now available|generally available)\b",
+    re.I,
+)
+_NVIDIA_EXPORT_COMPLIANCE = re.compile(
+    r"\bnational security and export controls? compliance programs?\b|"
+    r"^nvidia\b.{0,55}\bcracks down\b.{0,65}\b(?:gpu|chip) tracking mandate\b|"
+    r"^nvidia\b.{0,55}\b(?:names?|creates?|adds?)\b.{0,30}\b(?:compliance chief|chief compliance officer) role\b",
+    re.I,
+)
+
+
+def _coverage_key(candidate: Candidate, title: str, entity: str, category: str, urgency: str, family: str) -> str:
+    if (entity == "Nvidia" and category in {"REGULATORY", "CONTROVERSY", "GOVERNANCE"}
+            and _NVIDIA_EXPORT_COMPLIANCE.search(title)):
+        return "story:nvidia-export-compliance"
+    if urgency != "HIGH":
+        return ""
+    # Compare the headline and lead only. An article can mention unrelated stories farther down.
+    if (category == "AI ACCESS" and entity == "Alphabet / Google" and not family
+            and _ANTIGRAVITY_QUOTA_TOP_UP.search(title)):
+        return "recap:antigravity:gemini-quota-reset"
+    for owner, categories, slug, pattern in _REPEATED_COVERAGE_TOPICS:
+        if entity != owner or category not in categories:
+            continue
+        evidence = title
+        if (slug == "ergo-model" and re.search(r"\bopen[- ]weights?\b", title, re.I)
+                or slug == "quantum-encryption-research" and re.search(r"\bprivacy\b", title, re.I)):
+            evidence += f" {_clean(candidate.summary).split('. ', 1)[0][:300]}"
+        if re.search(pattern, evidence, re.I):
+            return f"story:{slug}"
+    if (category in {"DEAL / M&A", "PRODUCT / CHIP", "AI RELEASE", "GOVERNANCE"}
+            and _PARTNERSHIP_EXPANSION.search(title)):
+        participants = {name for name, pattern in ENTITY_PATTERNS.items() if pattern.search(title)}
+        if candidate.kind == "social":
+            participants.add(entity)
+        if entity in participants and len(participants) == 2:
+            return f"story:partnership-expansion:{_digest('|'.join(sorted(participants)))}"
+    if category == "AI RELEASE" and family.startswith("model:") and _NAMED_MODEL_LAUNCH.search(title):
+        return f"story:{_digest(f'{entity}|{family}|launch')}"
+    return ""
+
+
 def classify(
     candidate: Candidate,
     *,
@@ -2632,6 +2723,8 @@ def classify(
     entity, category, urgency, family = matched
     if allowed_entities is not None and entity not in allowed_entities:
         return None
+    if category == "FUNDING" and FUNDING_NOT_CLOSED.search(title):
+        return None
     if policy:
         display_title = _format_oneliner(policy[0])
     elif title_override:
@@ -2649,6 +2742,8 @@ def classify(
         keys.append(f"id:{_digest(f'{candidate.kind}|{candidate.external_id}')}")
     if family:
         keys.append(f"event:{_digest(f'{entity}|{family}')}")
+    if coverage := _coverage_key(candidate, title, entity, category, urgency, family):
+        keys.append(coverage)
     if candidate.kind == "social" and candidate.summary:
         normalized_body = _words(_clean(candidate.summary))
         if len(normalized_body) >= 32:
