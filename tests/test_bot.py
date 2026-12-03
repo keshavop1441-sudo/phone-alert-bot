@@ -554,6 +554,33 @@ class BotTests(unittest.TestCase):
         self.assertEqual(self.notifier.send.call_args_list[-1].args[1].url, both.url)
         self.assertEqual(deliver([first, second], self.settings, self.notifier, NOW, False), (0, 0))
 
+    def test_private_beta_does_not_hide_public_launch(self):
+        self.notifier.channels.return_value = ("ntfy",)
+        titles = (
+            "Google releases Gemini 4 Live in private beta",
+            "Google releases Gemini 4 Live after testing in private beta",
+            "Google launches Gemini 4 Live",
+        )
+        for i, title in enumerate(titles):
+            alert = classify(Candidate(title, f"https://example.org/{i}", "Reuters", "news"))
+            self.assertIsNotNone(alert)
+            self.assertEqual(deliver([alert], self.settings, self.notifier, NOW + timedelta(hours=i), False),
+                             (int(i < 2), 0))
+
+    def test_data_center_reports_keep_distinct_locations_and_amounts(self):
+        self.notifier.channels.return_value = ("ntfy",)
+        titles = (
+            "Google invests $17 billion in Georgia data center campus",
+            "Alphabet to spend $17bn on a data center in Georgia",
+            "Google invests $17 billion in Texas data center campus",
+            "Google invests $25 billion in Georgia data center campus",
+        )
+        for i, title in enumerate(titles):
+            alert = classify(Candidate(title, f"https://example.org/{i}", "Reuters", "news"))
+            self.assertIsNotNone(alert)
+            self.assertEqual(deliver([alert], self.settings, self.notifier, NOW + timedelta(hours=i), False),
+                             (int(i != 1), 0))
+
     def test_combined_launch_defers_while_an_overlapping_delivery_is_pending(self):
         with AlertState(self.settings.state_path) as state:
             first = state.claim("ntfy", ("url:first", "story:first"), NOW)

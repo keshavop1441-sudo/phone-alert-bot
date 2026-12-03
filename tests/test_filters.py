@@ -19,6 +19,21 @@ def candidate(title, *, url="https://example.org/news/1", kind="news", source="R
 
 
 class RuleTests(unittest.TestCase):
+    def test_denial_and_trailing_poll_attribution_are_not_confirmations(self):
+        for title in (
+            "Google has not announced Gemini 4 Live",
+            "Google has not yet publicly released Gemini 4 Live",
+            "Fed raises rates by 25 basis points: Reuters poll",
+        ):
+            with self.subTest(title=title):
+                self.assertIsNone(classify(candidate(title)))
+        self.assertEqual(classify(candidate("Fed raises rates by 25 basis points")).category, "FED RATE")
+        release = classify(candidate(
+            "Introducing Gemini 4 Live and Gemini 4 Live Translate",
+            entity="Alphabet / Google", source="Google Gemini Blog", verified=True,
+        ))
+        self.assertEqual(release.title, "Google introduced Gemini 4 Live and Gemini 4 Live Translate")
+
     def test_fed_forecasts_and_irrelevant_mentions_do_not_trigger_critical_alerts(self):
         for title in (
             "Fed to raise interest rates this month and again early next year",

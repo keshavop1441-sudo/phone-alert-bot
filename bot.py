@@ -421,6 +421,8 @@ def _story_tokens(entity: str, title: str) -> frozenset[str]:
 
 
 def _uses_story_dedup(alert: Alert) -> bool:
+    if any(key.startswith("story:project:") for key in alert.keys):
+        return False
     if alert.category in {"AI ACCESS", "AI RELEASE", "AI POLICY", "FED RATE", "US INFLATION"} and any(
         key.startswith("event:") for key in alert.keys
     ):

@@ -1445,6 +1445,10 @@ def _synthesize_elaborate_heading(alert: Alert) -> str:
     )
     if not detail:
         return headline
+    detail = re.sub(
+        r"\s*(?:[—–]|,|\.\s+)\s*(?:and\s+)?(?:it['’]s|we['’]re|we are) "
+        r"(?:only |just )+getting started[.!]?\s*$", ".", detail, flags=re.I,
+    )
     detail = re.sub(r"\s+[—–]\s+", ": ", detail)
     return f"{headline_join} — {detail}"
 

@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import unicodedata
+from decimal import Decimal
 from html import unescape
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -666,6 +667,27 @@ MAJOR_NEWS_CAPEX = re.compile(
     r"(?:production|manufacturing|r&d|research and development) (?:campus|facilit(?:y|ies)))\b",
     re.I,
 )
+_DATACENTER = re.compile(r"\bdata[- ]?cent(?:er|re)s?\b", re.I)
+_PROJECT_COST = re.compile(
+    rf"(?P<currency>{_CURRENCY})\s*(?P<number>\d+(?:\.\d+)?)\s*(?P<scale>billion|bn|b|million|mn|m|trillion|tn|t)\b", re.I,
+)
+
+
+def _capex_family(title: str) -> str:
+    if not _DATACENTER.search(title):
+        return "capex"
+    places = {m[0].casefold() for m in POLICY_JURISDICTION.finditer(title)}
+    amounts = list(_PROJECT_COST.finditer(title))
+    if len(places) != 1 or len(amounts) != 1:
+        return "capex" if re.search(r"\b(?:capex|capital spending|capital expenditure)\b", title, re.I) else ""
+    amount = amounts[0]
+    currency = amount["currency"].replace(" ", "").upper()
+    currency = {"US$": "$", "USD": "$", "USD$": "$", "EUR": "€", "GBP": "£"}.get(currency, currency)
+    exponent = {"b": 9, "m": 6, "t": 12}[amount["scale"][0].lower()]
+    value = Decimal(amount["number"]).scaleb(exponent)
+    return f"project:data-center:{places.pop()}:{currency}:{value:.0f}"
+
+
 MATERIAL_SHIPMENT_HALT = re.compile(
     r"\b(?:halts?|paused?|pauses|suspends?|suspended|stops?|stopped|freezes?|froze|"
     r"halts? shipping|stop shipping|halt shipments)\b[^.!?]{0,58}"
@@ -1899,6 +1921,7 @@ def _macro_or_voice_match(title: str, hinted_entity: str, verified: bool, source
             r"\b(?:rates?|inflation|monetary policy|tightening|easing|fomc|dot plot)\b", title, re.I,
         )))
         and not FED_SPECULATION.search(decision_text)
+        and not re.search(r"\b(?:reuters|bloomberg|economists?['’]?) poll\b", title, re.I)
         and not MACRO_FORECAST_HEADLINE.search(decision_text)
         and not MACRO_PREVIEW_NOISE.search(decision_text)
     ):
@@ -2000,7 +2023,7 @@ def _news_match(
         if MAJOR_NEWS_CAPEX.search(title) and (
             entity := _issuer(title, hinted_entity, "major_news", allowed_entities=allowed_entities)
         ):
-            return entity, "MAJOR NEWS", "HIGH", "capex"
+            return entity, "MAJOR NEWS", "HIGH", _capex_family(title)
 
         if DEAL_MA.search(title) and (
             entity := _issuer(title, hinted_entity, "deal", allowed_entities=allowed_entities)
@@ -2705,7 +2728,8 @@ _MODEL_PREVIEW = re.compile(
     r"\b(?:will|plans? to|prepar(?:es? to|ing to)|set to|scheduled to)\s+"
     r"(?:launch|release|unveil|introduce|roll out)\b|"
     r"\b(?:launch(?:es|ed)?|introduc(?:es?|ed)|opens?|starts?) (?:an? |the )?"
-    r"(?:private beta|closed preview|pilot)\b",
+    r"(?:private beta|closed preview|pilot)\b|"
+    r"\b(?:in|into|as|enters?) (?:a )?(?:private beta|closed beta|limited preview|closed preview)\b",
     re.I,
 )
 _NVIDIA_EXPORT_COMPLIANCE = re.compile(
@@ -2830,6 +2854,12 @@ def classify(
     lead = _clean(candidate.summary).split(". ", 1)[0][:300]
     covered_releases = ()
     if category == "AI RELEASE":
+        if re.search(
+            r"\b(?:not|never|yet to|hasn['’]t|haven['’]t|didn['’]t)\s+(?:(?:yet|officially|publicly|been)\s+)*"
+            r"(?:announc(?:e|ed)|releas(?:e|ed)|launch(?:ed)?|roll(?:ed)? out)\b",
+            title_override or title, re.I,
+        ):
+            return None
         introduction = _MODEL_INTRODUCTION.search(title)
         if not introduction and not _model_identity(title):
             introduction = _MODEL_INTRODUCTION.search(lead)
@@ -2838,8 +2868,8 @@ def classify(
             family = f"model:{introduction['name'].casefold()}"
         if family.startswith("model:") and _MODEL_RETIREMENT.search(title_override or title):
             family = f"retirement:{family.removeprefix('model:')}"
-        elif family.startswith("model:") and _MODEL_PREVIEW.search(title_override or title):
-            family = f"preview:{family.removeprefix('model:')}"
+        elif _MODEL_PREVIEW.search(re.split(r"\s+(?:after|following)\s+", title_override or title, maxsplit=1, flags=re.I)[0]):
+            family = "preview:" + (family.removeprefix("model:") if family else _digest(_words(title)))
         elif family.startswith("model:") and _MODEL_PATCH.search(title_override or title):
             family = ""
         elif family.startswith("model:") and (members := _joint_release(title, family)):
@@ -2856,6 +2886,10 @@ def classify(
         display_title = _format_oneliner(title_override)
     else:
         display_title = _display_title(candidate, title, entity, category)
+    if (candidate.kind == "news" and candidate.verified and candidate.entity == entity
+            and category == "AI RELEASE" and display_title.startswith("Introducing ")):
+        issuer = "Google" if entity == "Alphabet / Google" else entity
+        display_title = f"{issuer} introduced {display_title.removeprefix('Introducing ')}"
     if shipment and not candidate.verified and not re.search(r"\b(?:reports?|reported|reportedly)\b", title, re.I):
         display_title = _format_oneliner(f"{display_title}, {candidate.source} reports")
     # Changelog bullets link to a shared page. Its root URL cannot identify a release.
@@ -2867,8 +2901,11 @@ def classify(
     if candidate.external_id:
         keys.append(f"id:{_digest(f'{candidate.kind}|{candidate.external_id}')}")
     if family:
-        keys.append(f"event:{_digest(f'{entity}|{family}')}")
-    if not covered_releases and (coverage := _coverage_key(candidate, title, entity, category, urgency, family)):
+        prefix = "story:project" if family.startswith("project:") else "event"
+        keys.append(f"{prefix}:{_digest(f'{entity}|{family}')}")
+    if not covered_releases and not family.startswith(("preview:", "retirement:")) and (
+        coverage := _coverage_key(candidate, title, entity, category, urgency, family)
+    ):
         keys.append(coverage)
     superseded_by = ()
     if category == "AI RELEASE" and family.startswith("model:") and (

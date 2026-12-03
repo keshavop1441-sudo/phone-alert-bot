@@ -45,6 +45,13 @@ WHATSAPP_ENV = {
 
 
 class NotifierTests(unittest.TestCase):
+    def test_company_detail_retains_the_figure_and_drops_the_promotional_ending(self):
+        alert = replace(ALERT, title="Amazon Leo invests in satellite production in Washington",
+                        summary="Amazon has built more than 1,000 satellites for its growing constellation—and it's just getting started.")
+        body = _ntfy_body(alert)
+        self.assertIn("1,000 satellites", body)
+        self.assertNotIn("getting started", body)
+
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
