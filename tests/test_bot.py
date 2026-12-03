@@ -28,6 +28,7 @@ from bot import (
     run_once,
 )
 from config import Settings
+from filters import classify
 from models import Alert, Candidate, EarningsEvent
 from notifier import DeliveryDeferred, DeliveryError, Notifier, _ntfy_body
 from state import AlertState, tokens_similar
@@ -534,6 +535,48 @@ class BotTests(unittest.TestCase):
                     NOW + timedelta(days=4), False),
             (0, 0),
         )
+
+    def test_combined_launch_covers_the_products_and_keeps_an_unseen_one_eligible(self):
+        self.notifier.channels.return_value = ("ntfy",)
+        first = classify(Candidate(
+            "Google launches Gemini 4 Live", "https://example.org/first", "Reuters", "news",
+        ))
+        second = classify(Candidate(
+            "Google launches Gemini 4 Live Translate", "https://example.org/second", "Reuters", "news",
+        ))
+        both = classify(Candidate(
+            "Introducing Gemini 4 Live and Gemini 4 Live Translate", "https://example.org/both",
+            "Google Gemini Blog", "news", verified=True, entity="Alphabet / Google",
+        ))
+        self.assertEqual(len(both.covered_releases), 2)
+        self.assertEqual(deliver([first], self.settings, self.notifier, NOW, False), (1, 0))
+        self.assertEqual(deliver([second, both], self.settings, self.notifier, NOW, False), (1, 0))
+        self.assertEqual(self.notifier.send.call_args_list[-1].args[1].url, both.url)
+        self.assertEqual(deliver([first, second], self.settings, self.notifier, NOW, False), (0, 0))
+
+    def test_combined_launch_defers_while_an_overlapping_delivery_is_pending(self):
+        with AlertState(self.settings.state_path) as state:
+            first = state.claim("ntfy", ("url:first", "story:first"), NOW)
+            self.assertIsNotNone(first)
+            keys = ("url:combined",)
+            members = ("story:first", "story:second")
+            self.assertIsNone(state.claim("ntfy", keys, NOW, covered_releases=members))
+            state.release(first)
+            combined = state.claim("ntfy", keys, NOW, covered_releases=members)
+            self.assertIsNotNone(combined)
+            state.complete(combined)
+            self.assertIsNone(state.claim("ntfy", ("url:alternate", "story:first"), NOW))
+
+    def test_reprint_seen_during_the_story_window_stays_deduplicated_afterward(self):
+        with AlertState(self.settings.state_path) as state:
+            story = "story:launch"
+            claim = state.claim("ntfy", ("url:original", story), NOW)
+            self.assertIsNotNone(claim)
+            state.complete(claim)
+            self.assertTrue(state.seen_report("ntfy", ("url:reprint", story), NOW + timedelta(hours=24)))
+            later = NOW + timedelta(days=4)
+            self.assertFalse(state.seen("ntfy", (story,), later))
+            self.assertTrue(state.seen("ntfy", ("url:reprint",), later))
 
     def test_unresolved_news_url_is_held_until_it_can_point_to_the_source(self):
         wrapped = replace(ALERT, url="https://news.google.com/rss/articles/CBMiUnresolved")

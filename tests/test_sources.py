@@ -1088,6 +1088,18 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(items[1].title, "Gemini API: Tool retrieval (Preview)")
         self.assertEqual(items[2].published_at, datetime(2026, 11, 23, 23, 59, tzinfo=UTC))
 
+    def test_gemini_changelog_entry_identity_survives_reordering(self):
+        released = "* **Gemini 4 Live**: Released the model on the Gemini API."
+        removed = "* **Gemini 4 Live**: Deprecated the older preview endpoint."
+        heading = "## November 24, 2026\n\n"
+        with patch("sources._get") as get:
+            get.return_value.text = f"{heading}{released}\n{removed}"
+            before = fetch_gemini_changelog(NOW)
+            get.return_value.text = f"{heading}{removed}\n{released}"
+            after = fetch_gemini_changelog(NOW)
+        self.assertNotEqual(before[0].external_id, before[1].external_id)
+        self.assertEqual([item.external_id for item in before], [item.external_id for item in reversed(after)])
+
     def test_fetch_hacker_news_maps_story_urls_and_timestamps(self):
         payload = {
             "hits": [

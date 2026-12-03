@@ -460,6 +460,15 @@ NON_ISSUER_ACTION = re.compile(
     r"in (?:advance|anticipation) of|tipped about)\b",
     re.I,
 )
+PAST_EMPLOYER_BEFORE = re.compile(r"\b(?:former\s+|ex[-\s]+|formerly (?:at|with)\s+)$", re.I)
+PAST_EMPLOYER_AFTER = re.compile(r"^(?:['’]s\s+(?:former\b|ex[-\s])|\s+alumn(?:us|a|i)\b)", re.I)
+EVENT_SIDELINE = re.compile(
+    r"\b(?:takes?|took) (?:the )?(?:stage|podium)\b|"
+    r"\barrives? at\b.{0,50}\b(?:expo|conference|summit|hearing)\b|"
+    r"\b(?:prices?|shares?|stocks?) (?:defy|defies|weather|shrug off)\b.{0,35}\b(?:turmoil|jitters|uncertainty)\b|"
+    r"\b(?:keep .{0,40} in mind|in for a rough ride)\b",
+    re.I,
+)
 
 REGULATORY = (
     ("wells-notice", r"\bwells notice\b"),
@@ -467,10 +476,11 @@ REGULATORY = (
     ("antitrust", r"\bantitrust\s+(?:lawsuit|suit|probe|investigat\w+|case|charges?|complaint|ruling|order|appeal)\b|\b(?:sues?|sued|files? suit|files? a complaint|rules?|finds?)\b.{0,60}\b(?:antitrust|illegal .{0,20}monopoly|competition law)\b"),
     (
         "export-controls",
-        r"\b(?:imposes?|imposed|expands?|expanded|tightens?|tightened|lifts?|lifted)\b"
+        r"\b(?:imposes?|imposed|expands?|expanded|tightens?|tightened|strengthens?|strengthened|"
+        r"eases?|eased|revises?|revised|lifts?|lifted)\b"
         r"[^.!?,;:]{0,70}\bexport controls?\b|"
-        r"\bexport controls?\b(?!\s+(?:(?:has|have|are)\s+)?"
-        r"(?:backfir(?:e|es|ed|ing)|prov(?:e|es|ed|ing)\s+(?:ineffective|counterproductive))\b)|"
+        r"\bexport controls?\s+(?:(?:are|were|have been)\s+)?"
+        r"(?:tightened|expanded|imposed|lifted|eased|take effect|enter into force)\b|"
         r"\bviolat\w+.{0,30}\bexport control\b|"
         r"\b(?:new |indefinite )?export licen[cs](?:e|ing) requirements?\b|"
         r"\b(?:requires?|required)\b.{0,45}\blicen[cs]es?\b.{0,26}\b(?:for |to )?export\b|"
@@ -652,7 +662,8 @@ MAJOR_NEWS_CAPEX = re.compile(
     rf"\b(?:capex|capital expenditure|capital spending|data center investment)\b.{{0,65}}{_MONEY_BILLION}|"
     rf"\b(?:to spend|commits?|invests?|plans? to invest|spending|boosts?|raises?)\b.{{0,50}}"
     rf"{_MONEY_BILLION}.{{0,50}}"
-    r"\b(?:data centers?|ai infrastructure|capex|fabs?|chip plants?|factories|semiconductor plants?)\b",
+    r"\b(?:data cent(?:er|re)s?|ai infrastructure|capex|fabs?|chip plants?|factories|semiconductor plants?|"
+    r"(?:production|manufacturing|r&d|research and development) (?:campus|facilit(?:y|ies)))\b",
     re.I,
 )
 MATERIAL_SHIPMENT_HALT = re.compile(
@@ -741,7 +752,7 @@ AI_ACCESS_NOISE = re.compile(
 )
 ANTIGRAVITY_OCCASION = re.compile(r"\b(thanksgiving|christmas|new year(?:['’]s)?)\b", re.I)
 ANTIGRAVITY_GEMINI_RESET = re.compile(
-    r"(?=.*\bantigravity\b)(?=.*\bgemini\b)(?=.*\bquotas?\b)(?=.*\breset(?:s|ting)?\b)"
+    r"(?=.*\b(?:antigravity|agy)\b)(?=.*\bgemini\b)(?=.*\bquotas?\b)(?=.*\breset(?:s|ting)?\b)"
     r"(?=.*\b(?:all (?:(?:antigravity|its)\s+)?users|everyone)\b)",
     re.I,
 )
@@ -785,8 +796,8 @@ CHIP_IDENTITY = re.compile(
 )
 LEAK_SIGNAL = re.compile(
     r"\b(?:leak(?:s|ed|ing)?|unreleased|codenam(?:e|ed|es)|"
-    r"(?:spotted|found|discovered|uncovered)\s+in\s+(?:(?:a|an|the)\s+)?(?:[\w-]+\s+){0,2}"
-    r"(?:code|api|lmarena|benchmarks?|sdk|cli|app|build|backend|docs|repo|archive)|"
+    r"(?:spotted|found|discovered|uncovered)\s+in\s+(?:(?:a|an|the)\s+)?(?:[\w-]+\s+){0,4}"
+    r"(?:code|api|lmarena|benchmarks?|sdk|cli|app|build|backend|docs|repo|archive|catalog(?:ue)?)|"
     r"stealth\s+testing|\bckpt\b|"
     r"system\s+prompt(?:s)?|internal\s+(?:memo|roadmap|pricing|doc(?:ument)?s?)|"
     r"preliminary\s+specs?)\b",
@@ -799,6 +810,15 @@ LEAK_TRACKER_SIGNAL = re.compile(
     r"stealth\s+testing|ckpt|checkpoints?|is\s+coming\s+to|teasers?|hidden\s+features?|"
     r"added\s+a\s+new\b.{0,30}\b(?:ckpt|model|checkpoint))\b",
     re.I,
+)
+TRACKER_TEST_WRAPUP = re.compile(
+    r"\b(?:ended|stopped|paused) (?:the )?(?:stealth|arena|internal) testing\b|"
+    r"\b(?:stealth|arena|internal) testing (?:has |is |was )?(?:over|ended|paused)\b",
+    re.I,
+)
+PRE_RELEASE_SIGHTING = re.compile(
+    r"\b(?:unreleased|unannounced|stealth testing|preparing to (?:release|launch)|"
+    r"spotted in|traces? (?:of|in)|(?:billing|sku) catalog(?:ue)?)\b", re.I,
 )
 LEAK_TARGET = re.compile(
     r"\b(?:(?:ai|frontier|flagship|new|upcoming|unreleased|next[- ]gen)\s+(?:[\w-]+\s+){0,2}"
@@ -1002,7 +1022,7 @@ MODEL_NAME = re.compile(
     r"(?<!\w)(?:"
     r"(?:gpt[- ](?:oss(?:[- ]\d+b)?|image[- ]?\d+(?:\.\d+)*|\d+(?:\.\d+)*)(?:[- ](?:mini|nano|pro|turbo|astra|sol|luna))?)|"
     r"(?:(?:openai|gpt)[- ](?:astra|sol|luna)(?:[- ]\d+(?:\.\d+)*)?)|"
-    r"(?:gemini[- ]?(?:(?!(?:in|at|by|for|on|to|of|with|from|gets?|has|is|was|will|can|may|and|or|vs|api|cli|app)\b)[a-z]+[- ]?)?(?!20\d{2}\b)\d+(?:\.\d+)*(?:[- ](?:pro|flash|lite|ultra|nano|turbo|thinking|preview|max|coder|mini))?)|"
+    r"(?:gemini[- ]?(?:(?!(?:in|at|by|for|on|to|of|with|from|gets?|has|is|was|will|can|may|and|or|vs|api|cli|app)\b)[a-z]+[- ]?)?(?!20\d{2}\b)\d+(?:\.\d+)*(?:[- ](?:live(?:[- ]translate)?|pro|flash|lite|ultra|nano|turbo|thinking|preview|max|coder|mini))?)|"
     r"(?:gemini[- ](?:neon|hydrogen|carbon|argon)(?:[- ]?\d+(?:\.\d+)*)?)|"
     r"(?:qwen(?:[- ](?:audio|vl|coder|omni|math|image))?[- ]?(?:v|r|k)?\d+(?:\.\d+)*(?:[- ](?:pro|flash|lite|turbo|thinking|preview|max|coder|mini))?)|"
     r"(?:nemotron(?:(?:-[a-z0-9]+)+|[- ]?(?:v|r|k)?\d+(?:\.\d+)*(?:[- ](?:pro|flash|lite|ultra|nano|super|mini|turbo|instruct|reward|vision|labs))*|[- ](?:nano|super|ultra|mini|pro|labs|vision|cascade|parse|speech)(?:[- ][a-z0-9]+)*))|"
@@ -1256,9 +1276,23 @@ FED_SPECULATION = re.compile(
     re.I,
 )
 FED_CONFIRMED_DECISION = re.compile(
-    r"\b(?:cuts?|raises?|hikes?|holds?|keeps?|leaves?)\s+(?:interest\s+|benchmark\s+|key\s+)?rates?\b|"
-    r"\b(?:rate cut|rate hike)\s+of\s+\d+\s*(?:bps|basis points)\b|"
-    r"\bfomc\s+(?:statement|decision)\b",
+    r"\b(?:fed(?:eral reserve)?|fomc|u\.?s\.? central bank)(?: board| committee)?\s+"
+    r"(?:(?:has|just|again|unexpectedly|unanimously)\s+){0,2}"
+    r"(?:(?:voted|votes|decided|decides)\s+(?:unanimously\s+)?to\s+)?"
+    r"(?:(?:cuts?|rais(?:e|es|ed)|hik(?:e|es|ed)|holds?|held|keeps?|kept|leaves?|left|"
+    r"maintain(?:s|ed)?|lower(?:s|ed)?|increas(?:e|es|ed)|reduc(?:e|es|ed))\s+"
+    r"(?:(?:its|the|interest|benchmark|key|policy|federal funds)\s+){0,3}(?:rates?|target range)|"
+    r"(?:announces?|announced|approves?|approved|delivers?|delivered)\s+(?:a\s+)?"
+    r"(?:\d+(?:\.\d+)?[-\s]*(?:basis[- ]points?|bps?)\s+)?rate (?:cut|hike|increase|reduction)|"
+    r"(?:issues?|issued|releases?|released|publishes?|published)\s+(?:the\s+)?fomc (?:statement|decision)|"
+    r"rate (?:cut|hike) of \d+(?:\.\d+)? (?:basis points?|bps?)\s+(?:follows|followed|comes|came))\b",
+    re.I,
+)
+MACRO_FORECAST_HEADLINE = re.compile(
+    r"\b(?:fed(?:eral reserve)?|fomc|(?:core |us )?(?:cpi|pce|inflation))\s+"
+    r"(?:(?:is |are )?(?:set|poised|expected|forecast) to|to|will|would)\s+"
+    r"(?:raise|cut|hike|hold|keep|leave|lower|increase|rise|fall|cool|accelerate)\b|"
+    r"\b(?:reuters|economists?['’]?|analysts?['’]?) poll\b",
     re.I,
 )
 MATERIAL_8K = {
@@ -1576,6 +1610,8 @@ def _leak_match(
         return None
     if title.rstrip(" \"'”’").endswith("?") or LEAK_BREACH_NOISE.search(title):
         return None
+    if tracker and TRACKER_TEST_WRAPUP.search(title):
+        return None
     has_signal = bool(LEAK_SIGNAL.search(title) or (tracker and LEAK_TRACKER_SIGNAL.search(title)))
     if not has_signal or not LEAK_TARGET.search(title):
         return None
@@ -1843,6 +1879,7 @@ def _macro_or_voice_match(title: str, hinted_entity: str, verified: bool, source
         inflation_match
         and inflation_match.start() <= 65
         and INFLATION_DATA_PRINT.search(title)
+        and not MACRO_FORECAST_HEADLINE.search(title)
         and not MACRO_PREVIEW_NOISE.search(title)
         and not FED_SPECULATION.search(title)
     ):
@@ -1854,14 +1891,18 @@ def _macro_or_voice_match(title: str, hinted_entity: str, verified: bool, source
         )
         return "US Inflation", "US INFLATION", "CRITICAL", family
     fed_match = FED_MENTION.search(title)
+    decision = FED_CONFIRMED_DECISION.search(title)
+    decision_text = title[:decision.end()] if decision else title
     if (
-        fed_match
-        and fed_match.start() <= 65
-        and (FED_CONFIRMED_DECISION.search(title) or FED_OFFICIAL_REMARKS.search(title))
-        and not FED_SPECULATION.search(title)
-        and not MACRO_PREVIEW_NOISE.search(title)
+        ((fed_match and fed_match.start() <= 65) or (decision and decision.start() <= 65))
+        and (decision or (FED_OFFICIAL_REMARKS.search(title) and re.search(
+            r"\b(?:rates?|inflation|monetary policy|tightening|easing|fomc|dot plot)\b", title, re.I,
+        )))
+        and not FED_SPECULATION.search(decision_text)
+        and not MACRO_FORECAST_HEADLINE.search(decision_text)
+        and not MACRO_PREVIEW_NOISE.search(decision_text)
     ):
-        family = "fomc-decision" if FED_CONFIRMED_DECISION.search(title) else "fed-policy"
+        family = "fomc-decision" if decision else "fed-policy"
         return "Fed Rate", "FED RATE", "CRITICAL", family
     return None
 
@@ -1878,8 +1919,9 @@ def _news_match(
     if title.rstrip(" \"'”’").endswith("?") or _is_non_news_teaser(title):
         return None
 
+    main_clause = POLICY_ASIDE.split(title, maxsplit=1)[0]
     controversy = _controversy_match(
-        title, hinted_entity, source, verified, allowed_entities=allowed_entities,
+        main_clause, hinted_entity, source, verified, allowed_entities=allowed_entities,
     )
     if controversy is not None:
         return controversy
@@ -1900,8 +1942,8 @@ def _news_match(
     if LEADING_MARKET_MOVE.search(title):
         return None
 
-    regulatory = _match(REGULATORY, title)
-    if regulatory and (entity := _issuer(title, hinted_entity, "regulatory", allowed_entities=allowed_entities)):
+    regulatory = _match(REGULATORY, main_clause)
+    if regulatory and (entity := _issuer(main_clause, hinted_entity, "regulatory", allowed_entities=allowed_entities)):
         return entity, "REGULATORY", "CRITICAL", f"reg:{regulatory}"
 
     if not EARNINGS_DATE_ONLY.search(title):
@@ -2215,7 +2257,7 @@ def _clean_summary(raw: str, title: str = "") -> str:
     if not raw:
         return ""
     text = re.sub(r"<[^>]+>", " ", raw)
-    text = ONELINER_RAW_URL.sub("", text)
+    text = INLINE_URL.sub("", text)
     text = SUMMARY_HN_BOILERPLATE.sub("", text)
     text = SUMMARY_WP_BOILERPLATE.sub("", text)
     text = _clean(text)
@@ -2261,6 +2303,8 @@ def _title_blocks_summary_fallback(title: str) -> bool:
         or _is_non_news_teaser(title)
         or NOISE.search(title)
         or LEADING_MARKET_MOVE.search(title)
+        or EVENT_SIDELINE.search(title)
+        or MACRO_FORECAST_HEADLINE.search(title)
         or SPECULATIVE_EVENT.search(title)
         or CONTROVERSY_NOISE.search(title)
         or AI_RESEARCH_NOISE.search(title)
@@ -2299,7 +2343,7 @@ def _classification_with_title(
             )
             if matched is not None:
                 return matched, ""
-            if candidate.verified and candidate.summary:
+            if candidate.verified and candidate.summary and not EVENT_SIDELINE.search(title):
                 for sentence in _lead_summary_sentences(title, candidate.summary):
                     summary_match = _news_match(
                         sentence, hinted_entity, verified=True, source=candidate.source,
@@ -2331,7 +2375,8 @@ def _classification_with_title(
                             allowed_entities=allowed_entities, summary=candidate.summary,
                         )
                     if summary_match is not None:
-                        return summary_match, ""
+                        # An urgent push must actually state the development that qualified in the lead.
+                        return summary_match, sentence if summary_match[1] in {"REGULATORY", "CONTROVERSY"} else ""
             return None, ""
         case "filing":
             return _filing_match(candidate, title, hinted_entity), ""
@@ -2412,10 +2457,7 @@ def _classification_with_title(
                     if owner and owner != entity:
                         return None, ""
                     return (entity, "AI ACCESS", "HIGH", _access_identity(entity, story, access)), ""
-                if not noise and not weekly_digest and not SOCIAL_RETROSPECTIVE.search(story):
-                    named_model = _model_identity(story)
-                    if named_model and SOCIAL_RELEASE.search(story):
-                        return (entity, "AI RELEASE", "HIGH", f"model:{named_model}"), ""
+                # A tracker's launch claim awaits an issuer post, release note or independent news report.
                 return None, ""
             if not noise:
                 controversy = _controversy_match(
@@ -2462,7 +2504,10 @@ ONELINER_LEADING_EMOJI = re.compile(
     r"[\ufe0e\ufe0f\u200d\U0001F3FB-\U0001F3FF]*\s*)+"
 )
 ONELINER_TRAILING_HASHTAGS = re.compile(r"(?:\s+#[A-Za-z0-9_]+)+\s*$")
-ONELINER_RAW_URL = re.compile(r"\b(?:https?://\S+|www\.\S+)", re.I)
+INLINE_URL = re.compile(
+    r"\(\s*(?:https?://|www\.)\S*?\s*\)(?=\s|[.,;:!?]|$)|\b(?:https?://|www\.)\S+",
+    re.I,
+)
 EARNINGS_TECHNICAL_TAIL = re.compile(
     r"\s+(?:as|while)\s+(?:(?:its|the)\s+)?(?:stock|shares)\s+\S+.*\b(?:overbought|oversold)\b.*$",
     re.I,
@@ -2488,7 +2533,7 @@ ONELINER_NON_OUTLET_WORDS = re.compile(
 
 
 def _format_oneliner(text: str, max_len: int = 200) -> str:
-    cleaned = _clean(ONELINER_RAW_URL.sub("", text))
+    cleaned = _clean(INLINE_URL.sub("", text))
     while True:
         stripped = ONELINER_LEADING_EMOJI.sub("", cleaned).strip()
         stripped = ONELINER_THREAD.sub("", stripped).strip()
@@ -2540,6 +2585,11 @@ def _access_headline(entity: str, story: str, evidence: str, source: str) -> str
     if entity == "Alphabet / Google" and ANTIGRAVITY_GEMINI_RESET.search(evidence):
         if occasion := ANTIGRAVITY_OCCASION.search(evidence):
             return f"Antigravity resets Gemini quota for all users for {occasion[0].title()}"
+        if re.match(
+            r"^(?:we['’]re\s+)?resetting gemini quota on (?:agy|antigravity) for all users"
+            r"(?:[.!]?\s*$|\s+[\U0001F300-\U0001FAFF])", evidence, re.I,
+        ):
+            return "Antigravity is resetting Gemini usage limits for all users"
     if effect := AI_USAGE_LIMIT_EFFECT.search(evidence):
         tail = evidence[effect.start("effect"):]
         tail = re.split(r"\s+(?:because|due to)\b", tail, maxsplit=1, flags=re.I)[0].rstrip(".!")
@@ -2632,7 +2682,7 @@ _REPEATED_COVERAGE_TOPICS = (
      r"(?=.*\b(?:encrypt\w*|cryptograph\w*)\b).*\b(?:post[- ]quantum|quantum[- ]proof|lattice[- ]based|theoretical|disclosure.{0,45}rsa)\b"),
 )
 _PARTNERSHIP_EXPANSION = re.compile(
-    r"\bexpand(?:s|ed|ing)?\b[^.!?;]{0,60}\bpartnership\b",
+    r"\b(?:expand|extend|deepen|broaden)(?:s|ed|ing)?\b[^.!?;]{0,60}\bpartnership\b",
     re.I,
 )
 _ANTIGRAVITY_QUOTA_TOP_UP = re.compile(
@@ -2641,7 +2691,21 @@ _ANTIGRAVITY_QUOTA_TOP_UP = re.compile(
 )
 _NAMED_MODEL_LAUNCH = re.compile(
     r"\b(?:launch(?:es|ed|ing)?|releas(?:es?|ed|ing)|unveil(?:s|ed|ing)?|introduc(?:es?|ed|ing)|"
-    r"open[- ]sourc(?:es?|ed|ing)|debuts?|now available|generally available)\b",
+    r"announc(?:es?|ed|ing)|open[- ]sourc(?:es?|ed|ing)|debuts?|now available|generally available)\b",
+    re.I,
+)
+_MODEL_INTRODUCTION = re.compile(
+    r"\b(?i:releas(?:e|es|ed|ing)|launch(?:es|ed|ing)?|unveil(?:s|ed|ing)?|introduc(?:e|es|ed|ing))"
+    r"\s+(?:(?i:its|our|the|new)\s+){0,3}(?P<name>[A-Z][A-Za-z0-9-]{2,})"
+    r"(?=,\s+(?i:(?:an?|our|the)\s+(?:[\w-]+\s+){0,4}models?)\b)"
+)
+_MODEL_RETIREMENT = re.compile(r"\b(?:deprecat(?:e|es|ed|ing|ion)|retir(?:e|es|ed|ing|ement)|shuts? down)\b", re.I)
+_MODEL_PATCH = re.compile(r"\b(?:a (?:software )?patch|bug fix(?:es)?|maintenance update)\s+(?:for|to)\b", re.I)
+_MODEL_PREVIEW = re.compile(
+    r"\b(?:will|plans? to|prepar(?:es? to|ing to)|set to|scheduled to)\s+"
+    r"(?:launch|release|unveil|introduce|roll out)\b|"
+    r"\b(?:launch(?:es|ed)?|introduc(?:es?|ed)|opens?|starts?) (?:an? |the )?"
+    r"(?:private beta|closed preview|pilot)\b",
     re.I,
 )
 _NVIDIA_EXPORT_COMPLIANCE = re.compile(
@@ -2650,6 +2714,31 @@ _NVIDIA_EXPORT_COMPLIANCE = re.compile(
     r"^nvidia\b.{0,55}\b(?:names?|creates?|adds?)\b.{0,30}\b(?:compliance chief|chief compliance officer) role\b",
     re.I,
 )
+
+
+def _launch_key(entity: str, model: str) -> str:
+    return f"story:{_digest(f'{entity}|model:{model}|launch')}"
+
+
+def _joint_release(title: str, family: str) -> tuple[str, ...]:
+    """Only credit products explicitly introduced together, excluding comparisons and base models."""
+    matches = iter(MODEL_NAME.finditer(title))
+    first = next(matches, None)
+    if not first or not _NAMED_MODEL_LAUNCH.search(title[:first.start()]):
+        return ()
+    names = [_model_identity(first[0])]
+    if family != f"model:{names[0]}":
+        return ()
+    previous = first
+    for match in matches:
+        if not re.fullmatch(r"\s*(?:,\s*(?:and\s+)?|and|&|\+)\s*", title[previous.end():match.start()], re.I):
+            break
+        names.append(_model_identity(match[0]))
+        previous = match
+    if not re.match(r"^\s*(?:$|[.!?:–—(]|for\b|with\b|on\b|via\b)", title[previous.end():], re.I):
+        return ()
+    unique = tuple(sorted(set(names)))
+    return unique if len(unique) > 1 else ()
 
 
 def _coverage_key(candidate: Candidate, title: str, entity: str, category: str, urgency: str, family: str) -> str:
@@ -2662,14 +2751,22 @@ def _coverage_key(candidate: Candidate, title: str, entity: str, category: str, 
     if (category == "AI ACCESS" and entity == "Alphabet / Google" and not family
             and _ANTIGRAVITY_QUOTA_TOP_UP.search(title)):
         return "recap:antigravity:gemini-quota-reset"
+    lead = _clean(candidate.summary).split(". ", 1)[0][:300]
+    # In a conference recap, use the first identifiable development before secondary announcements.
+    first_clause = re.split(r",|;|\s+(?:and|plus)\s+", title, maxsplit=1, flags=re.I)[0]
+    for evidence in dict.fromkeys((first_clause, title)):
+        for owner, categories, slug, pattern in _REPEATED_COVERAGE_TOPICS:
+            if entity == owner and category in categories and re.search(pattern, evidence, re.I):
+                return f"story:{slug}"
     for owner, categories, slug, pattern in _REPEATED_COVERAGE_TOPICS:
         if entity != owner or category not in categories:
             continue
-        evidence = title
-        if (slug == "ergo-model" and re.search(r"\bopen[- ]weights?\b", title, re.I)
-                or slug == "quantum-encryption-research" and re.search(r"\bprivacy\b", title, re.I)):
-            evidence += f" {_clean(candidate.summary).split('. ', 1)[0][:300]}"
-        if re.search(pattern, evidence, re.I):
+        related_lead = (
+            slug == "ergo-model" and re.search(r"\bopen[- ]weights?\b", title, re.I)
+            or slug == "trainium3-inference" and re.search(r"\b(?:ai chips?|inference systems?)\b", title, re.I)
+            or slug == "quantum-encryption-research" and re.search(r"\bprivacy\b", title, re.I)
+        )
+        if related_lead and re.search(pattern, lead, re.I):
             return f"story:{slug}"
     if (category in {"DEAL / M&A", "PRODUCT / CHIP", "AI RELEASE", "GOVERNANCE"}
             and _PARTNERSHIP_EXPANSION.search(title)):
@@ -2678,8 +2775,6 @@ def _coverage_key(candidate: Candidate, title: str, entity: str, category: str, 
             participants.add(entity)
         if entity in participants and len(participants) == 2:
             return f"story:partnership-expansion:{_digest('|'.join(sorted(participants)))}"
-    if category == "AI RELEASE" and family.startswith("model:") and _NAMED_MODEL_LAUNCH.search(title):
-        return f"story:{_digest(f'{entity}|{family}|launch')}"
     return ""
 
 
@@ -2725,6 +2820,36 @@ def classify(
         return None
     if category == "FUNDING" and FUNDING_NOT_CLOSED.search(title):
         return None
+    if category in {"FUNDING", "DEAL / M&A", "GOVERNANCE"} and entity in ENTITY_PATTERNS:
+        mentions = list(ENTITY_PATTERNS[entity].finditer(title))
+        if mentions and all(
+            PAST_EMPLOYER_BEFORE.search(title[:m.start()]) or PAST_EMPLOYER_AFTER.match(title[m.end():])
+            for m in mentions
+        ):
+            return None
+    lead = _clean(candidate.summary).split(". ", 1)[0][:300]
+    covered_releases = ()
+    if category == "AI RELEASE":
+        introduction = _MODEL_INTRODUCTION.search(title)
+        if not introduction and not _model_identity(title):
+            introduction = _MODEL_INTRODUCTION.search(lead)
+        if introduction:
+            # The model being released can differ from the base model mentioned later in the article.
+            family = f"model:{introduction['name'].casefold()}"
+        if family.startswith("model:") and _MODEL_RETIREMENT.search(title_override or title):
+            family = f"retirement:{family.removeprefix('model:')}"
+        elif family.startswith("model:") and _MODEL_PREVIEW.search(title_override or title):
+            family = f"preview:{family.removeprefix('model:')}"
+        elif family.startswith("model:") and _MODEL_PATCH.search(title_override or title):
+            family = ""
+        elif family.startswith("model:") and (members := _joint_release(title, family)):
+            family = "models:" + "|".join(members)
+            covered_releases = tuple(_launch_key(entity, member) for member in members)
+    changelog_entry = candidate.verified and candidate.kind == "news" and candidate.external_id.startswith("gemini-changelog:")
+    if changelog_entry and title_override.casefold().startswith(f"{title.casefold()}:"):
+        action = title_override[len(title) + 1:].lstrip()
+        if re.match(r"^(?:Released|Launched|Added|Deprecated|Removed|Updated)\b", action):
+            title_override = f"Google {action[0].lower()}{action[1:]}"
     if policy:
         display_title = _format_oneliner(policy[0])
     elif title_override:
@@ -2733,7 +2858,8 @@ def classify(
         display_title = _display_title(candidate, title, entity, category)
     if shipment and not candidate.verified and not re.search(r"\b(?:reports?|reported|reportedly)\b", title, re.I):
         display_title = _format_oneliner(f"{display_title}, {candidate.source} reports")
-    keys = [f"url:{_digest(url)}"]
+    # Changelog bullets link to a shared page. Its root URL cannot identify a release.
+    keys = [] if changelog_entry else [f"url:{_digest(url)}"]
     if candidate.kind not in {"filing", "status"}:
         keys.append(f"title:{_digest(f'{entity}|{_words(display_title)}')}")
         if category == "AI ACCESS":
@@ -2742,8 +2868,15 @@ def classify(
         keys.append(f"id:{_digest(f'{candidate.kind}|{candidate.external_id}')}")
     if family:
         keys.append(f"event:{_digest(f'{entity}|{family}')}")
-    if coverage := _coverage_key(candidate, title, entity, category, urgency, family):
+    if not covered_releases and (coverage := _coverage_key(candidate, title, entity, category, urgency, family)):
         keys.append(coverage)
+    superseded_by = ()
+    if category == "AI RELEASE" and family.startswith("model:") and (
+        _NAMED_MODEL_LAUNCH.search(title_override or title) or _MODEL_INTRODUCTION.search(lead)
+    ):
+        keys.append(_launch_key(entity, family.removeprefix("model:")))
+    elif category == "AI LEAK" and PRE_RELEASE_SIGHTING.search(title) and (model := _model_identity(title)):
+        superseded_by = (_launch_key(entity, model),)
     if candidate.kind == "social" and candidate.summary:
         normalized_body = _words(_clean(candidate.summary))
         if len(normalized_body) >= 32:
@@ -2752,6 +2885,7 @@ def classify(
     alert_kwargs = dict(
         title=display_title, url=candidate.url.strip(), entity=entity, category=category, urgency=urgency,
         source=candidate.source, keys=tuple(dict.fromkeys(keys)), published_at=candidate.published_at,
+        superseded_by=superseded_by, covered_releases=covered_releases,
     )
     if "summary" in Alert.__dataclass_fields__:
         alert_kwargs["summary"] = cleaned_summary
@@ -2783,7 +2917,7 @@ _IMPORTANCE_SYSTEM_PROMPT = (
 
 
 def _clean_importance_field(value: str, max_len: int) -> str:
-    cleaned = _clean(ONELINER_RAW_URL.sub("", value))
+    cleaned = _clean(INLINE_URL.sub("", value))
     cleaned = ONELINER_TRAILING_HASHTAGS.sub("", cleaned).strip()
     if len(cleaned) <= max_len:
         return cleaned

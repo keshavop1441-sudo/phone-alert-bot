@@ -40,3 +40,5 @@ class Alert:
     published_at: datetime | None = None
     summary: str = ""
     editorial: bool = False
+    superseded_by: tuple[str, ...] = ()
+    covered_releases: tuple[str, ...] = ()

@@ -19,6 +19,80 @@ def candidate(title, *, url="https://example.org/news/1", kind="news", source="R
 
 
 class RuleTests(unittest.TestCase):
+    def test_fed_forecasts_and_irrelevant_mentions_do_not_trigger_critical_alerts(self):
+        for title in (
+            "Fed to raise interest rates this month and again early next year",
+            "Reuters poll: Fed raises rates in December, then holds through spring",
+            "Fed will hold key rates near 4% for years, Fed Chair Powell says",
+            "Nvidia GPU Prices Defy Market Turmoil: Silicon Data",
+        ):
+            with self.subTest(title=title):
+                self.assertIsNone(classify(candidate(
+                    title, summary="Investors are watching uncertainty over U.S. export controls.",
+                )))
+        for title in (
+            "Fed cuts interest rates as investors expect another cut in March",
+            "Fed rate cut of 25 basis points follows three months of unchanged rates",
+            "US central bank cuts interest rates as Fed chair Powell flags mounting risks",
+            "Federal Reserve issues FOMC statement",
+        ):
+            with self.subTest(title=title):
+                result = classify(candidate(title))
+                self.assertIsNotNone(result)
+                self.assertEqual((result.category, result.urgency), ("FED RATE", "CRITICAL"))
+
+    def test_conference_arrival_and_past_employer_are_not_company_events(self):
+        self.assertIsNone(classify(candidate(
+            "Nvidia’s Huang Arrives at GTC Expo and Takes the Stage",
+            summary="Lawmakers demand Nvidia turn over a redacted safety report.",
+        )))
+        for title in (
+            "Former Google AI Scientist Dean Raises $1.2 Billion, FT Says",
+            "Google’s former top scientist raises $1.2bn for AI start-up",
+        ):
+            with self.subTest(title=title):
+                self.assertIsNone(classify(candidate(title)))
+        raised = classify(candidate("Alphabet-backed startup raises $1.2 billion in Series B funding"))
+        self.assertEqual(raised.entity, "Alphabet / Google")
+        hearing = classify(candidate("Nvidia CEO back on Capitol Hill as company's top lawyer is grilled by lawmakers"))
+        self.assertEqual((hearing.category, hearing.urgency), ("REGULATORY", "CRITICAL"))
+
+    def test_model_launch_uses_the_title_and_does_not_credit_a_future_variant(self):
+        launched = classify(candidate("Google launches Gemini 4 Live", url="https://example.org/launch"))
+        with_recap = classify(candidate(
+            "Google launches Gemini 4 Live", url="https://example.org/recap",
+            summary="Google also releases Ember, a text model.",
+        ))
+        self.assertTrue({key for key in launched.keys if key.startswith("story:")})
+        self.assertEqual(
+            {key for key in launched.keys if key.startswith(("story:", "event:"))},
+            {key for key in with_recap.keys if key.startswith(("story:", "event:"))},
+        )
+        partial = classify(candidate("Google launches Gemini 4 Live and Gemini 4 Live Translate remains in testing"))
+        self.assertFalse(partial.covered_releases)
+        for title in (
+            "Google will introduce Gemini 4 Live and Gemini 4 Live Translate next month",
+            "Google launches a pilot for Gemini 4 Live and Gemini 4 Live Translate",
+            "Google announces a patch for Gemini 4 Live across devices",
+        ):
+            with self.subTest(title=title):
+                result = classify(candidate(title))
+                if result is not None:
+                    self.assertFalse(result.covered_releases)
+                    self.assertFalse(set(result.keys) & set(launched.keys))
+
+    def test_tracker_claim_does_not_confirm_a_launch(self):
+        fields = dict(kind="social", account="@testingcatalog", verified=True)
+        self.assertIsNone(classify(candidate("BREAKING: Gemini 4 Live is now available!", **fields)))
+        self.assertIsNone(classify(candidate(
+            "Anthropic has ended the stealth testing for the current checkpoints of Opus Next", **fields,
+        )))
+        sighting = classify(candidate("Gemini 4 Live spotted in Google Cloud billing catalog"))
+        launch = classify(candidate("Google launches Gemini 4 Live", url="https://example.org/official"))
+        self.assertEqual(sighting.category, "AI LEAK")
+        self.assertTrue(set(sighting.superseded_by) & set(launch.keys))
+        self.assertFalse(set(sighting.keys) & set(launch.keys))
+
     def test_forecasts_retail_discounts_and_promotional_updates_do_not_push(self):
         for title, fields in (
             ("Wall St brokerages expect Fed to raise rates in 2027 as inflation persists", {}),
@@ -720,7 +794,8 @@ class RuleTests(unittest.TestCase):
         self.assertIsNotNone(release_note)
         self.assertEqual((mirror.entity, mirror.category), ("Anthropic", "AI RELEASE"))
         self.assertEqual((release_note.entity, release_note.category), ("Anthropic", "AI RELEASE"))
-        self.assertTrue(any(k.startswith("event:") for k in set(mirror.keys) & set(release_note.keys)))
+        self.assertEqual(len(mirror.covered_releases), 2)
+        self.assertTrue(set(mirror.covered_releases) & set(release_note.keys))
 
         models = {
             "OpenAI releases GPT-6.2 Astra": ("OpenAI", "AI RELEASE"),

@@ -23,6 +23,7 @@ from config import (
     SPEAKER_LABELS,
 )
 from state import AlertState, NtfyLimitError, TelegramLimitError, WhatsAppLimitError
+from filters import INLINE_URL
 
 if TYPE_CHECKING:
     from config import Settings
@@ -151,7 +152,6 @@ def _ntfy_title(alert: Alert) -> str:
     return _one_line(f"{alert.entity} · {alert.category}", 180)
 
 
-_NTFY_URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+")
 _RAW_AT_HANDLE_PREFIX_RE = re.compile(r"^@([A-Za-z0-9_]{1,15}):\s*")
 _SPEAKER_LABEL_ALT = "|".join(
     re.escape(label) for label in sorted(set(SPEAKER_LABELS.values()), key=len, reverse=True)
@@ -232,6 +232,7 @@ _NTFY_FLUFF_RE = re.compile(
     r"\bwe['’]?ll\s+share\s+more\s+soon\b|"
     r"\bdid(?:n['’]?t|\s+not)\s+expect\s+(?:so\s+many|this\s+many|this\s+to)\b|"
     r"\bdesigned\s+to\s+transform\s+how\s+teams\b|"
+    r"\b(?:this allows us to simplify the options|new innovations build on|left many spooked)\b|"
     r"\benhance\b.{0,80}\bcompliance programs\b.{0,90}\benabling deep integration\b"
     r")",
     re.I,
@@ -795,13 +796,13 @@ def _plain_english(text: str) -> str:
 
 def _clean_editorial_heading(value: str) -> str:
     """Clean whitespace/URLs from an LLM-written editorial heading without mangling prose."""
-    cleaned = _NTFY_URL_RE.sub("", value or "")
+    cleaned = INLINE_URL.sub("", value or "")
     cleaned = cleaned.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     return " ".join(cleaned.split()).strip()
 
 
 def _clean_ntfy_headline(value: str) -> str:
-    cleaned = _NTFY_URL_RE.sub("", value or "")
+    cleaned = INLINE_URL.sub("", value or "")
     cleaned = _NTFY_TRAILING_NOISE_RE.sub("", cleaned)
     return _plain_english(" ".join(cleaned.split()))
 
@@ -809,7 +810,7 @@ def _clean_ntfy_headline(value: str) -> str:
 def _clean_ntfy_summary(value: str) -> str:
     cleaned = (value or "").replace("\r\n", "\n").replace("\r", "\n")
     cleaned = _MD_LINE_QUOTE_RE.sub("", cleaned)
-    cleaned = _NTFY_URL_RE.sub("", cleaned)
+    cleaned = INLINE_URL.sub("", cleaned)
     cleaned = _NTFY_WP_TAIL_RE.sub("", cleaned)
     cleaned = _NTFY_HN_PREFIX_RE.sub("", cleaned)
     cleaned = _NTFY_TRAILING_NOISE_RE.sub("", cleaned)
@@ -1000,7 +1001,7 @@ _BIO_GLOSS_REJECT_RE = re.compile(
 
 def _clean_gloss_phrase(raw_gloss: str) -> str:
     gloss = " ".join((raw_gloss or "").split()).strip(" ,.;:!?\"'“”‘’()-–—")
-    gloss = _NTFY_URL_RE.sub("", gloss).strip()
+    gloss = INLINE_URL.sub("", gloss).strip()
     if _BIO_GLOSS_REJECT_RE.search(gloss):
         return ""
     if gloss.count("(") > gloss.count(")"):

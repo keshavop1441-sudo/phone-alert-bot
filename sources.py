@@ -12,6 +12,7 @@ from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from functools import partial
+from hashlib import sha256
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
@@ -810,7 +811,7 @@ def fetch_gemini_changelog(
         raw_bullets = re.split(r"(?m)^\*\s+", section_body)
         slug_date = section_date.isoformat()
         section_url = f"{base_url}#{anchor or slug_date}"
-        for bullet_idx, raw_bullet in enumerate(raw_bullets[1:], start=1):
+        for raw_bullet in raw_bullets[1:]:
             cleaned = _clean_markdown(raw_bullet)
             if len(cleaned) < 15:
                 continue
@@ -831,7 +832,7 @@ def fetch_gemini_changelog(
                 published_at=published,
                 summary=summary,
                 entity="Alphabet / Google",
-                external_id=f"gemini-changelog:{slug_date}:{bullet_idx}",
+                external_id=f"gemini-changelog:{slug_date}:{sha256(cleaned.casefold().encode('utf-8')).hexdigest()}",
                 verified=True,
             ))
     return items

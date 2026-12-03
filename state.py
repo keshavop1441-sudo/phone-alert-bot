@@ -90,15 +90,64 @@ class AlertState:
             (channel, *hashes, int(now.timestamp())),
         ).fetchone() is not None
 
+    def seen_report(self, channel: str, keys: tuple[str, ...], now: datetime) -> bool:
+        """Remember an alternate article only when a specific story was previously sent or possibly sent."""
+        if not any(key.startswith(("story:", "recap:")) for key in keys):
+            return self.seen(channel, keys, now)
+        identities = {_hash(key): key for key in keys}
+        slots = ",".join("?" for _ in identities)
+        stamp = int(now.timestamp())
+        rows = self.db.execute(
+            f"SELECT key_hash, status FROM deliveries WHERE channel = ? AND key_hash IN ({slots}) AND expires_at > ?",
+            (channel, *identities, stamp),
+        ).fetchall()
+        if not rows:
+            return False
+        known = dict(rows)
+        anchor = next((
+            digest for digest, status in rows
+            if status in {"sent", "uncertain"} and identities[digest].startswith(("story:", "recap:"))
+        ), None)
+        if anchor:
+            missing = [
+                (digest, _expiry(key, now), channel, anchor, stamp)
+                for digest, key in identities.items() if digest not in known and key.startswith(("url:", "id:"))
+            ]
+            if missing:
+                with self.db:
+                    self.db.executemany(
+                        """INSERT OR IGNORE INTO deliveries (channel, key_hash, claim_id, status, expires_at)
+                           SELECT channel, ?, claim_id, status, ? FROM deliveries
+                           WHERE channel = ? AND key_hash = ? AND expires_at > ? AND status IN ('sent', 'uncertain')""",
+                        missing,
+                    )
+        return True
+
+    def _release_claim_statuses(self, channel: str, keys: tuple[str, ...], now: datetime) -> list[str]:
+        hashes = {_hash(key) for key in keys}
+        slots = ",".join("?" for _ in hashes)
+        return [status for (status,) in self.db.execute(
+            f"SELECT status FROM deliveries WHERE channel = ? AND key_hash IN ({slots}) AND expires_at > ?",
+            (channel, *hashes, int(now.timestamp())),
+        )]
+
+    def all_seen(self, channel: str, keys: tuple[str, ...], now: datetime) -> bool:
+        return bool(keys) and len(self._release_claim_statuses(channel, keys, now)) == len(set(keys))
+
     def claim(
         self, channel: str, keys: tuple[str, ...], now: datetime, *, daily_news_limit: int | None = None,
+        superseded_by: tuple[str, ...] = (), covered_releases: tuple[str, ...] = (),
     ) -> str | None:
         claim_id = uuid4().hex
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             self.db.execute("DELETE FROM deliveries WHERE expires_at <= ?", (int(now.timestamp()),))
-            if self.seen(channel, keys, now):
+            if self.seen(channel, keys + superseded_by, now):
                 return None
+            if covered_releases:
+                statuses = self._release_claim_statuses(channel, covered_releases, now)
+                if "claimed" in statuses or len(statuses) == len(set(covered_releases)):
+                    return None
             if daily_news_limit is not None:
                 if self.news_limit_reached(channel, now, daily_news_limit):
                     return None
@@ -106,8 +155,8 @@ class AlertState:
                 expires_at = int((now + timedelta(hours=NEWS_LIMIT_WINDOW_HOURS)).timestamp())
                 self.db.execute("INSERT INTO news_claims VALUES (?, ?, ?)", (claim_id, channel, expires_at))
             self.db.executemany(
-                "INSERT INTO deliveries VALUES (?, ?, ?, 'claimed', ?)",
-                ((channel, _hash(key), claim_id, _expiry(key, now)) for key in dict.fromkeys(keys)),
+                "INSERT OR IGNORE INTO deliveries VALUES (?, ?, ?, 'claimed', ?)",
+                ((channel, _hash(key), claim_id, _expiry(key, now)) for key in dict.fromkeys(keys + covered_releases)),
             )
         return claim_id
 

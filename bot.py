@@ -24,7 +24,7 @@ from config import (
     SPEAKER_LABELS,
     Settings,
 )
-from filters import ImportanceFilter, _clean_url, _digest, classify
+from filters import INLINE_URL, ImportanceFilter, _clean_url, _digest, classify
 from models import Alert, Candidate, EarningsEvent
 from notifier import (
     DeliveryDeferred,
@@ -329,7 +329,6 @@ _SOCIAL_CLARIFY_LEAD_IN_RE = re.compile(
 )
 _DETAIL_MD_LINE_QUOTE_RE = re.compile(r"(?m)^\s*(?:>\s*)+(?=[A-Za-z\"'“‘(\[])|^\s*>\s*$")
 _DETAIL_MD_INLINE_QUOTE_RE = re.compile(r'(?<=[.!?:"”’)\]])\s+(?:>\s*)+(?=[A-Za-z"\'“‘(\[])')
-_DETAIL_URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+")
 _DETAIL_HN_PREFIX_RE = re.compile(r"(?i)^hacker\s+news(?:\s*\(\d+\s+points?\))?\.?\s*")
 _DETAIL_WP_TAIL_RE = re.compile(r"(?i)\bthe\s+post\b.*?\bappeared\s+first\s+on\b.*$")
 _DETAIL_TRAILING_NOISE_RE = re.compile(
@@ -422,12 +421,16 @@ def _story_tokens(entity: str, title: str) -> frozenset[str]:
 
 
 def _uses_story_dedup(alert: Alert) -> bool:
-    if alert.category in {"AI ACCESS", "AI POLICY", "FED RATE", "US INFLATION"} and any(
+    if alert.category in {"AI ACCESS", "AI RELEASE", "AI POLICY", "FED RATE", "US INFLATION"} and any(
         key.startswith("event:") for key in alert.keys
     ):
         # A specific event identity can distinguish changes with nearly identical wording.
         return False
     return alert.category not in {"EARNINGS REMINDER", "TEST"}
+
+
+def _story_scope(alert: Alert) -> str:
+    return f"leak:{alert.entity}" if alert.category == "AI LEAK" else alert.entity
 
 
 def utc_now() -> datetime:
@@ -600,7 +603,7 @@ def _clean_detail_text(text: str) -> str:
         return ""
     cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
     cleaned = _DETAIL_MD_LINE_QUOTE_RE.sub("", cleaned)
-    cleaned = _DETAIL_URL_RE.sub("", cleaned)
+    cleaned = INLINE_URL.sub("", cleaned)
     cleaned = _DETAIL_WP_TAIL_RE.sub("", cleaned)
     cleaned = _DETAIL_HN_PREFIX_RE.sub("", cleaned)
     cleaned = _DETAIL_TRAILING_NOISE_RE.sub("", cleaned)
@@ -702,7 +705,20 @@ def _format_x_speaker_title(alert: Alert, candidate: Candidate, *, lead_in_kind:
     if not handle:
         return replace(alert, title=clean_title) if clean_title != alert.title else alert
     handle_key = handle.casefold()
-    if handle_key in BRAND_SOCIAL_ACCOUNTS or handle_key in _ai_tracker_accounts():
+    if handle_key in BRAND_SOCIAL_ACCOUNTS:
+        announcer = "Google" if alert.entity == "Alphabet / Google" else alert.entity
+        if handle_key == "googledeepmind":
+            announcer = "Google DeepMind"
+        clean_title = re.sub(
+            r"^(?:today,?\s+)?we(?:['’]re| are)\s+(?=releasing|launching|rolling out|introducing|shipping)",
+            f"{announcer} is ", clean_title, flags=re.I,
+        )
+        clean_title = re.sub(
+            r"^(?:today,?\s+)?we (?:just )?(?=released|launched|introduced|announced|shipped)",
+            f"{announcer} ", clean_title, flags=re.I,
+        )
+        return replace(alert, title=clean_title) if clean_title != alert.title else alert
+    if handle_key in _ai_tracker_accounts():
         return replace(alert, title=clean_title) if clean_title != alert.title else alert
     speaker_label = SPEAKER_LABELS.get(handle_key)
     if speaker_label:
@@ -991,7 +1007,7 @@ def _valid_link(url: str) -> bool:
         return False
 
 
-def _alert_priority_key(alert: Alert) -> tuple[int, int, int, bool]:
+def _alert_priority_key(alert: Alert) -> tuple[int, int, int, bool, bool]:
     urgency_rank = 0 if alert.urgency.upper() == "CRITICAL" else 1
     if alert.category in {"AI POLICY", "FED RATE", "US INFLATION"} and urgency_rank == 0:
         entity_rank = 0
@@ -1005,7 +1021,7 @@ def _alert_priority_key(alert: Alert) -> tuple[int, int, int, bool]:
         category_rank = 3
     else:
         category_rank = 2
-    return (urgency_rank, entity_rank, category_rank, _is_google_news_article_url(alert.url))
+    return (urgency_rank, entity_rank, category_rank, _is_google_news_article_url(alert.url), not alert.covered_releases)
 
 
 def _entity_run_cap(entity: str) -> int:
@@ -1015,7 +1031,7 @@ def _entity_run_cap(entity: str) -> int:
 
 
 def _is_material_news(alert: Alert) -> bool:
-    return alert.category in MATERIAL_NEWS_CATEGORIES or (
+    return bool(alert.covered_releases) or alert.category in MATERIAL_NEWS_CATEGORIES or (
         alert.category in {"AI RELEASE", "PRODUCT / CHIP"} and any(key.startswith("story:") for key in alert.keys)
     )
 
@@ -1051,6 +1067,8 @@ def _fuse_sibling_summaries(alerts: list[Alert]) -> list[Alert]:
 
         for sib_idx in range(idx + 1, len(fused)):
             sibling = fused[sib_idx]
+            if (winner.category == "AI LEAK") != (sibling.category == "AI LEAK"):
+                continue
             same_event = not winner_keys.isdisjoint(key_sets[sib_idx])
             same_story = sibling.entity == winner.entity and tokens_similar(winner_tokens, token_sets[sib_idx])
             if not (same_event or same_story):
@@ -1318,14 +1336,17 @@ def deliver(
             if not notifier.channels(alert):
                 counts.channel_filtered += 1
                 continue
-            if not local_keys.isdisjoint(alert.keys):
+            if not local_keys.isdisjoint(alert.keys + alert.superseded_by) or (
+                alert.covered_releases and local_keys.issuperset(alert.covered_releases)
+            ):
                 counts.duplicate += 1
                 continue
             if entity_counts.get(alert.entity, 0) >= _entity_run_cap(alert.entity):
                 counts.capped += 1
                 continue
             tokens = _story_tokens(alert.entity, alert.title) if _uses_story_dedup(alert) else frozenset()
-            if tokens and any(tokens_similar(tokens, prior) for prior in local_stories.get(alert.entity, ())):
+            scope = _story_scope(alert)
+            if tokens and any(tokens_similar(tokens, prior) for prior in local_stories.get(scope, ())):
                 counts.duplicate += 1
                 continue
             limited = _daily_news_limit(alert) is not None
@@ -1353,8 +1374,9 @@ def deliver(
             dry_body = _ntfy_body(alert).replace("\n", " — ")
             print(f"{_ntfy_title(alert)} | {dry_body}")
             local_keys.update(alert.keys)
+            local_keys.update(alert.covered_releases)
             if len(tokens) >= SIMILAR_MIN_SHARED:
-                local_stories.setdefault(alert.entity, []).append(tokens)
+                local_stories.setdefault(scope, []).append(tokens)
             entity_counts[alert.entity] = entity_counts.get(alert.entity, 0) + 1
             news_count += int(limited)
         return 0, 0
@@ -1373,9 +1395,6 @@ def deliver(
     sent_stories: dict[tuple[str, str], list[frozenset[str]]] = {}
     with AlertState(settings.state_path) as state:
         for alert in prioritized:
-            if entity_counts.get(alert.entity, 0) >= _entity_run_cap(alert.entity):
-                counts.capped += 1
-                continue
             selected = notifier.channels(alert)
             if not selected:
                 counts.channel_filtered += 1
@@ -1385,18 +1404,24 @@ def deliver(
                 counts.unavailable += 1
                 continue
             tokens = _story_tokens(alert.entity, alert.title) if _uses_story_dedup(alert) else frozenset()
+            scope = _story_scope(alert)
             channels = tuple(
                 channel for channel in available
-                if not state.seen(channel, alert.keys, now)
+                if not state.seen_report(channel, alert.keys, now)
+                and not (alert.superseded_by and state.seen(channel, alert.superseded_by, now))
+                and not state.all_seen(channel, alert.covered_releases, now)
                 and not (
                     tokens and (
-                        any(tokens_similar(tokens, prior) for prior in sent_stories.get((channel, alert.entity), ()))
-                        or state.seen_similar(channel, alert.entity, tokens, now)
+                        any(tokens_similar(tokens, prior) for prior in sent_stories.get((channel, scope), ()))
+                        or state.seen_similar(channel, scope, tokens, now)
                     )
                 )
             )
             if not channels:
                 counts.duplicate += 1
+                continue
+            if entity_counts.get(alert.entity, 0) >= _entity_run_cap(alert.entity):
+                counts.capped += 1
                 continue
             daily_limit = _daily_news_limit(alert)
             if daily_limit is not None:
@@ -1413,7 +1438,7 @@ def deliver(
                 counts.unresolved_link += 1
                 continue
             if linked_alert is not alert:
-                channels = tuple(channel for channel in channels if not state.seen(channel, linked_alert.keys, now))
+                channels = tuple(channel for channel in channels if not state.seen_report(channel, linked_alert.keys, now))
                 if not channels:
                     counts.duplicate += 1
                     continue
@@ -1430,7 +1455,10 @@ def deliver(
                 continue
             alert_accepted = False
             for channel in channels:
-                claim = state.claim(channel, alert.keys, now, daily_news_limit=daily_limit)
+                claim = state.claim(
+                    channel, alert.keys, now, daily_news_limit=daily_limit,
+                    superseded_by=alert.superseded_by, covered_releases=alert.covered_releases,
+                )
                 if not claim:
                     continue
                 if daily_limit is not None:
@@ -1455,8 +1483,8 @@ def deliver(
                 else:
                     state.complete(claim)
                     if len(tokens) >= SIMILAR_MIN_SHARED:
-                        state.record_story(channel, alert.entity, tokens, now)
-                        sent_stories.setdefault((channel, alert.entity), []).append(tokens)
+                        state.record_story(channel, scope, tokens, now)
+                        sent_stories.setdefault((channel, scope), []).append(tokens)
                     delivered += 1
                     alert_accepted = True
                     LOG.info("%s accepted %s for %s.", channel, alert.category, alert.entity)
