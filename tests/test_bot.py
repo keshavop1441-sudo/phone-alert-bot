@@ -554,6 +554,48 @@ class BotTests(unittest.TestCase):
         self.assertEqual(self.notifier.send.call_args_list[-1].args[1].url, both.url)
         self.assertEqual(deliver([first, second], self.settings, self.notifier, NOW, False), (0, 0))
 
+    def test_joint_launch_leaves_a_model_still_in_testing_eligible(self):
+        self.notifier.channels.return_value = ("ntfy",)
+        joint = classify(Candidate(
+            "Introducing Gemini 4 Live and Gemini 4 Live Translate while Gemini 4 Ultra remains in testing",
+            "https://example.org/joint", "Google Gemini Blog", "news", verified=True,
+            entity="Alphabet / Google",
+        ))
+        ultra = classify(Candidate(
+            "Google launches Gemini 4 Ultra", "https://example.org/ultra", "Reuters", "news",
+        ))
+        self.assertEqual(deliver([joint], self.settings, self.notifier, NOW, False), (1, 0))
+        self.assertEqual(deliver([ultra], self.settings, self.notifier, NOW + timedelta(hours=1), False), (1, 0))
+
+    def test_compliance_program_does_not_block_a_later_export_control(self):
+        self.notifier.channels.return_value = ("ntfy",)
+        program = classify(Candidate(
+            "NVIDIA Announces Expanded National Security and Export Controls Compliance Programs",
+            "https://nvidia.example/compliance", "Nvidia Press Releases", "news",
+            entity="Nvidia", verified=True,
+        ))
+        action = classify(Candidate(
+            "US tightens Nvidia export controls as past restrictions backfire",
+            "https://reuters.example/controls", "Reuters", "news",
+        ))
+        self.assertIsNone(program)
+        self.assertEqual(action.urgency, "CRITICAL")
+        self.assertEqual(deliver([action], self.settings, self.notifier, NOW, False), (1, 0))
+
+    def test_retirement_stays_eligible_after_the_public_launch(self):
+        self.notifier.channels.return_value = ("ntfy",)
+        public = classify(Candidate(
+            "Google launches Gemini 4 Live", "https://example.org/launch", "Reuters", "news",
+        ))
+        retired = classify(Candidate(
+            "Google retires Gemini 4 Live", "https://example.org/retire", "Reuters", "news",
+        ))
+        self.assertEqual(deliver([public], self.settings, self.notifier, NOW, False), (1, 0))
+        self.assertEqual(
+            deliver([retired], self.settings, self.notifier, NOW + timedelta(hours=3), False),
+            (1, 0),
+        )
+
     def test_private_beta_does_not_hide_public_launch(self):
         self.notifier.channels.return_value = ("ntfy",)
         titles = (

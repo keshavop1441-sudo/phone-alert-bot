@@ -180,10 +180,66 @@ class RuleTests(unittest.TestCase):
             "DOJ Sent Nvidia Subpoenas for Help in Chip Smuggling Probes",
             source="Bloomberg", url="https://bloomberg.example/subpoena",
         ))
-        self.assertIn("story:nvidia-export-compliance", press_release.keys)
+        self.assertIsNone(press_release)
         self.assertIn("story:nvidia-export-compliance", rewrite.keys)
-        self.assertTrue(set(press_release.keys).isdisjoint(subpoena.keys))
         self.assertTrue(set(rewrite.keys).isdisjoint(subpoena.keys))
+        self.assertEqual((subpoena.category, subpoena.urgency), ("REGULATORY", "CRITICAL"))
+
+    def test_unreleased_model_is_not_a_launch_and_stays_outside_a_joint_release(self):
+        self.assertIsNone(classify(candidate(
+            "When released, it will be the first realtime voice model based on the Gemini 4 series.",
+            kind="social", source="X @geminiapp", account="geminiapp", verified=True,
+            entity="Alphabet / Google",
+        )))
+        joint = classify(candidate(
+            "Introducing Gemini 4 Live and Gemini 4 Live Translate while Gemini 4 Ultra remains in testing",
+            entity="Alphabet / Google", source="Google Gemini Blog", verified=True,
+            url="https://example.org/joint",
+        ))
+        aside = classify(candidate(
+            "Google launches Gemini 4 Live and Gemini 4 Flash, while Gemini 4 Ultra is still in testing",
+            url="https://example.org/aside",
+        ))
+        live = classify(candidate("Google launches Gemini 4 Live", url="https://example.org/live"))
+        translate = classify(candidate(
+            "Google launches Gemini 4 Live Translate", url="https://example.org/translate",
+        ))
+        flash = classify(candidate("Google launches Gemini 4 Flash", url="https://example.org/flash"))
+        ultra = classify(candidate("Google launches Gemini 4 Ultra", url="https://example.org/ultra"))
+        for alert in (joint, aside, live, translate, flash, ultra):
+            self.assertIsNotNone(alert)
+        self.assertTrue(set(joint.covered_releases) & set(live.keys))
+        self.assertTrue(set(joint.covered_releases) & set(translate.keys))
+        self.assertFalse(set(joint.covered_releases) & set(ultra.keys))
+        self.assertFalse(set(joint.keys) & set(ultra.keys))
+        self.assertTrue(set(aside.covered_releases) & set(live.keys))
+        self.assertTrue(set(aside.covered_releases) & set(flash.keys))
+        self.assertFalse(set(aside.covered_releases) & set(ultra.keys))
+
+    def test_private_beta_public_launch_and_retirement_use_different_identities(self):
+        beta = classify(candidate("Google releases Gemini 4 Live in private beta"))
+        public = classify(candidate("Google launches Gemini 4 Live", url="https://example.org/public"))
+        retired = classify(candidate("Google retires Gemini 4 Live", url="https://example.org/retired"))
+        self.assertEqual(
+            (beta.category, public.category, retired.category),
+            ("AI RELEASE", "AI RELEASE", "AI RELEASE"),
+        )
+
+        def identity(alert):
+            return {key for key in alert.keys if key.startswith(("event:", "story:"))}
+
+        self.assertTrue(identity(beta).isdisjoint(identity(public)))
+        self.assertTrue(identity(public).isdisjoint(identity(retired)))
+        self.assertTrue(identity(beta).isdisjoint(identity(retired)))
+
+    def test_compliance_program_does_not_share_an_export_control_event(self):
+        program = classify(candidate(
+            "NVIDIA Announces Expanded National Security and Export Controls Compliance Programs",
+            source="Nvidia Press Releases", entity="Nvidia", verified=True,
+        ))
+        action = classify(candidate("US tightens Nvidia export controls as past restrictions backfire"))
+        self.assertIsNone(program)
+        self.assertEqual((action.category, action.urgency), ("REGULATORY", "CRITICAL"))
 
     def test_one_liner_drops_technical_and_editorial_asides(self):
         self.assertIsNone(
@@ -1968,6 +2024,10 @@ class CeoTestimonyAndCommercializationTests(unittest.TestCase):
         # Ambiguous first-name-only / non-testimony chatter stays blocked.
         self.assertIsNone(classify(candidate("Jensen scheduled to speak at tech conference this week", source="The Verge")))
         self.assertIsNone(classify(candidate("Opinion: Why Jensen Huang should testify before Congress", source="The Verge")))
+        self.assertIsNone(classify(candidate(
+            "As the Nvidia CEO spends his week testifying before Congress, more information has emerged "
+            "about his and Nvidia’s alleged entanglements."
+        )))
 
     def test_external_ai_chip_commercialization_moves(self):
         amazon = classify(candidate(

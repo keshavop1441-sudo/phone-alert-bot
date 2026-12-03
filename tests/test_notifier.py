@@ -45,6 +45,41 @@ WHATSAPP_ENV = {
 
 
 class NotifierTests(unittest.TestCase):
+    def test_social_release_is_rewritten_in_third_person_and_a_cut_off_detail_is_left_off(self):
+        social = replace(
+            ALERT,
+            title="We are releasing CellGemma, a new open model that predicts how human cells react to medicines.",
+            url="https://x.com/geminiapp/status/1",
+            entity="Alphabet / Google",
+            category="AI RELEASE",
+            urgency="HIGH",
+            source="X @geminiapp",
+            summary="",
+        )
+        body = _ntfy_body(social)
+        self.assertEqual(
+            body,
+            "Google announced CellGemma, a new open model that predicts how human cells react to medicines.",
+        )
+        self.assertLessEqual(len(body), NTFY_BODY_MAX_CHARS)
+        self.assertNotIn("\n", body)
+        truncated = replace(
+            ALERT,
+            title="NVIDIA Announces Model Risk Bench to Help Identify and Mitigate Safety Risks",
+            url="https://blogs.nvidia.com/model-risk-bench",
+            entity="Nvidia",
+            category="AI RELEASE",
+            urgency="HIGH",
+            source="Nvidia Blog",
+            summary=(
+                "Working with partners across the Open Secure AI Alliance and the broader ecosystem, "
+                "the Model Risk Bench brings together shared"
+            ),
+        )
+        heading = _ntfy_body(truncated)
+        self.assertEqual(heading, "NVIDIA Announces Model Risk Bench to Help Identify and Mitigate Safety Risks")
+        self.assertNotIn("brings together shared", heading)
+
     def test_company_detail_retains_the_figure_and_drops_the_promotional_ending(self):
         alert = replace(ALERT, title="Amazon Leo invests in satellite production in Washington",
                         summary="Amazon has built more than 1,000 satellites for its growing constellation—and it's just getting started.")

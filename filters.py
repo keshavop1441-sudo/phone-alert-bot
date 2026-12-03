@@ -479,7 +479,7 @@ REGULATORY = (
         "export-controls",
         r"\b(?:imposes?|imposed|expands?|expanded|tightens?|tightened|strengthens?|strengthened|"
         r"eases?|eased|revises?|revised|lifts?|lifted)\b"
-        r"[^.!?,;:]{0,70}\bexport controls?\b|"
+        r"[^.!?,;:]{0,70}\bexport controls?(?!\s+compliance\b)\b|"
         r"\bexport controls?\s+(?:(?:are|were|have been)\s+)?"
         r"(?:tightened|expanded|imposed|lifted|eased|take effect|enter into force)\b|"
         r"\bviolat\w+.{0,30}\bexport control\b|"
@@ -1965,7 +1965,16 @@ def _news_match(
     if LEADING_MARKET_MOVE.search(title):
         return None
 
+    if _COMPANY_COMPLIANCE_PROGRAM.search(main_clause):
+        # Opening a compliance office is not a government export-control action.
+        return None
     regulatory = _match(REGULATORY, main_clause)
+    if regulatory == "export-controls" and _NVIDIA_EXPORT_COMPLIANCE.search(main_clause):
+        regulatory = ""
+    if regulatory == "congress-testimony" and re.match(r"^(?:as|while|amid|during)\b", main_clause, re.I):
+        # Testimony used as a scene setter is not itself a new hearing or subpoena.
+        _, _, remainder = main_clause.partition(",")
+        regulatory = _match(REGULATORY, remainder) if remainder else ""
     if regulatory and (entity := _issuer(main_clause, hinted_entity, "regulatory", allowed_entities=allowed_entities)):
         return entity, "REGULATORY", "CRITICAL", f"reg:{regulatory}"
 
@@ -2148,6 +2157,8 @@ def _ai_match(entity: str, story: str, *, verified: bool = False) -> tuple[str, 
     if AI_API_PRICE.search(story):
         return entity, "AI PRICING", "HIGH", "ai-pricing"
     named_model = _model_identity(story)
+    if _named_model_retirement(entity, story, named_model):
+        return entity, "AI RELEASE", "HIGH", f"model:{named_model}"
     if (
         not AI_DERIVATIVE.search(story)
         and not NON_FINANCIAL_GUIDANCE.search(story)
@@ -2186,6 +2197,8 @@ def _social_ai_match(entity: str, story: str) -> tuple[str, str, str, str] | Non
     if SOCIAL_OUTAGE.search(story):
         return entity, "AI OUTAGE", "HIGH", ""
     named_model = _model_identity(story)
+    if _named_model_retirement(entity, story, named_model) and not SOCIAL_RETROSPECTIVE.search(story):
+        return entity, "AI RELEASE", "HIGH", f"model:{named_model}"
     if not SOCIAL_RETROSPECTIVE.search(story):
         if not SOCIAL_WEEKLY_DIGEST.search(story) and SOCIAL_RELEASE.search(story) and (
             named_model or AI_MODEL_TERMS.search(story) or SOCIAL_AI_PRODUCT.search(story)
@@ -2732,6 +2745,63 @@ _MODEL_PREVIEW = re.compile(
     r"\b(?:in|into|as|enters?) (?:a )?(?:private beta|closed beta|limited preview|closed preview)\b",
     re.I,
 )
+_UNRELEASED_CLAIM = re.compile(
+    r"\b(?:when|once|if)\s+(?:it(?:'s| is)\s+)?(?:released|launched|unveiled|available)\b|"
+    r"\b(?:will|would|to)\s+be\s+(?:released|launched|unveiled|available)\b|"
+    r"\b(?:still|remains?|remaining|currently)\s+in\s+(?:(?:internal|closed|private|early)\s+)?"
+    r"(?:testing|preview|beta|development)\b|"
+    r"\bnot yet (?:released|launched|available|public)\b|"
+    r"\byet to (?:be )?(?:released|launch(?:ed)?|ship)\b|"
+    r"\bhas(?:n't| not) (?:been )?(?:released|launched)\b",
+    re.I,
+)
+_EXECUTIVE_RETIREMENT = re.compile(
+    r"\b(?:ceo|chief|executive|chairman|chairwoman|president|founder)\b",
+    re.I,
+)
+
+
+def _named_model_retirement(entity: str, story: str, named_model: str) -> bool:
+    """A retired model is a product event. An executive leaving the company is not."""
+    return bool(
+        named_model
+        and entity in AI_ENTITIES
+        and _MODEL_RETIREMENT.search(story)
+        and not SPECULATIVE_EVENT.search(story)
+        and not _EXECUTIVE_RETIREMENT.search(story)
+    )
+
+
+def _launch_scope(title: str) -> str:
+    """Keep clauses that announce a real launch, and drop models that are still unreleased."""
+    if not title or not _UNRELEASED_CLAIM.search(title):
+        return title
+    kept = []
+    for part in re.split(r"(?<=[.!?;])\s+|\s+(?:while|whereas)\s+", title, flags=re.I):
+        clause = part.strip(" ,")
+        if not clause:
+            continue
+        if _UNRELEASED_CLAIM.search(clause) and not _NAMED_MODEL_LAUNCH.search(_UNRELEASED_CLAIM.sub(" ", clause)):
+            continue
+        kept.append(clause)
+    return " ".join(kept)
+
+
+def _model_followed_by_unreleased(title: str, match: re.Match[str]) -> bool:
+    window = title[match.end():match.end() + 90]
+    return bool(
+        _UNRELEASED_CLAIM.search(window)
+        and re.match(
+            r"\s*(?:,\s*)?(?:which|that|is|remains|stays)\b",
+            window,
+            re.I,
+        )
+    )
+_COMPANY_COMPLIANCE_PROGRAM = re.compile(
+    r"\bnational security and export controls? compliance programs?\b|"
+    r"\b(?:compliance chief|chief compliance officer)\b",
+    re.I,
+)
 _NVIDIA_EXPORT_COMPLIANCE = re.compile(
     r"\bnational security and export controls? compliance programs?\b|"
     r"^nvidia\b.{0,55}\bcracks down\b.{0,65}\b(?:gpu|chip) tracking mandate\b|"
@@ -2746,20 +2816,35 @@ def _launch_key(entity: str, model: str) -> str:
 
 def _joint_release(title: str, family: str) -> tuple[str, ...]:
     """Only credit products explicitly introduced together, excluding comparisons and base models."""
-    matches = iter(MODEL_NAME.finditer(title))
-    first = next(matches, None)
-    if not first or not _NAMED_MODEL_LAUNCH.search(title[:first.start()]):
+    matches = list(MODEL_NAME.finditer(title))
+    if not matches or not _NAMED_MODEL_LAUNCH.search(title[:matches[0].start()]):
         return ()
-    names = [_model_identity(first[0])]
+    names = [_model_identity(matches[0][0])]
     if family != f"model:{names[0]}":
         return ()
-    previous = first
-    for match in matches:
-        if not re.fullmatch(r"\s*(?:,\s*(?:and\s+)?|and|&|\+)\s*", title[previous.end():match.start()], re.I):
+    previous = matches[0]
+    for match in matches[1:]:
+        gap = title[previous.end():match.start()]
+        if not re.fullmatch(r"\s*(?:,\s*(?:and\s+)?|and|&|\+)\s*", gap, re.I):
+            break
+        if _model_followed_by_unreleased(title, match):
             break
         names.append(_model_identity(match[0]))
         previous = match
-    if not re.match(r"^\s*(?:$|[.!?:–—(]|for\b|with\b|on\b|via\b)", title[previous.end():], re.I):
+    if names and _model_followed_by_unreleased(title, previous):
+        names = names[:-1]
+    remainder = title[previous.end():]
+    if (
+        re.match(r"^\s*(?:,\s*)?(?:while|whereas|although|though|but)\b", remainder, re.I)
+        and _UNRELEASED_CLAIM.search(remainder)
+    ):
+        remainder = ""
+    elif re.match(r"^\s*,\s*(?:which|that)\b", remainder, re.I) and _UNRELEASED_CLAIM.search(remainder):
+        names = names[:-1]
+        remainder = ""
+    if len(names) < 2:
+        return ()
+    if not re.match(r"^\s*(?:$|[,.!?:–—(]|for\b|with\b|on\b|via\b)", remainder, re.I):
         return ()
     unique = tuple(sorted(set(names)))
     return unique if len(unique) > 1 else ()
@@ -2853,6 +2938,7 @@ def classify(
             return None
     lead = _clean(candidate.summary).split(". ", 1)[0][:300]
     covered_releases = ()
+    launch_title = title_override or title
     if category == "AI RELEASE":
         if re.search(
             r"\b(?:not|never|yet to|hasn['’]t|haven['’]t|didn['’]t)\s+(?:(?:yet|officially|publicly|been)\s+)*"
@@ -2872,9 +2958,22 @@ def classify(
             family = "preview:" + (family.removeprefix("model:") if family else _digest(_words(title)))
         elif family.startswith("model:") and _MODEL_PATCH.search(title_override or title):
             family = ""
-        elif family.startswith("model:") and (members := _joint_release(title, family)):
-            family = "models:" + "|".join(members)
-            covered_releases = tuple(_launch_key(entity, member) for member in members)
+        else:
+            scoped = _launch_scope(launch_title)
+            if not scoped:
+                return None
+            launch_title = scoped
+            if family.startswith("model:"):
+                scoped_model = _model_identity(launch_title)
+                if (
+                    scoped_model
+                    and family != f"model:{scoped_model}"
+                    and _UNRELEASED_CLAIM.search(title_override or title)
+                ):
+                    family = f"model:{scoped_model}"
+                if members := _joint_release(launch_title, family):
+                    family = "models:" + "|".join(members)
+                    covered_releases = tuple(_launch_key(entity, member) for member in members)
     changelog_entry = candidate.verified and candidate.kind == "news" and candidate.external_id.startswith("gemini-changelog:")
     if changelog_entry and title_override.casefold().startswith(f"{title.casefold()}:"):
         action = title_override[len(title) + 1:].lstrip()
@@ -2909,7 +3008,7 @@ def classify(
         keys.append(coverage)
     superseded_by = ()
     if category == "AI RELEASE" and family.startswith("model:") and (
-        _NAMED_MODEL_LAUNCH.search(title_override or title) or _MODEL_INTRODUCTION.search(lead)
+        _NAMED_MODEL_LAUNCH.search(launch_title) or _MODEL_INTRODUCTION.search(lead)
     ):
         keys.append(_launch_key(entity, family.removeprefix("model:")))
     elif category == "AI LEAK" and PRE_RELEASE_SIGHTING.search(title) and (model := _model_identity(title)):

@@ -593,6 +593,15 @@ def _rewrite_first_person_detail(text: str) -> str:
     if sharing:
         rest = sharing.group(1).strip().rstrip(".")
         return _capitalize_sentence_start(f"The release opens {rest}.")
+    expanding = re.match(
+        r"^(?:today,?\s+)?we(?:'re|’re|\s+are)\s+"
+        r"(expanding|launching|releasing|introducing|announcing|opening|shipping)\s+(.+)$",
+        cleaned,
+        re.I,
+    )
+    if expanding:
+        rest = re.sub(r"\b(?:our|we)\b", "its", expanding.group(2), count=1, flags=re.I)
+        return _capitalize_sentence_start(f"The company is {expanding.group(1).lower()} {rest.strip()}")
     return cleaned
 
 
@@ -816,6 +825,40 @@ def _clean_ntfy_summary(value: str) -> str:
     cleaned = _NTFY_TRAILING_NOISE_RE.sub("", cleaned)
     cleaned = _MD_INLINE_QUOTE_RE.sub(" ", cleaned)
     return " ".join(cleaned.split()).strip(" -–—|")
+
+
+def _ends_sentence(text: str) -> bool:
+    return bool(re.search(r"""[.!?]["'”’)\]]*$""", (text or "").strip()))
+
+
+_DANGLING_DETAIL_END = re.compile(
+    r"(?:[,:;–—-]|\b(?:a|an|the|and|or|but|nor|of|to|for|with|from|in|on|at|by|as|into|over|"
+    r"under|its|their|our|new|including|across|other|more|additional|various|several|such|"
+    r"shared|using|via|per|than|about|between|within|without|after|before|while|which|that|"
+    r"who|whom|whose|this|these|those|some|any))\s*$",
+    re.I,
+)
+
+
+def _detail_is_complete(text: str) -> bool:
+    """Keep a finished clause. Drop a feed excerpt that stops mid-phrase."""
+    cleaned = (text or "").strip()
+    if _ends_sentence(cleaned):
+        return True
+    if len(cleaned) < 25 or _DANGLING_DETAIL_END.search(cleaned):
+        return False
+    return True
+
+
+def _social_alert_source(alert: Alert) -> bool:
+    source = (getattr(alert, "source", "") or "").casefold()
+    if source.startswith(("x @", "x:", "truth social")) or " via nextreset" in source:
+        return True
+    host = (urlsplit(getattr(alert, "url", "") or "").hostname or "").lower()
+    return host in {
+        "x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com",
+        "truthsocial.com", "www.truthsocial.com",
+    }
 
 
 def _split_sentences(text: str) -> list[str]:
@@ -1350,7 +1393,10 @@ def _select_best_detail(
 
     if require_complete:
         # Prefer a complete sentence that fits entirely inside max_chars without mid-sentence cutoff.
-        fitting = [item for item in deduped if len(item[2]) <= max_chars]
+        fitting = [
+            item for item in deduped
+            if len(item[2]) <= max_chars and _detail_is_complete(item[2])
+        ]
         if fitting:
             chosen = [fitting[0]]
             if max_sentences >= 2 and len(fitting) >= 2:
@@ -1367,6 +1413,8 @@ def _select_best_detail(
             return ""
         # Fallback: trim top-scoring sentence at a clean grammatical clause boundary.
         for item in deduped:
+            if len(item[2]) <= max_chars and not _detail_is_complete(item[2]):
+                continue
             clause = _trim_clean_clause(item[2], max_chars)
             if clause and len(clause) >= 25 and _detail_overlap(headline_words, clause) < _BIDIRECTIONAL_OVERLAP_THRESHOLD:
                 return clause
@@ -1392,6 +1440,12 @@ def _select_best_detail(
 def _synthesize_elaborate_heading(alert: Alert) -> str:
     """Build ONE single cohesive, elaborate, plain-English heading (<= 320 chars, zero newlines)."""
     headline = _clean_ntfy_headline(alert.title) or f"{alert.entity} {alert.category} update"
+    if re.match(r"^(?:today\s+)?we\b", headline, re.I) and _social_alert_source(alert):
+        speaker = "Google" if alert.entity == "Alphabet / Google" else (alert.entity or "").strip()
+        if speaker:
+            rewritten = _format_speaker_heading(speaker, headline)
+            if rewritten:
+                headline = rewritten
     raw_summary = getattr(alert, "summary", "") or ""
 
     # 1. Weave at most one concise inline plain-English gloss for an unfamiliar startup/org/product.
