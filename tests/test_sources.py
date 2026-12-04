@@ -55,6 +55,11 @@ from sources import (
     fetch_issuer_calls,
     fetch_major_incidents,
     fetch_official_rss,
+    TRENDFORCE_DRAM_URL,
+    TRENDFORCE_PRESS_URL,
+    _trendforce_price_candidates,
+    fetch_trendforce_press,
+    fetch_trendforce_prices,
     fetch_rss_bridge,
     fetch_sec_atom,
     fetch_sec_company,
@@ -369,6 +374,9 @@ class SourceTests(unittest.TestCase):
             "X: AI Leak & Release Trackers",
             "X: Chips, Asia AI & Voices",
             "Truth Social @realDonaldTrump",
+            "TrendForce DRAM prices",
+            "TrendForce NAND prices",
+            "TrendForce Press Center",
         ):
             self.assertIn(name, names)
         self.assertNotIn("X: OpenAI Official & Execs", names)
@@ -392,7 +400,9 @@ class SourceTests(unittest.TestCase):
         self.assertIn("Thinking Machines Lab", ENTITIES)
         self.assertIn("Thinking Machines Lab", DEFAULT_ENABLED_ENTITIES)
         self.assertIn("AI Policy", DEFAULT_ENABLED_ENTITIES)
-        self.assertEqual(len(DEFAULT_ENABLED_ENTITIES), 24)
+        self.assertEqual(len(DEFAULT_ENABLED_ENTITIES), 25)
+        self.assertIn("Memory Prices", DEFAULT_ENABLED_ENTITIES)
+        self.assertEqual(ENTITY_INPUT_ALIASES["memory prices"], "Memory Prices")
         for alias in ("thinking machines", "thinking machines lab", "thinking mind", "thinkymachines", "mira murati"):
             self.assertEqual(ENTITY_INPUT_ALIASES[alias], "Thinking Machines Lab")
         self.assertEqual(Settings().news_max_age_minutes, 360)
@@ -691,7 +701,10 @@ class SourceTests(unittest.TestCase):
             for entity, _ in entries
         }
         for company in DEFAULT_ENABLED_ENTITIES:
-            if company not in {"Jim Cramer", "Michael Burry", "Donald Trump", "US Inflation", "Fed Rate", "AI Policy"}:
+            if company not in {
+                "Jim Cramer", "Michael Burry", "Donald Trump", "US Inflation", "Fed Rate",
+                "AI Policy", "Memory Prices",
+            }:
                 self.assertIn(company, covered_companies)
         self.assertEqual(len(REUTERS_NEWS_GROUPS), 2)
         self.assertEqual(len(NEWS_GROUP_QUERIES), 5)
@@ -1791,6 +1804,74 @@ class SourceTests(unittest.TestCase):
         }
         with patch.object(session, "get", side_effect=[wiki_404, json_response(wikidata_fintech)]):
             self.assertEqual(fetch_entity_gloss("Atlas", domain_hint="quantum"), "")
+
+
+    def test_trendforce_public_spot_rows_keep_material_moves_and_baselines(self):
+        weekly = """
+        <div class="price-title">Module Spot Price</div>
+        <p>Last Update 2026-11-23 14:40 (GMT+8)</p>
+        <table>
+          <tr><th>Item</th><th>Weekly High</th><th>Session Average</th><th>Average Change</th></tr>
+          <tr><td>DDR5 RDIMM 32GB 4800/5600</td><td>1,700.00</td><td>1,645.00</td><td>-11.80 %</td></tr>
+          <tr><td>DDR5 UDIMM 16GB</td><td>283.00</td><td>244.333</td><td>0.00 %</td></tr>
+        </table>
+        """
+        daily = """
+        <div class="price-title">DRAM Spot Price</div>
+        <p>Last Update 2026-12-04 11:00 (GMT+8)</p>
+        <table>
+          <tr><th>Item</th><th>Daily High</th><th>Session Average</th><th>Session Change</th></tr>
+          <tr><td><span title="Samsung, SK Hynix, Micron">DDR5 16Gb (2Gx8) 4800/5600</span></td>
+              <td>71.00</td><td>58.167</td><td>-0.23 %</td></tr>
+        </table>
+        <div class="price-title">DRAM Contract Price</div>
+        <p>Last Update 2026-12-04 11:00 (GMT+8)</p>
+        <table>
+          <tr><th>Item</th><th>Session Average</th><th>Average Change</th></tr>
+          <tr><td>DDR5 16Gb</td><td>80.00</td><td>24.06 %</td></tr>
+        </table>
+        """
+        later = daily.replace("58.167", "50.000").replace("-0.23 %", "-0.10 %").replace("2026-12-04", "2026-12-11")
+        press = """
+        <a href="/presscenter/news/20261123-13000.html"><strong>TrendForce forecasts DDR5 contract prices will rise 13-18% quarter over quarter in 1Q27.</strong></a>
+        <h4><strong>23 November 2026</strong></h4>
+        <a href="/presscenter/news/20261123-13001.html"><strong>Global NAND Flash revenue rose by 25.2% QoQ in 3Q26, Says TrendForce</strong></a>
+        <h4><strong>23 November 2026</strong></h4>
+        """
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "memory.sqlite3"
+            module_rows = _trendforce_price_candidates(
+                weekly, now=datetime(2026, 11, 23, 8, tzinfo=UTC), page=TRENDFORCE_DRAM_URL,
+                state=None, max_age_minutes=360, nand=False,
+            )
+            self.assertEqual(len(module_rows), 1)
+            self.assertIn("fell 11.80%", module_rows[0].title)
+            self.assertNotIn("Samsung", module_rows[0].title)
+            with patch("sources._get", return_value=response(daily, TRENDFORCE_DRAM_URL, "text/html")):
+                self.assertEqual(fetch_trendforce_prices(
+                    datetime(2026, 12, 4, 4, tzinfo=UTC), url=TRENDFORCE_DRAM_URL, timeout=5,
+                    state_path=path, record=True, max_age_minutes=360,
+                ), [])
+            with patch("sources._get", return_value=response(later, TRENDFORCE_DRAM_URL, "text/html")):
+                moved = fetch_trendforce_prices(
+                    datetime(2026, 12, 11, 4, tzinfo=UTC), url=TRENDFORCE_DRAM_URL, timeout=5,
+                    state_path=path, record=True, max_age_minutes=360,
+                )
+            self.assertEqual(len(moved), 1)
+            self.assertIn("from 58.167 on 2026-12-04", moved[0].title)
+            with AlertState(path) as state:
+                self.assertEqual(
+                    state.memory_quote_before("dram-spot:ddr5-16gb-2gx8-4800-5600", "2026-12-11", 6),
+                    ("2026-12-04", "58.167"),
+                )
+        with patch("sources._get", return_value=response(press, TRENDFORCE_PRESS_URL, "text/html")):
+            headlines = fetch_trendforce_press(
+                datetime(2026, 11, 23, 12, tzinfo=UTC), url=TRENDFORCE_PRESS_URL,
+                timeout=5, max_age_minutes=360,
+            )
+        self.assertEqual(len(headlines), 1)
+        self.assertIn("13-18%", headlines[0].title)
+        self.assertTrue(headlines[0].url.startswith("https://www.trendforce.com/presscenter/news/"))
 
 
 if __name__ == "__main__":

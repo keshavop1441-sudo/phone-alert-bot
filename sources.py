@@ -9,7 +9,8 @@ import re
 import threading
 import time
 from collections.abc import Callable
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from functools import partial
 from hashlib import sha256
@@ -2702,7 +2703,283 @@ def fetch_earnings_schedule(_now: datetime, *, path: Path) -> list[EarningsEvent
     return events
 
 
-def get_sources(settings: Settings, *, http_cache: object | None = None) -> list[Source]:
+TRENDFORCE_DRAM_URL = "https://www.trendforce.com/price/dram/dram_spot"
+TRENDFORCE_NAND_URL = "https://www.trendforce.com/price/flash/flash_spot"
+TRENDFORCE_PRESS_URL = "https://www.trendforce.com/presscenter/news/Semiconductors"
+_TRENDFORCE_GMT8 = timezone(timedelta(hours=8))
+_PRICE_TABLE_RE = re.compile(r"<table\b[\s\S]*?</table>", re.I)
+_PRICE_ROW_RE = re.compile(r"<tr\b[\s\S]*?</tr>", re.I)
+_PRICE_CELL_RE = re.compile(r"<t[dh]\b[^>]*>([\s\S]*?)</t[dh]>", re.I)
+_PRICE_UPDATE_RE = re.compile(r"Last Update (\d{4}-\d{2}-\d{2})(?: (\d{2}:\d{2}))?")
+_PRICE_TITLE_RE = re.compile(r'class="price-title">\s*([^<]+)')
+_PRESS_ITEM_RE = re.compile(
+    r'href="(/presscenter/news/\d{8}-\d+\.html)"[^>]*>\s*(?:<strong>)?\s*([^<]+?)\s*(?:</strong>)?\s*</a>'
+    r"[\s\S]{0,400}?<h4[^>]*>\s*(?:<strong>)?\s*(\d{1,2}\s+[A-Za-z]+\s+20\d{2})",
+    re.I,
+)
+
+
+def _read_text(url: str, timeout: float) -> str:
+    try:
+        return _get(url, timeout).text
+    except requests.Timeout:
+        return _get(url, timeout).text
+
+
+def _cell_text(value: str) -> str:
+    return " ".join(unescape(re.sub(r"<[^>]+>", " ", value)).split())
+
+
+def _trendforce_stamp(day: str, clock: str, now: datetime) -> datetime | None:
+    try:
+        stamp = datetime.strptime(f"{day} {clock or '00:00'}", "%Y-%m-%d %H:%M").replace(tzinfo=_TRENDFORCE_GMT8)
+    except ValueError:
+        return None
+    stamp = stamp.astimezone(UTC)
+    if stamp > now + timedelta(minutes=5):
+        return None
+    return stamp
+
+
+def _memory_series(basis: str, item: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", item.casefold()).strip("-")
+    return f"{basis}:{slug}"[:180]
+
+
+def _memory_form(item: str) -> str:
+    if re.search(r"\b(?:so-dimm|rdimm|udimm|dimm|module)\b", item, re.I) or re.search(r"\d\s*GB\b", item):
+        return "module"
+    if re.search(r"\d\s*Gb\b", item):
+        return "chip"
+    return "spot"
+
+
+def _quoted_move(current: str, previous: str) -> Decimal | None:
+    try:
+        new = Decimal(current.replace(",", ""))
+        old = Decimal(previous.replace(",", ""))
+    except Exception:
+        return None
+    if old == 0:
+        return None
+    return ((new - old) / old * Decimal(100)).quantize(Decimal("0.1"))
+
+
+def _memory_candidate(
+    *,
+    item: str,
+    basis: str,
+    form: str,
+    average: str,
+    as_of: str,
+    published_at: datetime,
+    page: str,
+    series: str,
+    move: str,
+    magnitude: str,
+    prior: str = "",
+    prior_day: str = "",
+    currency: str = "",
+) -> Candidate:
+    amount = f"{currency} {average}".strip()
+    if prior and prior_day:
+        compared = f" on {as_of} from {prior} on {prior_day}, compared with the earlier TrendForce session average."
+    else:
+        compared = f" on {as_of}, TrendForce reports."
+    title = f"{item} {form} {basis} average {move} {magnitude}% to {amount}{compared}"
+    return Candidate(
+        title=title,
+        url=f"{page}?item={quote(series)}",
+        source="TrendForce",
+        kind="news",
+        entity="Memory Prices",
+        verified=True,
+        published_at=published_at,
+        summary="",
+        external_id=f"memory:{series}:{as_of}:{magnitude}",
+    )
+
+
+def fetch_trendforce_prices(
+    now: datetime,
+    *,
+    url: str,
+    timeout: float,
+    state_path: Path,
+    record: bool,
+    max_age_minutes: int,
+    nand: bool = False,
+) -> list[Candidate]:
+    """Read public TrendForce spot tables. The first quote of a series is only a baseline."""
+    html = _read_text(url, timeout)
+    from state import AlertState
+
+    state = AlertState(state_path) if record else None
+    try:
+        return _trendforce_price_candidates(
+            html, now=now, page=url, state=state, max_age_minutes=max_age_minutes, nand=nand,
+        )
+    finally:
+        if state is not None:
+            state.db.close()
+
+
+def _trendforce_price_candidates(
+    html: str,
+    *,
+    now: datetime,
+    page: str,
+    state: object | None,
+    max_age_minutes: int,
+    nand: bool,
+) -> list[Candidate]:
+    found = []
+    for table in _PRICE_TABLE_RE.finditer(html):
+        previous = html[max(0, table.start() - 700): table.start()]
+        title_match = None
+        for title_match in _PRICE_TITLE_RE.finditer(previous):
+            pass
+        updated = None
+        for updated in _PRICE_UPDATE_RE.finditer(previous):
+            pass
+        label = title_match.group(1).casefold() if title_match else ""
+        if "contract" in label or "gddr" in label:
+            continue
+        if not updated:
+            continue
+        published = _trendforce_stamp(updated.group(1), updated.group(2) or "", now)
+        if published is None or published < now - timedelta(minutes=max(max_age_minutes, 24 * 60)):
+            continue
+        rows = _PRICE_ROW_RE.findall(table.group(0))
+        if len(rows) < 2:
+            continue
+        headers = [_cell_text(cell) for cell in _PRICE_CELL_RE.findall(rows[0])]
+        average_at = next((i for i, name in enumerate(headers) if name.casefold() in {"session average", "average"}), None)
+        change_at = next((i for i, name in enumerate(headers) if "change" in name.casefold() and "low" not in name.casefold()), None)
+        if average_at is None:
+            continue
+        cadence = "week" if any(name.casefold().startswith("weekly") for name in headers) else "session"
+        currency = "USD" if re.search(r"\bUSD\b|US\$", previous) else ""
+        for row in rows[1:]:
+            cells = [_cell_text(cell) for cell in _PRICE_CELL_RE.findall(row)]
+            if len(cells) <= average_at or not cells[0]:
+                continue
+            item = cells[0]
+            if nand and not re.search(r"\b(?:nand|slc|mlc|tlc|qlc)\b", item, re.I):
+                continue
+            if re.search(r"\b(?:card|usb|microsd|sd card)\b", item, re.I):
+                continue
+            average = cells[average_at].replace(" ", "")
+            if not re.fullmatch(r"\d[\d,]*(?:\.\d+)?", average):
+                continue
+            change = None
+            if change_at is not None and change_at < len(cells):
+                parsed = re.search(r"-?\d+(?:\.\d+)?", cells[change_at].replace(",", ""))
+                if parsed:
+                    change = Decimal(parsed.group(0))
+            series = _memory_series("nand-spot" if nand else "dram-spot", item)
+            form = _memory_form(item)
+            basis = "spot"
+            emitted = _emit_memory_row(
+                item=item, basis=basis, form=form, average=average, change=change, cadence=cadence,
+                as_of=updated.group(1), published_at=published, page=page, series=series,
+                state=state, currency=currency,
+            )
+            if emitted is not None:
+                found.append(emitted)
+    return found
+
+
+def _emit_memory_row(
+    *,
+    item: str,
+    basis: str,
+    form: str,
+    average: str,
+    change: Decimal | None,
+    cadence: str,
+    as_of: str,
+    published_at: datetime,
+    page: str,
+    series: str,
+    state: object | None,
+    currency: str,
+) -> Candidate | None:
+    def remember() -> None:
+        if state is not None and hasattr(state, "remember_memory_quote"):
+            state.remember_memory_quote(series, as_of, average)
+
+    def build(move: str, magnitude: str, prior: str = "", prior_day: str = "") -> Candidate:
+        return _memory_candidate(
+            item=item, basis=basis, form=form, average=average, as_of=as_of,
+            published_at=published_at, page=page, series=series, move=move,
+            magnitude=magnitude, prior=prior, prior_day=prior_day, currency=currency,
+        )
+
+    if cadence == "week":
+        remember()
+        if change is None or abs(change) < 5:
+            return None
+        return build("fell" if change < 0 else "rose", format(abs(change), "f"))
+    if change is not None and abs(change) >= 5:
+        remember()
+        return build("fell" if change < 0 else "rose", format(abs(change), "f"))
+    if state is not None and hasattr(state, "memory_quote_before"):
+        for min_days, bar in ((6, Decimal("5")), (28, Decimal("10"))):
+            selected = state.memory_quote_before(series, as_of, min_days)
+            if not selected:
+                continue
+            delta = _quoted_move(average, selected[1])
+            if delta is not None and abs(delta) >= bar:
+                remember()
+                return build(
+                    "fell" if delta < 0 else "rose",
+                    format(abs(delta), "f"),
+                    selected[1],
+                    selected[0],
+                )
+    remember()
+    return None
+
+
+def fetch_trendforce_press(
+    now: datetime,
+    *,
+    url: str,
+    timeout: float,
+    max_age_minutes: int,
+) -> list[Candidate]:
+    """Keep a TrendForce press headline only when it already states a price benchmark."""
+    from filters import _memory_price_match
+
+    html = _read_text(url, timeout)
+    items = []
+    seen = set()
+    for match in _PRESS_ITEM_RE.finditer(html):
+        href, title, day = match.group(1), _cell_text(match.group(2)), _cell_text(match.group(3))
+        if href in seen or _memory_price_match(title) is None:
+            continue
+        try:
+            published = datetime.strptime(day, "%d %B %Y").replace(tzinfo=_TRENDFORCE_GMT8).astimezone(UTC)
+        except ValueError:
+            continue
+        if published > now + timedelta(minutes=5) or published < now - timedelta(minutes=max(max_age_minutes, 24 * 60)):
+            continue
+        seen.add(href)
+        items.append(Candidate(
+            title=title,
+            url=f"https://www.trendforce.com{href}",
+            source="TrendForce",
+            kind="news",
+            entity="Memory Prices",
+            verified=True,
+            published_at=published,
+            summary="",
+        ))
+    return items
+
+
+def get_sources(settings: Settings, *, http_cache: object | None = None, record_state: bool = True) -> list[Source]:
     """Return independently callable adapters so slow and failed feeds are isolated."""
     timeout = settings.http_timeout
     enabled = frozenset(settings.enabled_entities)
@@ -2812,6 +3089,31 @@ def get_sources(settings: Settings, *, http_cache: object | None = None) -> list
                 accounts=settings.x_accounts,
                 timeout=timeout,
                 window_minutes=min(settings.news_max_age_minutes, 120),
+            ),
+        ))
+
+    if "Memory Prices" in enabled:
+        memory = {
+            "timeout": timeout,
+            "state_path": settings.state_path,
+            "record": record_state,
+            "max_age_minutes": settings.news_max_age_minutes,
+        }
+        sources.append((
+            "TrendForce DRAM prices",
+            partial(fetch_trendforce_prices, url=TRENDFORCE_DRAM_URL, nand=False, **memory),
+        ))
+        sources.append((
+            "TrendForce NAND prices",
+            partial(fetch_trendforce_prices, url=TRENDFORCE_NAND_URL, nand=True, **memory),
+        ))
+        sources.append((
+            "TrendForce Press Center",
+            partial(
+                fetch_trendforce_press,
+                url=TRENDFORCE_PRESS_URL,
+                timeout=timeout,
+                max_age_minutes=settings.news_max_age_minutes,
             ),
         ))
 

@@ -1,5 +1,6 @@
 from collections.abc import Iterable
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+import re
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -442,6 +443,51 @@ class AlertState:
                     )
                 else:
                     self.db.execute("DELETE FROM feed_http_cache WHERE url_hash = ?", (url_hash,))
+
+    def _memory_tables(self) -> None:
+        self.db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_quotes (
+                series TEXT NOT NULL,
+                as_of TEXT NOT NULL,
+                average TEXT NOT NULL,
+                PRIMARY KEY (series, as_of)
+            )
+            """
+        )
+
+    def remember_memory_quote(self, series: str, as_of: str, average: str) -> None:
+        """Store one published benchmark. The first quote for a day is the baseline."""
+        if not series or not _iso_day(as_of) or not average:
+            return
+        with self._lock:
+            with self.db:
+                self._memory_tables()
+                self.db.execute(
+                    "INSERT OR IGNORE INTO memory_quotes (series, as_of, average) VALUES (?, ?, ?)",
+                    (series[:180], as_of, average[:40]),
+                )
+
+    def memory_quote_before(self, series: str, as_of: str, min_days: int) -> tuple[str, str] | None:
+        """Return the newest stored average at least min_days before as_of."""
+        if not series or not _iso_day(as_of):
+            return None
+        cutoff = (date.fromisoformat(as_of) - timedelta(days=min_days)).isoformat()
+        with self._lock:
+            self._memory_tables()
+            row = self.db.execute(
+                """
+                SELECT as_of, average FROM memory_quotes
+                WHERE series = ? AND as_of <= ?
+                ORDER BY as_of DESC LIMIT 1
+                """,
+                (series[:180], cutoff),
+            ).fetchone()
+        return (row[0], row[1]) if row else None
+
+
+def _iso_day(value: str) -> bool:
+    return bool(re.fullmatch(r"20\d{2}-\d{2}-\d{2}", value))
 
 
 def _hash(key: str) -> str:

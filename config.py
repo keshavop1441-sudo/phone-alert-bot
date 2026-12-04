@@ -36,7 +36,7 @@ WATCHLIST = {
 ENTITIES = tuple(dict.fromkeys((
     *WATCHLIST.values(), "OpenAI", "Anthropic", "Thinking Machines Lab", "xAI",
     "DeepSeek", "Moonshot AI", "Zhipu AI", "ByteDance",
-    "Jim Cramer", "Michael Burry", "Donald Trump", "US Inflation", "Fed Rate", "AI Policy",
+    "Jim Cramer", "Michael Burry", "Donald Trump", "US Inflation", "Fed Rate", "AI Policy", "Memory Prices",
 )))
 
 DEFAULT_ENABLED_ENTITIES = (
@@ -64,6 +64,7 @@ DEFAULT_ENABLED_ENTITIES = (
     "US Inflation",
     "Fed Rate",
     "AI Policy",
+    "Memory Prices",
 )
 
 ENTITY_INPUT_ALIASES = {
@@ -100,6 +101,9 @@ ENTITY_INPUT_ALIASES = {
     "federal reserve": "Fed Rate",
     "interest rate": "Fed Rate",
     "fed rates": "Fed Rate",
+    "memory prices": "Memory Prices",
+    "memory price": "Memory Prices",
+    "dram prices": "Memory Prices",
 }
 
 SOCIAL_ACCOUNTS = {

@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import re
+from datetime import date
 import unicodedata
 from decimal import Decimal
 from html import unescape
@@ -212,6 +213,8 @@ SPECIALIST_NEWS_PUBLISHERS = frozenset({
     "hacker news",
     "korea economic daily",
     "digitimes",
+    "trendforce",
+    "dramexchange",
     # Official mirror RSS feeds (verified=False in sources.py)
     "anthropic news",
     "anthropic research",
@@ -1930,6 +1933,148 @@ def _macro_or_voice_match(title: str, hinted_entity: str, verified: bool, source
     return None
 
 
+# A public spot series alerts on a stated move of at least 5% over a week or a
+# single session, and 10% over a month or year. A stated quarterly contract or
+# forecast move uses the 5% floor. Smaller session prints stay stored as the
+# baseline until a later comparison clears the bar.
+_MEMORY_WEEK_MOVE = 5
+_MEMORY_MONTH_MOVE = 10
+_MEMORY_PRODUCT = re.compile(
+    r"\b(?:ddr4|ddr5|hbm\d*|dram|nand(?:\s+flash)?|enterprise\s+ssd)\b",
+    re.I,
+)
+_MEMORY_RETAIL = re.compile(
+    r"\b(?:coupons?|% off|discount|retailers?|promo(?:tion| code)?|on sale|best buy)\b",
+    re.I,
+)
+_MEMORY_FORECAST = re.compile(
+    r"\b(?:forecasts?|projected|projections?|estimates?|expects?|outlook|set to|seen)\b",
+    re.I,
+)
+_MEMORY_FORECASTER = re.compile(r"\b(?:trendforce|dramexchange)\b", re.I)
+_MEMORY_UNCERTAIN = re.compile(r"\b(?:could|might|may)\b", re.I)
+_MEMORY_PERCENT = re.compile(
+    r"(?P<lo>\d+(?:\.\d+)?)\s*(?:-|–|to)\s*(?P<hi>\d+(?:\.\d+)?)\s*%"
+    r"|(?P<single>\d+(?:\.\d+)?)\s*%",
+    re.I,
+)
+_MEMORY_DATE = re.compile(r"20\d{2}-\d{2}-\d{2}")
+_MEMORY_UP = re.compile(
+    r"\b(?:rise|rose|rises|rising|higher|increases?|increased|gains?|gained|climbed|surges?|surged|hikes?|up)\b",
+    re.I,
+)
+_MEMORY_DOWN = re.compile(
+    r"\b(?:fall|fell|falls|falling|lower|declines?|declined|drops?|dropped|cuts?|slipped|down)\b",
+    re.I,
+)
+_MEMORY_FLAT = re.compile(r"\b(?:unchanged|flat|steady|holds|held|little changed)\b", re.I)
+
+
+def _memory_magnitude(raw: str) -> str:
+    value = Decimal(raw)
+    text = format(value, "f").rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _memory_leading_company(title: str) -> bool:
+    cleaned = LEADING_ISSUER.sub("", title)
+    starts = [
+        match.start()
+        for pattern in ENTITY_PATTERNS.values()
+        if (match := pattern.search(cleaned))
+    ]
+    return bool(starts) and min(starts) <= 20
+
+
+def _memory_price_match(
+    title: str,
+    *,
+    allowed_entities: set[str] | frozenset[str] | tuple[str, ...] | None = None,
+) -> tuple[str, str, str, str] | None:
+    """Classify a dated DRAM, HBM, or NAND benchmark that names no company actor."""
+    if allowed_entities is not None and "Memory Prices" not in allowed_entities:
+        return None
+    if (
+        not _MEMORY_PRODUCT.search(title)
+        or _MEMORY_RETAIL.search(title)
+        or _MEMORY_UNCERTAIN.search(title)
+        or _MEMORY_FLAT.search(title)
+        or _memory_leading_company(title)
+    ):
+        return None
+    percent = None
+    for match in _MEMORY_PERCENT.finditer(title):
+        window = title[max(0, match.start() - 40): match.end() + 40]
+        if re.search(r"\b(?:revenue|sales|shipments|shares|stocks?)\b", window, re.I):
+            continue
+        percent = match
+        break
+    if percent is None:
+        return None
+    forecast = bool(_MEMORY_FORECAST.search(title))
+    if forecast and not _MEMORY_FORECASTER.search(title):
+        return None
+    if percent.group("single"):
+        magnitude = _memory_magnitude(percent.group("single"))
+        size = Decimal(magnitude)
+    else:
+        magnitude = f"{_memory_magnitude(percent.group('lo'))}-{_memory_magnitude(percent.group('hi'))}"
+        size = max(Decimal(_memory_magnitude(percent.group("lo"))), Decimal(_memory_magnitude(percent.group("hi"))))
+    if size == 0:
+        return None
+    before = title[: percent.start()]
+    up = _MEMORY_UP.search(before)
+    down = _MEMORY_DOWN.search(before)
+    if not up and not down:
+        return None
+    negative = bool(down) and (not up or down.start() > up.start())
+    signed = f"-{magnitude}" if negative else f"+{magnitude}"
+    month = bool(re.search(r"\b(?:months?|mom|m/m|year over year|yoy|y/y)\b", title, re.I))
+    quarter = bool(re.search(r"\b(?:quarters?|qoq|q/q)\b", title, re.I)) or bool(
+        re.search(r"\b[1-4]q\d{2}\b", title, re.I)
+    )
+    week = bool(re.search(r"\b(?:weeks?|wow|w/w)\b", title, re.I))
+    dates = _MEMORY_DATE.findall(title)
+    if len(dates) >= 2:
+        gap = abs((date.fromisoformat(dates[-1]) - date.fromisoformat(dates[0])).days)
+        week = week or gap >= 6
+    if month:
+        bar = _MEMORY_MONTH_MOVE
+    elif quarter or week or forecast:
+        bar = _MEMORY_WEEK_MOVE
+    elif dates:
+        bar = _MEMORY_WEEK_MOVE
+    else:
+        return None
+    if size < bar:
+        return None
+    product = _MEMORY_PRODUCT.search(title).group(0).casefold()
+    product = re.sub(r"\s+", "-", product)
+    if re.search(r"\b(?:so-dimm|rdimm|udimm|dimm|module)\b", title, re.I) or re.search(r"\d\s*GB\b", title):
+        form = "module"
+    elif re.search(r"\d\s*Gb\b", title) or re.search(r"\bchips?\b", title, re.I):
+        form = "chip"
+    else:
+        form = "market"
+    capacity = ""
+    if form == "module" and (found := re.search(r"(\d+(?:\.\d+)?)\s*GB\b", title)):
+        capacity = f"-{found.group(1).casefold()}gb"
+    elif form == "chip" and (found := re.search(r"(\d+(?:\.\d+)?)\s*Gb\b", title)):
+        capacity = f"-{found.group(1).casefold()}gb"
+    basis = "contract" if re.search(r"\bcontracts?\b", title, re.I) else "spot"
+    if re.search(r"\baverage selling price\b|\basp\b", title, re.I):
+        basis = "asp"
+    kind = "forecast" if forecast else "actual"
+    if quarter and (period_match := re.search(r"\b([1-4]q\d{2})\b", title, re.I)):
+        period = period_match.group(1).casefold()
+    elif dates:
+        period = max(dates)
+    else:
+        return None
+    family = f"memory:{product}{capacity}-{form}:{basis}:{kind}:{period}:{signed}"
+    return "Memory Prices", "MEMORY PRICE", "HIGH", family
+
+
 def _news_match(
     title: str,
     hinted_entity: str,
@@ -1964,6 +2109,9 @@ def _news_match(
 
     if LEADING_MARKET_MOVE.search(title):
         return None
+
+    if memory := _memory_price_match(title, allowed_entities=allowed_entities):
+        return memory
 
     if _COMPANY_COMPLIANCE_PROGRAM.search(main_clause):
         # Opening a compliance office is not a government export-control action.

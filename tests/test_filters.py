@@ -2061,6 +2061,55 @@ class CeoTestimonyAndCommercializationTests(unittest.TestCase):
             with self.subTest(blocked=headline):
                 self.assertIsNone(classify(candidate(headline, source="Reuters")))
 
+    def test_memory_benchmarks_keep_series_period_and_forecast_distinct(self):
+        # Public TrendForce module spot row from 2026-11-23: DDR5 RDIMM 32GB average 1,645.00, -11.80%.
+        primary = (
+            "DDR5 RDIMM 32GB 4800/5600 module spot average fell 11.80% to 1,645.00 "
+            "on 2026-11-23, TrendForce reports."
+        )
+        follow = (
+            "DDR5 32GB RDIMM spot prices fell 11.8% for the week ending 2026-11-23, TrendForce reports."
+        )
+        first = classify(candidate(primary, url="https://www.trendforce.com/price/dram/dram_spot?item=ddr5", source="TrendForce", verified=True))
+        second = classify(candidate(follow, url="https://www.reuters.com/technology/ddr5-rdimm"))
+        self.assertEqual(first.entity, "Memory Prices")
+        self.assertEqual(first.category, "MEMORY PRICE")
+        self.assertNotIn("Micron", first.title)
+        self.assertNotIn("Samsung", first.title)
+        self.assertEqual(
+            [key for key in first.keys if key.startswith("event:")],
+            [key for key in second.keys if key.startswith("event:")],
+        )
+        ddr4 = classify(candidate(
+            "DDR4 16Gb chip spot average fell 8% to 73.50 on 2026-11-23, TrendForce reports.",
+            source="TrendForce", verified=True,
+        ))
+        later = classify(candidate(
+            "DDR5 RDIMM 32GB module spot average fell 11.8% on 2026-12-07, TrendForce reports.",
+            source="TrendForce", verified=True,
+        ))
+        forecast = classify(candidate(
+            "TrendForce forecasts DDR5 contract prices will rise 13-18% quarter over quarter in 1Q27."
+        ))
+        self.assertIn("13-18%", forecast.title)
+        self.assertIn("TrendForce", forecast.title)
+        self.assertIn("1Q27", forecast.title)
+        identities = [
+            [key for key in alert.keys if key.startswith("event:")][0]
+            for alert in (first, ddr4, later, forecast)
+        ]
+        self.assertEqual(len(set(identities)), 4)
+        for title in (
+            "DDR4 16Gb chip spot average fell 0.23% to 58.167 on 2026-12-04, TrendForce reports.",
+            "DDR5 32GB module spot average held unchanged on 2026-12-04, TrendForce reports.",
+            "DDR5 spot prices are estimated 8% higher for the week ending 2026-12-04.",
+            "Retailer coupon takes 20% off DDR5 32GB modules on 2026-12-04.",
+            "Global Top Five NAND Flash Suppliers’ Combined Revenue Rose by 25.2% QoQ in 3Q26, Says TrendForce",
+        ):
+            with self.subTest(suppressed=title):
+                self.assertIsNone(classify(candidate(title, source="TrendForce", verified=True)))
+        self.assertIsNone(classify(candidate(primary), allowed_entities={"Nvidia"}))
+
 
 if __name__ == "__main__":
     unittest.main()

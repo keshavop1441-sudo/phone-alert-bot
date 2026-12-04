@@ -62,6 +62,7 @@ MAX_NEWS_PER_DAY = 8
 MAX_GENERAL_NEWS_PER_DAY = 4
 MATERIAL_NEWS_CATEGORIES = frozenset({
     "AI ACCESS", "AI PRICING", "DEAL / M&A", "EARNINGS", "FUNDING", "MAJOR NEWS", "SUPPLY CHAIN",
+    "MEMORY PRICE",
 })
 
 TIER1_PUBLISHERS = frozenset({
@@ -479,7 +480,10 @@ def collect(
             if (not dry_run and hasattr(AlertState, "get_feed_cache") and hasattr(AlertState, "set_feed_cache"))
             else None
         )
-        sources = get_sources(settings, http_cache=http_cache)
+        extra = {}
+        if "record_state" in inspect.signature(get_sources).parameters:
+            extra["record_state"] = not dry_run
+        sources = get_sources(settings, http_cache=http_cache, **extra)
     else:
         sources = get_sources(settings)
     candidates = []
