@@ -416,6 +416,63 @@ class NotifierTests(unittest.TestCase):
         self.assertNotIn("Varun Mohan:", mohan_body)
         self.assertNotIn("Will continue to take", mohan_body)
 
+        dividend = replace(
+            ALERT,
+            entity="Meta",
+            category="GOVERNANCE",
+            title="Meta Announces Quarterly Cash Dividend",
+            summary="When Facebook launched in 2004, it changed the way people connect.",
+        )
+        self.assertEqual(_ntfy_body(dividend), "Meta Announces Quarterly Cash Dividend")
+        forecast = replace(
+            ALERT,
+            entity="Nvidia",
+            category="DEAL / M&A",
+            title="Nvidia partners with SpaceX to launch datacenters into space",
+            summary=(
+                "Revenues from AI infrastructure spending are continuing to climb, with global consultancy "
+                "PwC predicting about $800 billion is being invested in AI infrastructure this year, "
+                "with estimates of it reaching $1.8 trillion by 2050."
+            ),
+        )
+        self.assertEqual(
+            _ntfy_body(forecast),
+            "Nvidia partners with SpaceX to launch datacenters into space",
+        )
+        digest = replace(
+            ALERT,
+            title="Google’s AI school push faces backlash from parents",
+            summary="Plus: Banking watchdogs defend cyber plans and Jensen Huang testifies in Washington.",
+        )
+        self.assertNotIn("Plus:", _ntfy_body(digest))
+        self.assertNotIn("Banking watchdogs", _ntfy_body(digest))
+        filing = replace(
+            ALERT,
+            entity="Nvidia",
+            category="REGULATORY",
+            title=(
+                "In new SEC filing, Nvidia faults its own bosses as Huang probe continues"
+            ),
+            summary="Unlike an annual report, a 10-Q isn’t audited.",
+        )
+        self.assertEqual(_ntfy_body(filing), filing.title)
+        cutoff = replace(
+            ALERT,
+            entity="Nvidia",
+            category="REGULATORY",
+            title=(
+                "Jensen Huang has agreed to testify before the House Intelligence Committee, "
+                "the panel’s chairman said, as US lawmakers intensify their pressure on the chipmaker over…"
+            ),
+            summary="",
+        )
+        self.assertFalse(_ntfy_body(cutoff).endswith("…"))
+        self.assertIn("agreed to testify", _ntfy_body(cutoff))
+        self.assertEqual(
+            _plain_english("Varun Mohan: Large Antigravity release for the weekend"),
+            "Varun Mohan announced a Large Antigravity release for the weekend",
+        )
+
         # 2. @legit_api Opus Next tweet -> single elaborate heading, no @legit_api prefix, ckpt/JV/xhigh translated!
         legit_alert = replace(
             ALERT,

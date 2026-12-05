@@ -575,6 +575,7 @@ FUNDING = re.compile(
 FUNDING_NOT_CLOSED = re.compile(
     r"\b(?:struggles?|struggling|unable|fails?|failed) to (?:complete|close|raise|secure)\b.{0,65}"
     r"\b(?:round|funding|fundrais(?:e|ing)|financing|valuation)\b|"
+    r"\b(?:looks?|seeks?|seeking|aims?|plans?|trying|tries)\s+to\s+(?:raise|secure)\b|"
     r"\binvestor doubts? grow\b.{0,45}\b(?:valuation|funding|cash needs)\b",
     re.I,
 )
@@ -2086,6 +2087,9 @@ def _news_match(
 ) -> tuple[str, str, str, str] | None:
     if title.rstrip(" \"'”’").endswith("?") or _is_non_news_teaser(title):
         return None
+    if re.search(r"\b(?:the\s+)?morning risk report\b|\bmyth\b|\bwhat (?:the|this|that)\b.{0,40}\bgets wrong\b", title, re.I):
+        # A newsletter, myth, or "what X gets wrong" explainer is not a new event.
+        return None
 
     main_clause = POLICY_ASIDE.split(title, maxsplit=1)[0]
     controversy = _controversy_match(
@@ -2149,6 +2153,13 @@ def _news_match(
                     return entity, "EARNINGS", "CRITICAL", "earnings-guidance"
 
     governance = _match(GOVERNANCE, title)
+    if governance == "dividend" and not re.search(
+        r"\$\s*\d|\d+(?:\.\d+)?\s*(?:cents?|%)|\bspecial\b|\b(?:rais|increas|boost|cut|reduc|suspend|reinstat|initiat|first)\w*",
+        title,
+        re.I,
+    ):
+        # A routine dividend notice with no amount or change is not a new development.
+        governance = ""
     if governance and (entity := _issuer(title, hinted_entity, "governance", allowed_entities=allowed_entities)):
         return entity, "GOVERNANCE", "HIGH", _governance_identity(governance, title)
 
@@ -2858,8 +2869,8 @@ _REPEATED_COVERAGE_TOPICS = (
      r"\bfirst open[- ]weights? (?:ai )?model\b"),
     ("Amazon", frozenset({"AI RELEASE", "PRODUCT / CHIP"}), "trainium3-inference",
      r"\btrainium\s*3sr\b|(?=.*\btrainium\s*3\b).*\b(?:inference|chip system)\b"),
-    ("Nvidia", frozenset({"AI RELEASE", "PRODUCT / CHIP"}), "rubin-orbital-computing",
-     r"\bkyber galaxy\b|(?=.*\b(?:space|orbital)\b).*\b(?:rubin|gpus?|supercomputer|data cent(?:er|re)s?|computing)\b"),
+    ("Nvidia", frozenset({"AI RELEASE", "PRODUCT / CHIP", "DEAL / M&A"}), "rubin-orbital-computing",
+     r"\bkyber galaxy\b|(?=.*\b(?:space|orbital)\b).*\b(?:rubin|gpus?|supercomputer|data\s*cent(?:er|re)s?|computing)\b"),
     ("Alphabet / Google", frozenset({"AI RELEASE"}), "search-training-control",
      r"(?=.*\bsearch\b)(?=.*\b(?:history|activity)\b)(?=.*\b(?:training|train)\b).*\b(?:opt[- ]out|control)\b"),
     ("Anthropic", frozenset({"AI RESEARCH", "CONTROVERSY"}), "quantum-encryption-research",

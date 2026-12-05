@@ -233,7 +233,11 @@ _NTFY_FLUFF_RE = re.compile(
     r"\bdid(?:n['’]?t|\s+not)\s+expect\s+(?:so\s+many|this\s+many|this\s+to)\b|"
     r"\bdesigned\s+to\s+transform\s+how\s+teams\b|"
     r"\b(?:this allows us to simplify the options|new innovations build on|left many spooked)\b|"
-    r"\benhance\b.{0,80}\bcompliance programs\b.{0,90}\benabling deep integration\b"
+    r"\benhance\b.{0,80}\bcompliance programs\b.{0,90}\benabling deep integration\b|"
+    r"\bwhen\b.{0,50}\b(?:launched|founded|started)\s+in\s+(?:19|20)\d{2}\b|"
+    r"(?:^|\s)\bplus\s*:|"
+    r"\b(?:pwc|mckinsey|gartner|idc|deloitte)\b.{0,60}\b(?:predict(?:s|ing|ed)?|forecast(?:s|ing|ed)?|estimat\w*)|"
+    r"\bunlike an annual report\b.{0,80}\baudited\b"
     r")",
     re.I,
 )
@@ -567,8 +571,15 @@ def _format_speaker_heading(speaker: str, body: str, *, lead_in_kind: str = "") 
     if generic_we_are:
         return f"{clean_speaker} said they are {generic_we_are.group(1).strip()}"
 
-    if re.match(r"^new\s+.+\b(?:release|launch|update|model|feature|version)\b", text, re.I):
-        return f"{clean_speaker} announced a {_lower_clause_start(text)}"
+    if re.match(
+        r"^(?:a\s+|an\s+)?(?:new|large|big|major|huge)\s+.+\b(?:release|launch|update|model|feature|version)\b",
+        text,
+        re.I,
+    ):
+        announced = _lower_clause_start(text)
+        if not re.match(r"^(?:a|an)\b", announced, re.I):
+            announced = f"a {announced}"
+        return f"{clean_speaker} announced {announced}"
 
     lowered = _lower_clause_start(text)
     if lead_in_kind == "clarify":
@@ -813,7 +824,12 @@ def _clean_editorial_heading(value: str) -> str:
 def _clean_ntfy_headline(value: str) -> str:
     cleaned = INLINE_URL.sub("", value or "")
     cleaned = _NTFY_TRAILING_NOISE_RE.sub("", cleaned)
-    return _plain_english(" ".join(cleaned.split()))
+    cleaned = " ".join(cleaned.split())
+    if cleaned.endswith(("...", "…")):
+        trimmed = re.sub(r"\s*(?:,|;)\s*[^,;]{0,90}(?:\.\.\.|…)\s*$", "", cleaned).strip()
+        if len(trimmed) >= 40:
+            cleaned = trimmed
+    return _plain_english(cleaned)
 
 
 def _clean_ntfy_summary(value: str) -> str:

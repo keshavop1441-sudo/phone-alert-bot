@@ -151,6 +151,32 @@ class RuleTests(unittest.TestCase):
         for alert in alerts[:3]:
             self.assertIn("story:rubin-orbital-computing", alert.keys)
         self.assertNotIn("story:rubin-orbital-computing", alerts[3].keys)
+        partnership = classify(candidate(
+            "Nvidia partners with SpaceX to launch datacenters into space",
+            url="https://example.org/spacex-deal",
+        ))
+        self.assertIsNotNone(partnership)
+        self.assertIn("story:rubin-orbital-computing", partnership.keys)
+        self.assertIsNone(classify(candidate(
+            "The Morning Risk Report: Google’s AI School Push Faces Backlash",
+            source="Wall Street Journal",
+        )))
+        self.assertIsNotNone(classify(candidate(
+            "Google’s AI school push faces backlash from parents and teachers",
+            source="Reuters",
+        )))
+        self.assertIsNone(classify(candidate(
+            "Meta Announces Quarterly Cash Dividend",
+            source="Meta Investor Press Releases", entity="Meta", verified=True,
+        )))
+        self.assertIsNone(classify(candidate(
+            "Anthropic data centre partner looks to raise $5bn in first post-IPO deal",
+            source="Financial Times",
+        )))
+        self.assertIsNone(classify(candidate(
+            "The closed-loop cooling myth: What the label gets wrong about data center water use",
+            source="Amazon News", entity="Amazon", verified=True,
+        )))
 
     def test_partners_share_an_expansion_story_across_entities(self):
         openai = classify(candidate(
