@@ -84,7 +84,7 @@ Dedicated policy monitoring covers enacted or officially ordered restrictions on
 
 ### Independent hosted timer
 
-The optional Cloudflare Workers Free timer in `scheduler/` calls the existing private GitHub workflow. It checks recent runs before dispatching and has no public HTTP route. A repository-scoped GitHub token with Actions write access is supplied as the Worker secret `GITHUB_ACTIONS_TOKEN`.
+The optional Cloudflare Workers Free timer in `scheduler/` calls the existing private GitHub workflow. It checks recent runs, cancels an unfinished run older than 20 minutes, and then dispatches. It has no public HTTP route. A repository-scoped GitHub token with Actions write access is supplied as the Worker secret `GITHUB_ACTIONS_TOKEN`.
 
 The Worker polls hourly and adds a half-hour poll from 14:00 to 19:59 UTC on weekdays. The maximum 31-day calendar has 882 timer slots. At the two-minute external job limit, they reserve 1,764 standard Linux minutes. Review total account usage if other private repositories also use Actions.
 

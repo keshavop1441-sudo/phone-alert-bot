@@ -761,6 +761,7 @@ class BotTests(unittest.TestCase):
             hosted_enabled: str,
             schedule_enabled: str,
             external_enabled: str = "",
+            external_timer: bool = False,
         ) -> bool:
             py_expr = expr.replace("&&", " and ").replace("||", " or ")
             py_expr = re.sub(r"!(?!=)", " not ", py_expr)
@@ -779,7 +780,7 @@ class BotTests(unittest.TestCase):
                         "event": type("Event", (), {"repository": repo})(),
                     },
                 )(),
-                "inputs": type("Inputs", (), {"dry_run": dry_run})(),
+                "inputs": type("Inputs", (), {"dry_run": dry_run, "external_timer": external_timer})(),
                 "vars": type(
                     "Vars",
                     (),
@@ -929,6 +930,21 @@ class BotTests(unittest.TestCase):
                 schedule_enabled="true",
             )
         )
+        self.assertFalse(eval_gha_if(
+            poll_if, event_name="workflow_dispatch", dry_run=False, repo_private=True,
+            ref_name="main", default_branch="main", hosted_enabled="true", schedule_enabled="true",
+            external_enabled="true", external_timer=True,
+        ))
+        self.assertTrue(eval_gha_if(
+            hosted_if, event_name="workflow_dispatch", dry_run=False, repo_private=True,
+            ref_name="main", default_branch="main", hosted_enabled="true", schedule_enabled="true",
+            external_enabled="true", external_timer=True,
+        ))
+        self.assertFalse(eval_gha_if(
+            poll_if, event_name="schedule", dry_run=False, repo_private=None,
+            ref_name="main", default_branch=None, hosted_enabled="", schedule_enabled="true",
+            external_enabled="true",
+        ))
 
     def test_publisher_tier_ranking_tiers(self):
         for source in (

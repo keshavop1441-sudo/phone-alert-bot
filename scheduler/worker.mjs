@@ -3,6 +3,7 @@ const workflow = "/repos/keshavop1441-sudo/phone-alert-bot/actions/workflows/ale
 const recentWindowMs = 20 * 60 * 1000;
 const requestLimitMs = 8000;
 const dispatchTitle = "Phone alerts (external timer)";
+const stuckStatuses = ["in_progress", "queued", "pending"];
 
 export async function dispatchPoll(env, now = Date.now(), send = fetch) {
   const token = env.GITHUB_ACTIONS_TOKEN;
@@ -15,46 +16,70 @@ export async function dispatchPoll(env, now = Date.now(), send = fetch) {
     "X-GitHub-Api-Version": "2026-03-10",
     "User-Agent": "phone-alert-bot-scheduler",
   };
-  const recent = await send(
-    `${origin}${workflow}/runs?branch=main&per_page=5`,
-    { headers, redirect: "manual", signal: AbortSignal.timeout(requestLimitMs) },
-  );
-  if (!recent.ok) {
-    throw new Error(`GitHub workflow lookup failed (HTTP ${recent.status}).`);
-  }
-  const { workflow_runs: runs } = await recent.json();
-  if (!Array.isArray(runs)) {
-    throw new Error("GitHub did not return recent workflow runs.");
-  }
-  const timerRuns = runs.filter((run) => (
-    run.event === "workflow_dispatch" && run.display_title === dispatchTitle
-  ));
+
+  const workflowRuns = async (query) => {
+    const response = await send(`${origin}${workflow}/runs?${query}`, {
+      headers,
+      redirect: "manual",
+      signal: AbortSignal.timeout(requestLimitMs),
+    });
+    if (!response.ok) {
+      throw new Error(`GitHub workflow lookup failed (HTTP ${response.status}).`);
+    }
+    const body = await response.json();
+    if (!Array.isArray(body.workflow_runs)) {
+      throw new Error("GitHub did not return recent workflow runs.");
+    }
+    return body.workflow_runs;
+  };
+
   const isRecent = (run) => {
     const created = Date.parse(run.created_at);
     return created >= now - recentWindowMs && created <= now;
   };
-  const lastPoll = timerRuns.some((run) => (
-    isRecent(run) && (run.status !== "completed" || run.conclusion === "success")
-  ));
-  if (lastPoll) {
+  const blocksDispatch = (run) => (
+    run.event === "workflow_dispatch"
+    && run.display_title === dispatchTitle
+    && isRecent(run)
+    && (run.status !== "completed" || run.conclusion === "success")
+  );
+
+  const recent = await workflowRuns("branch=main&per_page=10");
+  if (recent.some(blocksDispatch)) {
     return { outcome: "skipped_recent_run" };
   }
-  for (const run of timerRuns) {
-    if (run.status === "completed" || isRecent(run) || !Number.isInteger(run.id)) {
+
+  // A run waiting on the self-hosted runner can sit outside the latest page and
+  // still hold the shared concurrency group. Cancel that lock before dispatching.
+  const stuckPages = await Promise.all(stuckStatuses.map((status) => (
+    workflowRuns(`branch=main&status=${status}&per_page=20`)
+  )));
+  const unfinished = [...recent, ...stuckPages.flat()];
+  const seen = new Set();
+  const cancels = [];
+  for (const run of unfinished) {
+    if (run.status === "completed" || isRecent(run) || !Number.isInteger(run.id) || seen.has(run.id)) {
       continue;
     }
-    const cancel = await send(
-      `${origin}/repos/keshavop1441-sudo/phone-alert-bot/actions/runs/${run.id}/cancel`,
-      {
-        method: "POST",
-        headers,
-        redirect: "manual",
-        signal: AbortSignal.timeout(requestLimitMs),
-      },
-    );
-    if (cancel.status !== 202 && cancel.status !== 204 && cancel.status !== 409) {
-      throw new Error(`GitHub could not cancel a stuck workflow (HTTP ${cancel.status}).`);
-    }
+    seen.add(run.id);
+    cancels.push((async () => {
+      const cancel = await send(
+        `${origin}/repos/keshavop1441-sudo/phone-alert-bot/actions/runs/${run.id}/cancel`,
+        {
+          method: "POST",
+          headers,
+          redirect: "manual",
+          signal: AbortSignal.timeout(requestLimitMs),
+        },
+      );
+      if (cancel.status !== 202 && cancel.status !== 204 && cancel.status !== 409) {
+        throw new Error(`GitHub could not cancel a stuck workflow (HTTP ${cancel.status}).`);
+      }
+    })());
+  }
+  await Promise.all(cancels);
+  if (unfinished.some(blocksDispatch)) {
+    return { outcome: "skipped_recent_run" };
   }
 
   const dispatch = await send(`${origin}${workflow}/dispatches`, {

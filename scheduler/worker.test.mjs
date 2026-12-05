@@ -16,24 +16,35 @@ const run = (offsetMinutes) => ({
   created_at: new Date(now + offsetMinutes * 60000).toISOString(),
 });
 
-function mockGitHub(runs, result = new Response(null, { status: 204 })) {
+function mockGitHub(runs, result = new Response(null, { status: 204 }), stuck = []) {
   const requests = [];
-  const send = async (url, options) => {
-    requests.push({ url: new URL(url), options });
-    return requests.length === 1 ? Response.json({ workflow_runs: runs }) : result;
+  const send = async (url, options = {}) => {
+    const parsed = new URL(url);
+    requests.push({ url: parsed, options });
+    if ((options.method || "GET") === "GET") {
+      const status = parsed.searchParams.get("status");
+      const page = status ? stuck.filter((run) => run.status === status) : runs;
+      return Response.json({ workflow_runs: page });
+    }
+    return typeof result === "function" ? result() : result;
   };
   return { requests, send };
+}
+
+function posted(requests, suffix) {
+  return requests.find((entry) => entry.options.method === "POST" && entry.url.pathname.endsWith(suffix));
 }
 
 test("an empty or stale run list starts the live workflow on main", async () => {
   const github = mockGitHub([run(-61), { ...run(-2), event: "schedule", display_title: "Phone alerts" }]);
   const outcome = await dispatchPoll(fakeSecret, now, github.send);
   assert.deepEqual(outcome, { outcome: "dispatched" });
-  assert.equal(github.requests.length, 2);
   assert.equal(github.requests[0].url.searchParams.get("branch"), "main");
-  const send = github.requests[1];
+  assert.equal(github.requests[0].url.searchParams.get("status"), null);
+  const send = posted(github.requests, "/dispatches");
+  assert.ok(send);
+  assert.equal(posted(github.requests, "/cancel"), undefined);
   assert.equal(send.url.hostname, "api.github.com");
-  assert.equal(send.options.method, "POST");
   assert.equal(github.requests[0].options.redirect, "manual");
   assert.equal(send.options.redirect, "manual");
   assert.deepEqual(JSON.parse(send.options.body), {
@@ -50,15 +61,34 @@ test("a recent success or an active dispatch prevents an overlapping run", async
 });
 
 test("a stuck dispatch is cancelled before the next poll starts", async () => {
-  const github = mockGitHub([{ ...run(-45), status: "queued", id: 77 }]);
+  const queued = { ...run(-45), status: "queued", id: 77 };
+  const github = mockGitHub([queued], new Response(null, { status: 204 }), [queued]);
   assert.deepEqual(await dispatchPoll(fakeSecret, now, github.send), { outcome: "dispatched" });
-  assert.equal(github.requests.length, 3);
-  assert.equal(github.requests[1].options.method, "POST");
+  const cancel = posted(github.requests, "/cancel");
+  assert.ok(cancel);
+  assert.equal(cancel.url.pathname, "/repos/keshavop1441-sudo/phone-alert-bot/actions/runs/77/cancel");
   assert.equal(
-    github.requests[1].url.pathname,
-    "/repos/keshavop1441-sudo/phone-alert-bot/actions/runs/77/cancel",
+    posted(github.requests, "/dispatches").url.pathname,
+    "/repos/keshavop1441-sudo/phone-alert-bot/actions/workflows/alerts.yml/dispatches",
   );
-  assert.equal(github.requests[2].url.pathname, "/repos/keshavop1441-sudo/phone-alert-bot/actions/workflows/alerts.yml/dispatches");
+  assert.equal(github.requests.filter((entry) => entry.url.pathname.endsWith("/cancel")).length, 1);
+});
+
+test("an older run holding the concurrency lock is cancelled even when it is off the recent page", async () => {
+  const holder = {
+    ...run(-180),
+    status: "in_progress",
+    id: 88,
+    event: "schedule",
+    display_title: "Phone alerts",
+    conclusion: null,
+  };
+  const github = mockGitHub([], new Response(null, { status: 204 }), [holder]);
+  assert.deepEqual(await dispatchPoll(fakeSecret, now, github.send), { outcome: "dispatched" });
+  assert.equal(
+    posted(github.requests, "/cancel").url.pathname,
+    "/repos/keshavop1441-sudo/phone-alert-bot/actions/runs/88/cancel",
+  );
 });
 
 test("a failed poll stays eligible for the next tick", async () => {
@@ -78,7 +108,8 @@ test("missing permissions and rejected dispatch fail without a blind retry", asy
   await assert.rejects(dispatchPoll(fakeSecret, now, github.send), {
     message: "GitHub rejected the workflow dispatch (HTTP 422).",
   });
-  assert.equal(github.requests.length, 2);
+  assert.ok(posted(github.requests, "/dispatches"));
+  assert.equal(posted(github.requests, "/cancel"), undefined);
   await assert.rejects(dispatchPoll({}, now, unauthorized), {
     message: "The GitHub Actions secret is missing or invalid.",
   });
@@ -102,9 +133,9 @@ test("redirects from either GitHub endpoint stop at the original response", asyn
   await assert.rejects(dispatchPoll(fakeSecret, now, github.send), {
     message: "GitHub rejected the workflow dispatch (HTTP 302).",
   });
-  assert.equal(github.requests.length, 2);
-  assert.equal(github.requests[1].options.redirect, "manual");
-  assert.equal(github.requests[1].url.hostname, "api.github.com");
+  const dispatch = posted(github.requests, "/dispatches");
+  assert.equal(dispatch.options.redirect, "manual");
+  assert.equal(dispatch.url.hostname, "api.github.com");
 });
 
 test("the timer is private and reserves two minutes per slot under the free ceiling", () => {
