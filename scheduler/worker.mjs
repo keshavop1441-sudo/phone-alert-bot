@@ -26,17 +26,35 @@ export async function dispatchPoll(env, now = Date.now(), send = fetch) {
   if (!Array.isArray(runs)) {
     throw new Error("GitHub did not return recent workflow runs.");
   }
-  const lastPoll = runs.some((run) => {
-    if (run.event !== "workflow_dispatch" || run.display_title !== dispatchTitle) {
-      return false;
-    }
+  const timerRuns = runs.filter((run) => (
+    run.event === "workflow_dispatch" && run.display_title === dispatchTitle
+  ));
+  const isRecent = (run) => {
     const created = Date.parse(run.created_at);
-    return run.status !== "completed" || (
-      run.conclusion === "success" && created >= now - recentWindowMs && created <= now
-    );
-  });
+    return created >= now - recentWindowMs && created <= now;
+  };
+  const lastPoll = timerRuns.some((run) => (
+    isRecent(run) && (run.status !== "completed" || run.conclusion === "success")
+  ));
   if (lastPoll) {
     return { outcome: "skipped_recent_run" };
+  }
+  for (const run of timerRuns) {
+    if (run.status === "completed" || isRecent(run) || !Number.isInteger(run.id)) {
+      continue;
+    }
+    const cancel = await send(
+      `${origin}/repos/keshavop1441-sudo/phone-alert-bot/actions/runs/${run.id}/cancel`,
+      {
+        method: "POST",
+        headers,
+        redirect: "manual",
+        signal: AbortSignal.timeout(requestLimitMs),
+      },
+    );
+    if (cancel.status !== 202 && cancel.status !== 204 && cancel.status !== 409) {
+      throw new Error(`GitHub could not cancel a stuck workflow (HTTP ${cancel.status}).`);
+    }
   }
 
   const dispatch = await send(`${origin}${workflow}/dispatches`, {

@@ -267,6 +267,31 @@ class RuleTests(unittest.TestCase):
         self.assertIsNone(program)
         self.assertEqual((action.category, action.urgency), ("REGULATORY", "CRITICAL"))
 
+    def test_disclosed_shipment_review_and_filing_delay_are_one_critical_event(self):
+        review = classify(candidate(
+            "Nvidia Flags Taiwan Chip Shipments in US Compliance Review",
+            source="Bloomberg",
+            url="https://bloomberg.example/taiwan-review",
+        ))
+        combined = classify(candidate(
+            "Nvidia probes Taiwan shipments, delays earnings filing",
+            source="Nikkei Asia",
+            url="https://nikkei.example/nvidia-filing",
+        ))
+        weakness = classify(candidate(
+            "Nvidia delays its quarterly earnings report after a material weakness in internal controls",
+            source="Financial Times",
+            url="https://ft.example/nvidia-controls",
+        ))
+        self.assertEqual((review.entity, review.category, review.urgency), ("Nvidia", "REGULATORY", "CRITICAL"))
+        review_event = {key for key in review.keys if key.startswith("event:")}
+        self.assertTrue(review_event)
+        self.assertEqual(review_event, {key for key in combined.keys if key.startswith("event:")})
+        self.assertEqual(review_event, {key for key in weakness.keys if key.startswith("event:")})
+        self.assertIsNone(classify(candidate("Nvidia may delay its quarterly earnings filing")))
+        testimony = classify(candidate("Jensen Huang’s closed-door House testimony: five takeaways"))
+        self.assertTrue(review_event.isdisjoint(testimony.keys if testimony else ()))
+
     def test_one_liner_drops_technical_and_editorial_asides(self):
         self.assertIsNone(
             classify(candidate("NVIDIA Beats Earnings Expectations as Stock Tests 2022 Oversold Levels"))

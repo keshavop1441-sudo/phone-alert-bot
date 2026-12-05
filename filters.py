@@ -493,6 +493,16 @@ REGULATORY = (
         r".{0,75}\b(?:exports?|shipments?|sales?|sell)\b.{0,65}\b(?:chips?|gpus?|china)\b|"
         r"\b(?:exports?|shipments?)\b.{0,55}\b(?:banned|restricted|approved|licen[cs]ed)\b",
     ),
+    (
+        "controls-review",
+        # A disclosed shipment review or a delayed periodic filing is one controls event.
+        r"\b(?:flags?|flagged|reviews?|reviewed|re-?evaluat\w+|probes?|probed)\b"
+        r".{0,80}\b(?:shipments?|exports?)\b.{0,70}\b(?:complian\w+|export controls?|export rules?)\b|"
+        r"\b(?:delays?|delayed|postpones?|postponed)\b.{0,55}\b(?:earnings|quarterly|annual|sec|10-k|10-q)\b"
+        r".{0,25}\b(?:filing|report|results)\b|"
+        r"\b(?:earnings|quarterly|annual|sec|10-k|10-q)\s+filing\s+delay\b|"
+        r"\bmaterial weakness(?:es)?\b.{0,60}\b(?:internal controls?|financial reporting)\b",
+    ),
     ("enforcement", r"\b(?:enforcement action|cease[- ]and[- ]desist|administrative proceedings|settles? (?:the |an? )?(?:sec|ftc|doj|antitrust|regulatory) (?:charges?|case|lawsuit)|(?:sec|ftc|doj|eu(?: commission)?|european commission)\b.{0,65}\b(?:charges?|sues?|fines?|penali[sz]es?|files?)\b)"),
     ("investigation", r"\b(?:sec|securities and exchange commission|doj|justice department|ftc|european commission|regulators?|samr)\b.{0,80}\b(?:probes?|investigat\w+)\b|\b(?:formal|regulatory|sec|ftc|doj)\s+(?:probes?|investigat\w+)\b|\b(?:probed|investigated) by (?:the )?(?:sec|ftc|doj|eu)\b"),
     (
@@ -2122,6 +2132,9 @@ def _news_match(
         return None
     regulatory = _match(REGULATORY, main_clause)
     if regulatory == "export-controls" and _NVIDIA_EXPORT_COMPLIANCE.search(main_clause):
+        regulatory = ""
+    if regulatory == "controls-review" and SPECULATIVE_EVENT.search(main_clause):
+        # "May delay a filing" is not a disclosed review or a missed report.
         regulatory = ""
     if regulatory == "congress-testimony" and re.match(r"^(?:as|while|amid|during)\b", main_clause, re.I):
         # Testimony used as a scene setter is not itself a new hearing or subpoena.

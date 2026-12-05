@@ -42,11 +42,23 @@ test("an empty or stale run list starts the live workflow on main", async () => 
 });
 
 test("a recent success or an active dispatch prevents an overlapping run", async () => {
-  for (const entry of [run(-5), { ...run(-45), status: "queued", event: "workflow_dispatch" }]) {
+  for (const entry of [run(-5), { ...run(-10), status: "queued" }]) {
     const github = mockGitHub([entry]);
     assert.deepEqual(await dispatchPoll(fakeSecret, now, github.send), { outcome: "skipped_recent_run" });
     assert.equal(github.requests.length, 1);
   }
+});
+
+test("a stuck dispatch is cancelled before the next poll starts", async () => {
+  const github = mockGitHub([{ ...run(-45), status: "queued", id: 77 }]);
+  assert.deepEqual(await dispatchPoll(fakeSecret, now, github.send), { outcome: "dispatched" });
+  assert.equal(github.requests.length, 3);
+  assert.equal(github.requests[1].options.method, "POST");
+  assert.equal(
+    github.requests[1].url.pathname,
+    "/repos/keshavop1441-sudo/phone-alert-bot/actions/runs/77/cancel",
+  );
+  assert.equal(github.requests[2].url.pathname, "/repos/keshavop1441-sudo/phone-alert-bot/actions/workflows/alerts.yml/dispatches");
 });
 
 test("a failed poll stays eligible for the next tick", async () => {
