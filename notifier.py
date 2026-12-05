@@ -326,6 +326,18 @@ _DETAIL_BACKGROUND_TIME_RE = re.compile(
     r"^(?:earlier\s+(?:this|last)\s+year|last\s+year|previously|back\s+in\s+20\d{2}|in\s+20(?:1\d|2[0-5]))\b",
     re.I,
 )
+_FILING_METADATA_RE = re.compile(
+    r"\b(?:acc(?:ession)?\s*no\.?|accno)\b|\bsize\s*:\s*\d|\bitem\s+\d+\.\d+\s*:",
+    re.I,
+)
+_DISCOURSE_OPENER_RE = re.compile(
+    r"^(?:instead|rather|meanwhile|however|but|also|additionally|furthermore|moreover)\b",
+    re.I,
+)
+_NOVEL_CLAUSE_SPLIT_RE = re.compile(
+    r"\s*(?:;\s+|\s+[—–]\s+|,\s+(?:as|after|because|while|which|including)\s+)",
+    re.I,
+)
 _NTFY_ABBREVIATIONS = frozenset({
     "u.s.", "u.k.", "u.n.", "e.u.", "mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.",
     "inc.", "corp.", "ltd.", "co.", "vs.", "no.", "st.", "jan.", "feb.", "mar.", "apr.",
@@ -989,6 +1001,28 @@ def _ntfy_content_words(text: str) -> set[str]:
     return words
 
 
+def _novel_clause(headline: str, sentence: str) -> str:
+    """Keep the part of a lede that adds a fact the headline does not already state."""
+    headline_words = _ntfy_content_words(headline)
+    best = ""
+    for part in _NOVEL_CLAUSE_SPLIT_RE.split(sentence or ""):
+        clause = part.strip(" ,;:-–—")
+        if len(clause) < 40:
+            continue
+        novel = _ntfy_content_words(clause) - headline_words
+        if len(novel) < 4 or _detail_overlap(headline_words, clause) >= _BIDIRECTIONAL_OVERLAP_THRESHOLD:
+            continue
+        if len(clause) > len(best):
+            best = clause
+    if not best:
+        return ""
+    if best[0].isalpha() and best[0].islower():
+        best = f"{best[0].upper()}{best[1:]}"
+    if best[-1] not in ".!?":
+        best = f"{best}."
+    return best
+
+
 def _detail_overlap(headline_words: set[str], detail: str) -> float:
     """Bidirectional overlap: rejects both short echoes and padded headline paraphrases."""
     detail_words = _ntfy_content_words(detail)
@@ -1306,7 +1340,11 @@ def _score_detail_sentence(sentence: str, position: int) -> float:
     noun_hits = len({m.group(0).casefold() for m in _DETAIL_IMPACT_NOUN_RE.finditer(sentence)})
     score += min(2.4, noun_hits * 0.8)
     if num_hits == 0 and not has_digit and causal_hits == 0 and noun_hits == 0:
-        return 0.0
+        words = re.findall(r"[A-Za-z]{3,}", sentence)
+        if len(sentence) < 50 or len(words) < 8:
+            return 0.0
+        # A plain factual sentence is still the explanation when the feed has no number.
+        score = 1.0
     hype_hits = len(_DETAIL_HYPE_RE.findall(sentence))
     score -= hype_hits * 2.0
     is_vague_lede = bool(_DETAIL_VAGUE_LEDE_RE.search(sentence)) and num_hits == 0
@@ -1339,6 +1377,8 @@ def _score_detail_sentence(sentence: str, position: int) -> float:
     elif position == 4:
         score -= 1.2
     elif position >= 5:
+        score -= 2.5
+    if _DISCOURSE_OPENER_RE.match(sentence):
         score -= 2.5
     return score
 
@@ -1385,10 +1425,18 @@ def _select_best_detail(
             continue
         if _NTFY_FLUFF_RE.search(sentence) or _DETAIL_COPYPASTE_REJECT_RE.search(sentence):
             continue
+        if _FILING_METADATA_RE.search(sentence):
+            continue
         if sentence.rstrip(' "\'”’)]').endswith(("...", "…")) or sentence.lstrip(' "\'“‘([').startswith(("...", "…")):
             continue
         if _detail_overlap(headline_words, sentence) >= _BIDIRECTIONAL_OVERLAP_THRESHOLD:
-            continue
+            sentence = _novel_clause(headline, sentence)
+            if (
+                not sentence
+                or _detail_overlap(headline_words, sentence) >= _BIDIRECTIONAL_OVERLAP_THRESHOLD
+                or _NTFY_FLUFF_RE.search(sentence)
+            ):
+                continue
         score = _score_detail_sentence(sentence, idx)
         if score < 0.5:
             continue

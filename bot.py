@@ -693,6 +693,51 @@ def _detail_word_overlap(reference: str, candidate: str) -> float:
     return len(ref_words & cand_words) / len(cand_words)
 
 
+_POINTER_WORDS = frozenset({
+    "more", "see", "read", "new", "full", "check", "here", "heres",
+    "below", "thread", "update", "output", "outputs", "detail", "details",
+    "pic", "pics", "photo", "photos", "image", "images", "video", "videos",
+    "link", "links", "attached", "this", "the", "a", "an", "of", "to", "and",
+    "for", "with", "on", "in", "is", "are", "at", "some", "these", "those",
+    "my", "our", "just", "posted", "post", "posts",
+})
+_POINTER_MARKERS = frozenset({
+    "output", "outputs", "below", "thread", "link", "links", "detail", "details",
+    "here", "pic", "pics", "photo", "photos", "attached",
+})
+_STORY_URL_RE = re.compile(r"https://[^\s<>\"']+")
+_ITEM_ONLY_SUMMARY_RE = re.compile(r"^(?:item\s+\d+\.\d+\s*,?\s*)+$", re.I)
+_FLASHBACK_OPENER_RE = re.compile(
+    r"^(?:early\s+on|earlier|last\s+(?:week|month|year|night)|previously)\b",
+    re.I,
+)
+
+
+def _pointer_only_prose(text: str) -> bool:
+    """A post that only points at a link, with no statement of what happened."""
+    cleaned = INLINE_URL.sub(" ", text or "")
+    cleaned = re.sub(r"[^\w\s']", " ", cleaned)
+    words = [word.casefold().strip("'") for word in cleaned.split() if word.strip("'")]
+    if not words or len(words) > 12:
+        return False
+    if any(word not in _POINTER_WORDS for word in words):
+        return False
+    return any(word in _POINTER_MARKERS for word in words)
+
+
+def _external_story_url(text: str) -> str:
+    for raw in _STORY_URL_RE.findall(text or ""):
+        url = raw.rstrip(").,;\"'")
+        try:
+            host = (urlsplit(url).hostname or "").lower().rstrip(".")
+        except ValueError:
+            continue
+        if not host or host.endswith(("x.com", "twitter.com", "t.co", "news.google.com")):
+            continue
+        return url
+    return ""
+
+
 def _format_x_speaker_title(alert: Alert, candidate: Candidate, *, lead_in_kind: str = "") -> Alert:
     if candidate.kind != "social":
         return alert
@@ -739,6 +784,23 @@ def _apply_social_alert_details(alert: Alert, candidate: Candidate, enriched: di
     raw_full = str((enriched or {}).get("text") or "").strip()
     if not raw_full and candidate.summary:
         raw_full = candidate.summary.strip()
+    visible = raw_full or alert.title
+    if _pointer_only_prose(visible):
+        story_url = _external_story_url(f"{raw_full}\n{candidate.title}\n{candidate.summary}")
+        article = _fetch_article_summary(story_url, timeout=4.0) if story_url else ""
+        sentences = _split_detail_sentences(article)
+        if sentences:
+            headline = sentences[0]
+            detail = _select_best_detail(
+                headline, "\n".join(sentences[1:]), max_chars=500, max_sentences=1,
+            ) if len(sentences) > 1 else ""
+            if detail and _FLASHBACK_OPENER_RE.match(detail):
+                detail = ""
+            extra_key = f"url:{_digest(_clean_url(story_url))}" if story_url else ""
+            keys = tuple(dict.fromkeys((*alert.keys, extra_key))) if extra_key else alert.keys
+            updated = replace(alert, title=headline, summary=detail, url=story_url or alert.url, keys=keys)
+            return _format_x_speaker_title(updated, candidate)
+        return alert
     sentences = _split_detail_sentences(raw_full)
     raw_quote_text = str((enriched or {}).get("quote_text") or "").strip()
     article_preview = _clean_detail_text(str((enriched or {}).get("article_preview") or ""))
@@ -956,6 +1018,8 @@ def _resolve_and_enrich_social_and_links(
 
         if current.kind == "social":
             alert = _apply_social_alert_details(alert, current, enriched_meta)
+            if _pointer_only_prose(alert.title) and not (alert.summary or "").strip():
+                continue
         else:
             if _is_google_news_article_url(alert.url) and matched_decodes_used < MAX_MATCHED_DECODES_PER_RUN:
                 decoded_url = _decode_google_news_url(alert.url, timeout=timeout)
@@ -1238,6 +1302,17 @@ def _fetch_entity_gloss(name: str, *, domain_hint: str = "", timeout: float = 3.
     return _clean_detail_text(gloss) if isinstance(gloss, str) else ""
 
 
+def _filing_summary_needs_narrative(title: str, summary: str) -> bool:
+    text = " ".join((summary or "").split())
+    if "major corporate event" in (title or "").casefold():
+        return True
+    if not text or _ITEM_ONLY_SUMMARY_RE.match(text):
+        return True
+    if re.search(r"\b(?:acc(?:ession)?\s*no\.?|accno)\b|\bitem\s+\d+\.\d+\s*:", text, re.I):
+        return True
+    return len(text) < 80
+
+
 def _enrich_winner_alert(
     alert: Alert,
     *,
@@ -1245,6 +1320,7 @@ def _enrich_winner_alert(
     fetch_budget: list[int],
     gloss_budget: list[int],
     skip_host_check,
+    user_agent: str = "",
 ) -> Alert:
     """Post-dedup & post-cap deep article fetch (max 8/run) + entity gloss lookup (max 3/run) for surviving winners."""
     if getattr(alert, "editorial", False):
@@ -1257,6 +1333,27 @@ def _enrich_winner_alert(
     cleaned_summary = "\n".join(
         part for part in (_clean_detail_text(line) for line in summary.splitlines()) if part
     )
+
+    filing_fetcher = getattr(_sources, "fetch_sec_filing_brief", None)
+    if (
+        user_agent
+        and callable(filing_fetcher)
+        and current.category in {"SEC 8-K", "EARNINGS", "GOVERNANCE"}
+        and "sec.gov" in (current.url or "")
+        and _filing_summary_needs_narrative(current.title, cleaned_summary)
+    ):
+        try:
+            brief = filing_fetcher(current.url, timeout=min(timeout, 8.0), user_agent=user_agent)
+        except Exception as error:
+            LOG.debug("SEC filing brief failed (%s).", type(error).__name__)
+            brief = ""
+        if isinstance(brief, str) and brief.strip():
+            sentences = _split_detail_sentences(brief)
+            if sentences and "major corporate event" in current.title.casefold():
+                current = replace(current, title=sentences[0], summary=" ".join(sentences[1:3]))
+            else:
+                current = replace(current, summary=brief.strip())
+            cleaned_summary = current.summary or ""
 
     # 1. Deep article paragraph fetch on open-web winners whenever summary < 320 chars OR lacks additive facts.
     if (
@@ -1374,6 +1471,7 @@ def deliver(
                 fetch_budget=fetch_budget,
                 gloss_budget=gloss_budget,
                 skip_host_check=skip_host_check,
+                user_agent=settings.sec_user_agent,
             )
             keep, alert = _apply_importance_filter(importance, alert)
             if not keep:
@@ -1456,6 +1554,7 @@ def deliver(
                 fetch_budget=fetch_budget,
                 gloss_budget=gloss_budget,
                 skip_host_check=skip_host_check,
+                user_agent=settings.sec_user_agent,
             )
             keep, alert = _apply_importance_filter(importance, alert)
             if not keep:

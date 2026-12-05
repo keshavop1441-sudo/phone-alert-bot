@@ -394,6 +394,7 @@ _runtime_cache_lock = threading.Lock()
 _decoded_url_cache: OrderedDict[str, str] = OrderedDict()
 _enriched_x_cache: OrderedDict[str, dict] = OrderedDict()
 _article_summary_cache: OrderedDict[str, str] = OrderedDict()
+_sec_brief_cache: OrderedDict[str, str] = OrderedDict()
 _entity_gloss_cache: OrderedDict[str, str] = OrderedDict()
 ANTHROPIC_RELEASE_NOTES_PREFIX = re.compile(r"^claude\s+platform\s+release\s+notes\b", re.I)
 RELEASE_NOTE_DATE_ONLY = re.compile(
@@ -441,6 +442,7 @@ def clear_runtime_caches() -> None:
         _enriched_x_cache.clear()
         _article_summary_cache.clear()
         _entity_gloss_cache.clear()
+        _sec_brief_cache.clear()
 
 
 def _read_http_cache(http_cache: object | None, cache_key: str) -> tuple[str, str]:
@@ -1009,6 +1011,7 @@ ARTICLE_SUMMARY_SKIP_HOSTS = frozenset({
     "twitter.com",
     "truthsocial.com",
     "news.google.com",
+    "sec.gov",
 })
 ARTICLE_SUMMARY_MAX_BYTES = 300_000
 ARTICLE_SUMMARY_POOL_MAX_CHARS = 2000
@@ -1739,6 +1742,136 @@ def fetch_article_summary(url: str, timeout: float = 4.0) -> str:
         return summary
     except Exception:
         return ""
+
+
+_SEC_ITEM_HEAD_RE = re.compile(
+    r"ITEM\s+(\d+\.\d+)\.?\s+(?:[A-Z][A-Z &'’,\-]{2,70})?\.?\s*",
+    re.I,
+)
+_SEC_NEXT_ITEM_RE = re.compile(r"\bITEM\s+\d+\.\d+\b|\bSIGNATURES\b", re.I)
+_SEC_DEFINED_TERM_RE = re.compile(r"\s*\((?:the|such)\s+[“\"'][^)”\"]{1,60}[”\"']\)")
+_SEC_DOLLAR_RE = re.compile(r"\$(\d{1,3}(?:,\d{3})+)")
+_SEC_BOILERPLATE_RE = re.compile(
+    r"\b(?:qualified in (?:their|its) entirety|incorporated herein by reference|"
+    r"forward-looking statements|securities and exchange commission|"
+    r"check the appropriate box|table of contents|exact name of registrant)\b",
+    re.I,
+)
+_SEC_ABBREVIATIONS = frozenset({
+    "inc.", "corp.", "ltd.", "co.", "mr.", "mrs.", "ms.", "dr.", "u.s.", "u.k.", "no.",
+})
+
+
+def _sec_primary_document_url(page_url: str, html: str) -> str:
+    """Follow an EDGAR index to the 8-K narrative, not an exhibit."""
+    found: list[str] = []
+    for match in re.finditer(r'href="([^"]+)"', html or "", re.I):
+        href = unescape(match.group(1)).strip()
+        if "ix?doc=" in href.lower():
+            href = href.split("ix?doc=", 1)[-1]
+        if href.startswith("http://") or href.startswith("https://"):
+            full = href
+        elif href.startswith("/"):
+            full = f"https://www.sec.gov{href}"
+        else:
+            full = urljoin(page_url, href)
+        lower = full.lower().split("#", 1)[0]
+        if not lower.endswith((".htm", ".html")):
+            continue
+        if any(token in lower for token in ("-index", "_htm.xml", "_ex", "-ex", "ex99", "ex4")):
+            continue
+        if "8k" not in lower and "8-k" not in lower:
+            continue
+        found.append(full.split("#", 1)[0])
+    return found[0] if found else ""
+
+
+def _readable_sec_money(text: str) -> str:
+    def money(match: re.Match[str]) -> str:
+        value = int(match.group(1).replace(",", ""))
+        for scale, name in ((1_000_000_000_000, "trillion"), (1_000_000_000, "billion"), (1_000_000, "million")):
+            if value >= scale and value % scale == 0:
+                return f"${value // scale} {name}"
+        return match.group(0)
+
+    return _SEC_DOLLAR_RE.sub(money, text)
+
+
+def _sec_sentences(text: str) -> list[str]:
+    sentences: list[str] = []
+    start = 0
+    cleaned = " ".join((text or "").split())
+    for match in re.finditer(r'[.!?]["”’\')]*(?=\s|$)', cleaned):
+        end = match.end()
+        piece = cleaned[start:end].strip()
+        token = piece.rsplit(None, 1)[-1].casefold() if piece else ""
+        if token in _SEC_ABBREVIATIONS or re.fullmatch(r"[a-z]\.", token):
+            continue
+        if piece:
+            sentences.append(piece)
+        start = end
+        while start < len(cleaned) and cleaned[start].isspace():
+            start += 1
+    tail = cleaned[start:].strip()
+    if tail:
+        sentences.append(tail)
+    return sentences
+
+
+def sec_filing_narrative(plain: str) -> str:
+    """First concrete sentences from an 8-K item, without the filing cover page."""
+    best = ""
+    for match in _SEC_ITEM_HEAD_RE.finditer(plain or ""):
+        rest = (plain or "")[match.end():match.end() + 2500]
+        stop = _SEC_NEXT_ITEM_RE.search(rest)
+        if stop:
+            rest = rest[:stop.start()]
+        rest = " ".join(rest.split())
+        if len(rest) < 80 or not re.search(r"\b(?:on|the|a|an)\b", rest, re.I):
+            continue
+        if not re.search(
+            r"\b(?:announc\w*|complet\w*|enter\w*|acquir\w*|appoint\w*|resign\w*|report\w*|"
+            r"issu\w*|offer\w*|agree\w*|sign\w*|sold|bought|named|elected|depart\w*)\b",
+            rest,
+            re.I,
+        ):
+            continue
+        if len(rest) > len(best):
+            best = rest
+    kept: list[str] = []
+    for sentence in _sec_sentences(_readable_sec_money(_SEC_DEFINED_TERM_RE.sub("", best))):
+        if len(sentence) < 40 or _SEC_BOILERPLATE_RE.search(sentence):
+            continue
+        kept.append(sentence)
+        if len(kept) == 2:
+            break
+    return "\n".join(kept)
+
+
+def fetch_sec_filing_brief(url: str, timeout: float = 8.0, user_agent: str = "") -> str:
+    """Read the 8-K item text so a phone alert can say what the filing actually did."""
+    if not user_agent or not isinstance(url, str) or not _http_url(url):
+        return ""
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    if host not in {"sec.gov", "www.sec.gov"}:
+        return ""
+    cached = _cache_get(_sec_brief_cache, url)
+    if cached is not _CACHE_MISS:
+        return cached if isinstance(cached, str) else ""
+    try:
+        page = _get(url, timeout, headers={"User-Agent": user_agent}, sec=True)
+        html = (page.text or "")[:500_000]
+        plain = _plain(html)
+        if not re.search(r"ITEM\s+\d+\.\d+[\s\S]{0,120}\bOn\s+[A-Z]", plain, re.I):
+            document_url = _sec_primary_document_url(url, html)
+            if document_url and document_url != url:
+                document = _get(document_url, timeout, headers={"User-Agent": user_agent}, sec=True)
+                plain = _plain((document.text or "")[:500_000])
+        brief = sec_filing_narrative(plain)
+    except Exception:
+        brief = ""
+    _cache_set(_sec_brief_cache, url, brief)
+    return brief
 
 
 ENTITY_GLOSS_MAX_CHARS = 90

@@ -2247,3 +2247,43 @@ class BotTests(unittest.TestCase):
             self.assertIsNone(seen_caches[-1])
 
         self.assertIn("Source health degraded: only 1/3 sources succeeded.", "\n".join(logs.output))
+
+    def test_pointer_post_uses_the_linked_article_and_drops_a_bare_pointer(self):
+        article = (
+            "Anthropic rolled out newer Opus Next and Sonnet Next checkpoints to testers, "
+            "while a new chart shows an internal model scoring 186.3 against Fable 5.2. "
+            "Testers say the newest Opus Next checkpoint is the strongest one yet."
+        )
+        post = Candidate(
+            title=(
+                "More outputs below "
+                "https://www.testingcatalog.com/anthropic-tests-new-opus-next-and-sonnet-next-checkpoints/"
+            ),
+            url="https://x.com/testingcatalog/status/1",
+            source="X: AI Leak & Release Trackers",
+            kind="social",
+            published_at=NOW - timedelta(minutes=5),
+            account="testingcatalog",
+            verified=True,
+        )
+        with patch("bot._fetch_article_summary", return_value=article):
+            explained = _candidate_alerts([post], self.settings, NOW)
+        self.assertEqual(len(explained), 1)
+        self.assertIn("Opus Next", explained[0].title)
+        self.assertNotIn("More outputs below", explained[0].title)
+        self.assertIn("testingcatalog.com", explained[0].url)
+        self.assertIn("strongest one yet", explained[0].summary)
+
+        flashback = (
+            "Anthropic rolled out newer Opus Next and Sonnet Next checkpoints to testers, "
+            "while a new chart shows an internal model scoring 186.3 against Fable 5.2. "
+            "Early on December 2, tester Legit reported that stealth testing had ended the night before."
+        )
+        with patch("bot._fetch_article_summary", return_value=flashback):
+            current = _candidate_alerts([post], self.settings, NOW)
+        self.assertEqual(len(current), 1)
+        self.assertIn("186.3", current[0].title)
+        self.assertEqual(current[0].summary, "")
+
+        bare = _candidate_alerts([post], self.settings, NOW)
+        self.assertEqual(bare, [])

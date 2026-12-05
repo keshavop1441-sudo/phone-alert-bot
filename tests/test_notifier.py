@@ -1127,6 +1127,48 @@ class NotifierTests(unittest.TestCase):
         self.assertIn("limit reached", post.call_args.kwargs["json"]["text"])
 
 
+    def test_plain_explanation_survives_when_the_feed_has_no_number(self):
+        body = _ntfy_body(replace(
+            ALERT,
+            entity="Nvidia",
+            category="REGULATORY",
+            title="In new SEC filing, Nvidia faults its own bosses as Huang probe continues",
+            summary=(
+                "Explaining why its quarterly report is late, the company pointed to a problem with the tone at the top. "
+                "Instead, Nvidia CFO Colette Kress filed a notification of late filing requesting more time."
+            ),
+        ))
+        self.assertIn("tone at the top", body)
+        self.assertNotIn("Instead, Nvidia CFO", body)
+
+        metadata = _ntfy_body(replace(
+            ALERT,
+            entity="Amazon",
+            category="SEC 8-K",
+            title="Amazon reported a major corporate event in an SEC filing",
+            summary=(
+                "Filed: 2026-12-04 AccNo: 0001104659-26-134848 Size: 1 MB "
+                "Item 8.01: Other Events Item 9.01: Financial Statements and Exhibits"
+            ),
+        ))
+        self.assertEqual(metadata, "Amazon reported a major corporate event in an SEC filing")
+        self.assertNotIn("AccNo", metadata)
+
+        shipments = _ntfy_body(replace(
+            ALERT,
+            entity="Nvidia",
+            category="REGULATORY",
+            title="Nvidia Flags Taiwan Chip Shipments in US Compliance Review",
+            summary=(
+                "Nvidia Corp. said it is reevaluating some product shipments in Taiwan for compliance with US law, "
+                "as the chipmaker faces mounting scrutiny over how its most advanced artificial intelligence chips "
+                "reached China despite American export restrictions."
+            ),
+        ))
+        self.assertIn("reached China", shipments)
+        self.assertIn("export restrictions", shipments)
+
+
 class WhatsAppTests(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()

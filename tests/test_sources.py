@@ -1874,5 +1874,40 @@ class SourceTests(unittest.TestCase):
         self.assertTrue(headlines[0].url.startswith("https://www.trendforce.com/presscenter/news/"))
 
 
+class SecFilingNarrativeTests(unittest.TestCase):
+    def test_item_narrative_states_the_offering_and_ignores_the_cover_page(self):
+        from sources import sec_filing_narrative
+
+        plain = (
+            "Table of Contents ITEM 8.01. OTHER EVENTS. 3 ITEM 9.01. FINANCIAL STATEMENTS AND EXHIBITS. 4 "
+            "ITEM 8.01. OTHER EVENTS. On December 4, 2026, Amazon.com, Inc. (the “Company”) completed its "
+            "previously announced private offering of $13,000,000,000 aggregate principal amount of its "
+            "0.75% convertible senior notes due 2030 (the “Notes”). The estimated net proceeds from the "
+            "offering were approximately $12.960 billion. ITEM 9.01. FINANCIAL STATEMENTS AND EXHIBITS. "
+            "The descriptions are qualified in their entirety by the exhibits."
+        )
+        brief = sec_filing_narrative(plain)
+        self.assertIn("completed its previously announced private offering of $13 billion", brief)
+        self.assertIn("$12.960 billion", brief)
+        self.assertNotIn("Company", brief)
+        self.assertNotIn("qualified in their entirety", brief)
+
+    def test_index_link_points_at_the_8k_not_the_exhibit(self):
+        from sources import _sec_primary_document_url
+
+        html = (
+            '<a href="/ix?doc=/Archives/edgar/data/1018724/000110465926134848/tm2631152d1_8k.htm">8-K</a>'
+            '<a href="/Archives/edgar/data/1018724/000110465926134848/tm2631152d1_ex99-1.htm">EX-99.1</a>'
+        )
+        url = _sec_primary_document_url(
+            "https://www.sec.gov/Archives/edgar/data/1018724/000110465926134848/x-index.htm",
+            html,
+        )
+        self.assertEqual(
+            url,
+            "https://www.sec.gov/Archives/edgar/data/1018724/000110465926134848/tm2631152d1_8k.htm",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
