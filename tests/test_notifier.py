@@ -472,6 +472,17 @@ class NotifierTests(unittest.TestCase):
             _plain_english("Varun Mohan: Large Antigravity release for the weekend"),
             "Varun Mohan announced a Large Antigravity release for the weekend",
         )
+        gtc = replace(
+            ALERT,
+            entity="Nvidia",
+            category="AI RELEASE",
+            title="Nvidia debuts new AI models at GTC Washington, including Nemotron 4 Super and Jev-like decision model",
+            summary="",
+        )
+        self.assertEqual(
+            _ntfy_body(gtc),
+            "Nvidia debuts new AI models at GTC Washington, including Nemotron 4 Super",
+        )
 
         # 2. @legit_api Opus Next tweet -> single elaborate heading, no @legit_api prefix, ckpt/JV/xhigh translated!
         legit_alert = replace(

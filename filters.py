@@ -2199,7 +2199,8 @@ def _news_match(
             return entity, "DEAL / M&A", "HIGH", _deal_identity(title, entity)
 
         if (
-            not AI_DERIVATIVE.search(title)
+            not _vague_unnamed_benefit(title)
+            and not AI_DERIVATIVE.search(title)
             and not NON_FINANCIAL_GUIDANCE.search(title)
             and (PRODUCT_CHIP_VERB.search(title) or EXTERNAL_CHIP_SALES.search(title))
             and PRODUCT_CHIP_TERM.search(title)
@@ -2208,7 +2209,8 @@ def _news_match(
             return entity, "PRODUCT / CHIP", "HIGH", _product_chip_identity(title, summary, entity=entity)
 
         if (
-            (verified or _is_trusted_news_publisher(source))
+            not _vague_unnamed_benefit(title)
+            and (verified or _is_trusted_news_publisher(source))
             and not AI_DERIVATIVE.search(title)
             and not NON_FINANCIAL_GUIDANCE.search(title)
             and CHIP_SUPPLY_SIGNAL.search(title)
@@ -2310,6 +2312,19 @@ def _access_identity(entity: str, story: str, evidence: str) -> str:
     return ""
 
 
+def _vague_unnamed_benefit(title: str) -> bool:
+    """A performance claim with no model, driver, or version is not an event."""
+    if not re.search(
+        r"\b(?:unlocks?|uncovers?)\s+hidden\s+(?:performance|features?)\b|\bhidden\s+performance\s+and\s+features?\b",
+        title,
+        re.I,
+    ):
+        return False
+    if _model_identity(title) or re.search(r"\b(?:v?\d+\.\d+(?:\.\d+)?|driver\s+\d{2,})\b", title, re.I):
+        return False
+    return True
+
+
 def _ai_match(entity: str, story: str, *, verified: bool = False) -> tuple[str, str, str, str] | None:
     if entity in AI_ENTITIES and (access := _access_evidence(story)):
         return entity, "AI ACCESS", "HIGH", _access_identity(entity, story, access)
@@ -2324,6 +2339,7 @@ def _ai_match(entity: str, story: str, *, verified: bool = False) -> tuple[str, 
         and not AI_ACCESS_NOISE.search(story)
         and not SPECULATIVE_EVENT.search(story)
         and not SOCIAL_RETROSPECTIVE.search(story)
+        and not _vague_unnamed_benefit(story)
         and AI_RELEASE.search(story)
     ):
         if named_model or AI_MODEL_TERMS.search(story):
@@ -3013,6 +3029,14 @@ def _coverage_key(candidate: Candidate, title: str, entity: str, category: str, 
     if (entity == "Nvidia" and category in {"REGULATORY", "CONTROVERSY", "GOVERNANCE"}
             and _NVIDIA_EXPORT_COMPLIANCE.search(title)):
         return "story:nvidia-export-compliance"
+    if (
+        entity == "Nvidia"
+        and category == "REGULATORY"
+        and re.search(r"\bhuang\b", title, re.I)
+        and re.search(r"\btestif\w*\b", title, re.I)
+        and not re.search(r"\b(?:faults?|fines?|charges|settles|sec filing|10-q|10-k)\b", title, re.I)
+    ):
+        return "story:nvidia-huang-testimony"
     if urgency != "HIGH":
         return ""
     # Compare the headline and lead only. An article can mention unrelated stories farther down.

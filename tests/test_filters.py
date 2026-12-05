@@ -2021,7 +2021,27 @@ class CeoTestimonyAndCommercializationTests(unittest.TestCase):
         ))
         self.assertIsNotNone(verge_testimony)
         self.assertEqual((verge_testimony.entity, verge_testimony.category, verge_testimony.urgency), ("Nvidia", "REGULATORY", "CRITICAL"))
-        self.assertTrue(any(key.startswith("event:") for key in verge_testimony.keys))
+        self.assertIn("story:nvidia-huang-testimony", verge_testimony.keys)
+        agreed = classify(candidate(
+            "Jensen Huang has agreed to testify before the House Intelligence Committee",
+            source="Bloomberg",
+        ))
+        self.assertIn("story:nvidia-huang-testimony", agreed.keys)
+        filing = classify(candidate(
+            "In new SEC filing, Nvidia faults its own bosses as Huang probe continues",
+            source="TechCrunch",
+        ))
+        self.assertIsNotNone(filing)
+        self.assertNotIn("story:nvidia-huang-testimony", filing.keys)
+        self.assertIsNone(classify(candidate(
+            "New open-source Linux Nvidia GPU driver unlocks hidden performance and features",
+            source="Tom's Hardware",
+        )))
+        named_driver = classify(candidate(
+            "Nvidia open-sources Linux GPU driver 580.76",
+            source="Tom's Hardware",
+        ))
+        self.assertIsNotNone(named_driver)
 
         cases = [
             ("Sam Altman summoned to testify before Senate over AI safety", "OpenAI", "REGULATORY", "CRITICAL"),

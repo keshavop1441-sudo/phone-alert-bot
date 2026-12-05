@@ -825,6 +825,7 @@ def _clean_ntfy_headline(value: str) -> str:
     cleaned = INLINE_URL.sub("", value or "")
     cleaned = _NTFY_TRAILING_NOISE_RE.sub("", cleaned)
     cleaned = " ".join(cleaned.split())
+    cleaned = re.sub(r"\s+and\s+[A-Za-z0-9]+-like\b[^—.]*$", "", cleaned).rstrip(" ,;")
     if cleaned.endswith(("...", "…")):
         trimmed = re.sub(r"\s*(?:,|;)\s*[^,;]{0,90}(?:\.\.\.|…)\s*$", "", cleaned).strip()
         if len(trimmed) >= 40:
