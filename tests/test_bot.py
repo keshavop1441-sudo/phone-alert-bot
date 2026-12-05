@@ -882,6 +882,16 @@ class BotTests(unittest.TestCase):
                 schedule_enabled="",
             )
         )
+        self.assertTrue(eval_gha_if(
+            hosted_if, event_name="workflow_dispatch", dry_run=False, repo_private=False,
+            ref_name="main", default_branch="main", hosted_enabled="true", schedule_enabled="",
+            external_timer=True,
+        ))
+        self.assertFalse(eval_gha_if(
+            poll_if, event_name="workflow_dispatch", dry_run=False, repo_private=False,
+            ref_name="main", default_branch="main", hosted_enabled="true", schedule_enabled="true",
+            external_enabled="true", external_timer=True,
+        ))
         self.assertFalse(
             eval_gha_if(
                 hosted_if,
