@@ -176,12 +176,16 @@ jobs:
 
   hosted_poll:
     if: >-
-      vars.HOSTED_POLL_ENABLED == 'true' &&
-      ((github.event_name == 'schedule' && vars.EXTERNAL_POLL_ENABLED != 'true') ||
+      (github.event_name == 'schedule' && vars.HOSTED_POLL_ENABLED == 'true' && vars.EXTERNAL_POLL_ENABLED != 'true') ||
       (github.event_name == 'workflow_dispatch' &&
       (inputs.dry_run == false || inputs.dry_run == 'false') &&
-      (github.event.repository.private || inputs.external_timer == true || inputs.external_timer == 'true') &&
-      github.ref_name == github.event.repository.default_branch))
+      (inputs.external_timer == true || inputs.external_timer == 'true') &&
+      github.ref_name == github.event.repository.default_branch) ||
+      (github.event_name == 'workflow_dispatch' &&
+      (inputs.dry_run == false || inputs.dry_run == 'false') &&
+      github.event.repository.private &&
+      vars.HOSTED_POLL_ENABLED == 'true' &&
+      github.ref_name == github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.external_timer && 2 || 8 }}
     steps:
