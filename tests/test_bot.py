@@ -77,10 +77,14 @@ class BotTests(unittest.TestCase):
             "Jim Cramer says buy Nvidia on a pullback",
             "https://reuters.example/call", "Reuters", "news", published,
         )
+        filing = Candidate(
+            "Nvidia Flags Taiwan Chip Shipments in US Compliance Review",
+            "https://bloomberg.example/taiwan-review", "Bloomberg", "news", published,
+        )
         expired = replace(release, published_at=NOW - timedelta(hours=25), external_id="fomc:2026-11-23")
         rumor = replace(policy, title="New York considers data center moratorium", url="https://reuters.example/rumor")
-        alerts = _candidate_alerts([market_call, policy, expired, release, rumor], self.settings, NOW)
-        self.assertEqual([alert.category for alert in alerts], ["FED RATE", "AI POLICY"])
+        alerts = _candidate_alerts([market_call, policy, expired, release, rumor, filing], self.settings, NOW)
+        self.assertEqual([alert.category for alert in alerts], ["FED RATE", "REGULATORY", "AI POLICY"])
 
     def test_poll_summary_distinguishes_accepted_and_duplicate_alerts(self):
         summary = self.path.parent / "summary.md"
@@ -791,7 +795,7 @@ class BotTests(unittest.TestCase):
                     },
                 )(),
             }
-            return bool(eval(py_expr, {"__builtins__": {}}, env))
+            return bool(eval(py_expr, {"__builtins__": {}, "true": True, "false": False}, env))
 
         hosted_if = job_if_expr("hosted_poll")
         poll_if = job_if_expr("poll")
@@ -886,6 +890,11 @@ class BotTests(unittest.TestCase):
             hosted_if, event_name="workflow_dispatch", dry_run=False, repo_private=False,
             ref_name="main", default_branch="main", hosted_enabled="true", schedule_enabled="",
             external_timer=True,
+        ))
+        self.assertTrue(eval_gha_if(
+            hosted_if, event_name="workflow_dispatch", dry_run="false", repo_private=False,
+            ref_name="main", default_branch="main", hosted_enabled="true", schedule_enabled="",
+            external_timer="true",
         ))
         self.assertFalse(eval_gha_if(
             poll_if, event_name="workflow_dispatch", dry_run=False, repo_private=False,

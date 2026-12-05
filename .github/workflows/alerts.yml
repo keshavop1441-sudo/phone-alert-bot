@@ -102,7 +102,7 @@ jobs:
           "$ALERT_PYTHON" bot.py --once --dry-run
 
       - name: Poll sources and send matching notifications
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.dry_run == false || inputs.dry_run == 'false'))
         env:
           NOTIFY_CHANNEL: ${{ vars.NOTIFY_CHANNEL }}
           NOTIFICATION_CHANNELS: ${{ vars.NOTIFICATION_CHANNELS }}
@@ -179,8 +179,8 @@ jobs:
       vars.HOSTED_POLL_ENABLED == 'true' &&
       ((github.event_name == 'schedule' && vars.EXTERNAL_POLL_ENABLED != 'true') ||
       (github.event_name == 'workflow_dispatch' &&
-      !inputs.dry_run &&
-      (github.event.repository.private || inputs.external_timer) &&
+      (inputs.dry_run == false || inputs.dry_run == 'false') &&
+      (github.event.repository.private || inputs.external_timer == true || inputs.external_timer == 'true') &&
       github.ref_name == github.event.repository.default_branch))
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.external_timer && 2 || 8 }}

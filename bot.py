@@ -949,7 +949,9 @@ def _resolve_and_enrich_social_and_links(
                     "FUNDING", "GOVERNANCE", "MAJOR NEWS", "CONTROVERSY", "AI LEAK", "AI RESEARCH",
                 }
             )
-            if not (official_event or alert.category in {"AI POLICY", "SUPPLY CHAIN"}):
+            # A wire report of a filing or enforcement action is still the event after six hours.
+            wire_regulatory = alert.category == "REGULATORY" and _publisher_tier(current.source) == 0
+            if not (official_event or wire_regulatory or alert.category in {"AI POLICY", "SUPPLY CHAIN"}):
                 continue
 
         if current.kind == "social":
