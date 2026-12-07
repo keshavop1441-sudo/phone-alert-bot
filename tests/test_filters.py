@@ -178,6 +178,32 @@ class RuleTests(unittest.TestCase):
             source="Amazon News", entity="Amazon", verified=True,
         )))
 
+    def test_named_open_model_and_numbered_launch_order_are_real_events(self):
+        model = classify(candidate(
+            "MedGemma 2: Google unveils open model for health AI",
+            source="Reuters",
+        ))
+        self.assertIsNotNone(model)
+        self.assertEqual((model.entity, model.category), ("Alphabet / Google", "AI RELEASE"))
+        order = classify(candidate(
+            "Amazon orders 120 Blue Origin launches to challenge Starlink",
+            source="Reuters",
+        ))
+        self.assertIsNotNone(order)
+        self.assertEqual((order.entity, order.category), ("Amazon", "DEAL / M&A"))
+        self.assertIsNone(classify(candidate(
+            "MedGemma 2: Google unveils open model for health AI",
+            source="Deccan Herald",
+        )))
+        self.assertIsNone(classify(candidate(
+            "Google launches Pillowfort AI tool to create games: features and how it works",
+            source="Reuters",
+        )))
+        self.assertIsNone(classify(candidate(
+            "Google Launches YouTube Insights for advertiser measurement",
+            source="Reuters",
+        )))
+
     def test_partners_share_an_expansion_story_across_entities(self):
         openai = classify(candidate(
             "OpenAI and AWS expand partnership at re:Invent",
@@ -289,6 +315,14 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(review_event, {key for key in combined.keys if key.startswith("event:")})
         self.assertEqual(review_event, {key for key in weakness.keys if key.startswith("event:")})
         self.assertIsNone(classify(candidate("Nvidia may delay its quarterly earnings filing")))
+        self.assertIsNone(classify(candidate(
+            "He speaks about Nvidia's decision to delay release of a SEC report and the tech giant's future",
+            source="Bloomberg",
+        )))
+        self.assertIsNone(classify(candidate(
+            "Jay Goldberg, a Seaport Securities analyst, says Nvidia's CEO could be fired again",
+            source="Bloomberg",
+        )))
         testimony = classify(candidate("Jensen Huang’s closed-door House testimony: five takeaways"))
         self.assertTrue(review_event.isdisjoint(testimony.keys if testimony else ()))
 

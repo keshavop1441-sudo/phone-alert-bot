@@ -57,9 +57,32 @@ COMMENTATOR_MACRO_ENTITIES = frozenset({
 })
 MAX_ALERTS_PER_COMMENTATOR_RUN = 1
 MAX_ALERTS_PER_COMPANY_RUN = 2
-MAX_NEWS_PER_POLL = 3
-MAX_NEWS_PER_DAY = 8
-MAX_GENERAL_NEWS_PER_DAY = 4
+# One company can place a few real events, not the whole day. Ten distinct events still fit.
+MAX_ALERTS_PER_COMPANY_DAY = 3
+_COMMENTATOR_DAY_CAP = {
+    "Jim Cramer": 1,
+    "Michael Burry": 1,
+    "Donald Trump": 2,
+}
+# The bot stores no phone timezone. QUIET_HOURS_UTC is only a sleep window, so the
+# budget is a rolling 24 hours per destination, the same window news_claims already uses.
+DAILY_PHONE_BUDGET = 10
+MAX_NEWS_PER_DAY = DAILY_PHONE_BUDGET
+# Steady pace after a send in the last few hours. A quiet phone may send one more,
+# and a six-hour gap may catch up, but one poll never empties the daily budget.
+MAX_NEWS_PER_POLL = 2
+QUIET_START_PER_POLL = 3
+CATCHUP_NEWS_PER_POLL = 4
+CATCHUP_GAP_HOURS = 6
+# Kept so older call sites can still raise it. Ordinary alerts share the one budget of 10.
+MAX_GENERAL_NEWS_PER_DAY = DAILY_PHONE_BUDGET
+# These critical categories are rare official events and may still ring after the
+# budget is full. Other critical labels (a routine filing, a post, a commentator)
+# take a normal slot so they cannot crowd out the day.
+TRUE_URGENT_CATEGORIES = frozenset({
+    "REGULATORY", "FED RATE", "US INFLATION", "EARNINGS", "AI POLICY",
+    "AI OUTAGE", "SUPPLY CHAIN", "SEC ACTION",
+})
 MATERIAL_NEWS_CATEGORIES = frozenset({
     "AI ACCESS", "AI PRICING", "DEAL / M&A", "EARNINGS", "FUNDING", "MAJOR NEWS", "SUPPLY CHAIN",
     "MEMORY PRICE",
@@ -1079,27 +1102,48 @@ def _valid_link(url: str) -> bool:
         return False
 
 
+def _bypasses_daily_budget(alert: Alert) -> bool:
+    if alert.category in {"EARNINGS REMINDER", "TEST"}:
+        return True
+    return alert.urgency.upper() == "CRITICAL" and alert.category in TRUE_URGENT_CATEGORIES
+
+
 def _alert_priority_key(alert: Alert) -> tuple[int, int, int, bool, bool]:
-    urgency_rank = 0 if alert.urgency.upper() == "CRITICAL" else 1
-    if alert.category in {"AI POLICY", "FED RATE", "US INFLATION"} and urgency_rank == 0:
+    urgent = _bypasses_daily_budget(alert)
+    urgency_rank = 0 if urgent else 1
+    if urgent and alert.category in {"AI POLICY", "FED RATE", "US INFLATION"}:
         entity_rank = 0
     else:
         entity_rank = 2 if alert.entity in COMMENTATOR_MACRO_ENTITIES else 1
-    if alert.category in {"EARNINGS REMINDER", "AI ACCESS", "AI OUTAGE"}:
+    if urgent or alert.category in {"EARNINGS REMINDER", "AI ACCESS", "AI OUTAGE"}:
         category_rank = 0
     elif _is_material_news(alert):
         category_rank = 1
-    elif alert.category in {"AI LEAK", "AI RESEARCH"}:
-        category_rank = 3
-    else:
+    elif alert.category in {"AI RELEASE", "PRODUCT / CHIP", "MEMORY PRICE", "SEC ACTION"}:
         category_rank = 2
-    return (urgency_rank, entity_rank, category_rank, _is_google_news_article_url(alert.url), not alert.covered_releases)
+    elif alert.urgency.upper() == "CRITICAL":
+        # A real filing or disclosure still beats commentary, but not a concrete launch or deal.
+        category_rank = 2
+    elif alert.category in {
+        "AI LEAK", "AI RESEARCH", "JIM CRAMER", "MICHAEL BURRY", "TRUMP NEWS", "TRUMP POST", "MARKET CALL",
+    }:
+        category_rank = 4
+    else:
+        category_rank = 3
+    return (
+        urgency_rank, entity_rank, category_rank,
+        _is_google_news_article_url(alert.url), not alert.covered_releases,
+    )
 
 
 def _entity_run_cap(entity: str) -> int:
     if entity in COMMENTATOR_MACRO_ENTITIES:
         return MAX_ALERTS_PER_COMMENTATOR_RUN
     return MAX_ALERTS_PER_COMPANY_RUN
+
+
+def _entity_day_cap(entity: str) -> int:
+    return _COMMENTATOR_DAY_CAP.get(entity, MAX_ALERTS_PER_COMPANY_DAY)
 
 
 def _is_material_news(alert: Alert) -> bool:
@@ -1109,9 +1153,26 @@ def _is_material_news(alert: Alert) -> bool:
 
 
 def _daily_news_limit(alert: Alert) -> int | None:
-    if alert.urgency.upper() == "CRITICAL" or alert.category in {"EARNINGS REMINDER", "TEST"}:
+    if _bypasses_daily_budget(alert):
         return None
-    return MAX_NEWS_PER_DAY if _is_material_news(alert) else min(MAX_GENERAL_NEWS_PER_DAY, MAX_NEWS_PER_DAY)
+    return MAX_NEWS_PER_DAY
+
+
+def _poll_news_allowance(already_sent: int, quiet_hours: float | None) -> int:
+    """How many ordinary alerts this poll may send without emptying the day in one pass."""
+    remaining = MAX_NEWS_PER_DAY - already_sent
+    if remaining <= 0:
+        return 0
+    # A raised poll cap is an explicit batch size for tests and operators.
+    if MAX_NEWS_PER_POLL > QUIET_START_PER_POLL:
+        pace = MAX_NEWS_PER_POLL
+    elif quiet_hours is not None and quiet_hours >= CATCHUP_GAP_HOURS:
+        pace = CATCHUP_NEWS_PER_POLL
+    elif quiet_hours is None or quiet_hours >= 3:
+        pace = max(MAX_NEWS_PER_POLL, QUIET_START_PER_POLL)
+    else:
+        pace = MAX_NEWS_PER_POLL
+    return min(remaining, pace)
 
 
 def _fuse_sibling_summaries(alerts: list[Alert]) -> list[Alert]:
@@ -1219,6 +1280,7 @@ class DeliveryCounts:
     channel_filtered: int = 0
     capped: int = 0
     daily_capped: int = 0
+    entity_capped: int = 0
     unresolved_link: int = 0
     unavailable: int = 0
     deferred: int = 0
@@ -1436,7 +1498,10 @@ def deliver(
         local_keys = set()
         local_stories: dict[str, list[frozenset[str]]] = {}
         entity_counts: dict[str, int] = {}
+        day_counts: dict[str, int] = {}
         news_count = 0
+        # A dry run has no production history, so it previews a quiet poll, not the whole day.
+        poll_allowance = _poll_news_allowance(0, None)
         for alert in prioritized:
             if not notifier.channels(alert):
                 counts.channel_filtered += 1
@@ -1455,8 +1520,11 @@ def deliver(
                 counts.duplicate += 1
                 continue
             limited = _daily_news_limit(alert) is not None
-            if limited and news_count >= MAX_NEWS_PER_POLL:
+            if limited and news_count >= poll_allowance:
                 counts.capped += 1
+                continue
+            if limited and day_counts.get(alert.entity, 0) >= _entity_day_cap(alert.entity):
+                counts.entity_capped += 1
                 continue
             alert = _resolve_delivery_link(alert, timeout, link_budget)
             if alert is None:
@@ -1484,6 +1552,8 @@ def deliver(
             if len(tokens) >= SIMILAR_MIN_SHARED:
                 local_stories.setdefault(scope, []).append(tokens)
             entity_counts[alert.entity] = entity_counts.get(alert.entity, 0) + 1
+            if limited:
+                day_counts[alert.entity] = day_counts.get(alert.entity, 0) + 1
             news_count += int(limited)
         return 0, 0
 
@@ -1500,6 +1570,14 @@ def deliver(
     news_counts: dict[str, int] = {}
     sent_stories: dict[tuple[str, str], list[frozenset[str]]] = {}
     with AlertState(settings.state_path) as state:
+        poll_allowance: dict[str, int] = {}
+
+        def allowance_for(channel: str) -> int:
+            if channel not in poll_allowance:
+                sent, quiet_hours = state.news_usage(channel, now)
+                poll_allowance[channel] = _poll_news_allowance(sent, quiet_hours)
+            return poll_allowance[channel]
+
         for alert in prioritized:
             selected = notifier.channels(alert)
             if not selected:
@@ -1531,13 +1609,24 @@ def deliver(
                 continue
             daily_limit = _daily_news_limit(alert)
             if daily_limit is not None:
-                channels = tuple(channel for channel in channels if news_counts.get(channel, 0) < MAX_NEWS_PER_POLL)
-                if not channels:
-                    counts.capped += 1
-                    continue
                 channels = tuple(channel for channel in channels if not state.news_limit_reached(channel, now, daily_limit))
                 if not channels:
                     counts.daily_capped += 1
+                    continue
+                channels = tuple(
+                    channel for channel in channels
+                    if news_counts.get(channel, 0) < allowance_for(channel)
+                )
+                if not channels:
+                    counts.capped += 1
+                    continue
+                day_cap = _entity_day_cap(alert.entity)
+                channels = tuple(
+                    channel for channel in channels
+                    if state.news_entity_count(channel, alert.entity, now) < day_cap
+                )
+                if not channels:
+                    counts.entity_capped += 1
                     continue
             linked_alert = _resolve_delivery_link(alert, timeout, link_budget)
             if linked_alert is None:
@@ -1565,6 +1654,8 @@ def deliver(
                 claim = state.claim(
                     channel, alert.keys, now, daily_news_limit=daily_limit,
                     superseded_by=alert.superseded_by, covered_releases=alert.covered_releases,
+                    entity=alert.entity,
+                    entity_day_limit=None if daily_limit is None else _entity_day_cap(alert.entity),
                 )
                 if not claim:
                     continue
@@ -1614,7 +1705,8 @@ def _write_poll_summary(
         f"- Duplicate alerts: {counts.duplicate}\n"
         f"- Below destination threshold or channel disabled: {counts.channel_filtered}\n"
         f"- Deferred by per-run caps: {counts.capped}\n"
-        f"- Deferred by rolling daily news cap: {counts.daily_capped}\n"
+        f"- Deferred by the 10-alert daily budget: {counts.daily_capped}\n"
+        f"- Deferred by the per-name daily cap: {counts.entity_capped}\n"
         f"- Skipped because no direct source link resolved: {counts.unresolved_link}\n"
         f"- Deferred by destination limits: {counts.deferred}\n"
         f"- Skipped after destination failure: {counts.unavailable}\n"
@@ -1676,8 +1768,10 @@ def run_once(
     _write_poll_summary(successes, total, len(alerts), delivered, errors, counts, dry_run=dry_run)
     date_only = sum(event.starts_at is None for event in events)
     LOG.info(
-        "Sources %d/%d | news and filings %d | calendar records %d (%d without exact time) | matched %d | accepted %d%s.",
+        "Sources %d/%d | news and filings %d | calendar records %d (%d without exact time) | "
+        "matched %d | accepted %d | held for a later poll %d | daily budget full %d%s.",
         successes, total, len(news), len(events), date_only, len(alerts), delivered,
+        counts.capped, counts.daily_capped,
         " | dry run" if dry_run else "",
     )
     return int(bool(errors))

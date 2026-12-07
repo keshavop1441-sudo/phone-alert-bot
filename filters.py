@@ -606,6 +606,7 @@ DEAL_MA = re.compile(
     rf"\bexpands?\b.{{0,35}}\b(?:deal|contract|agreement|partnership)\b.{{0,35}}{_MONEY_AMOUNT}|"
     r"\bsells?\b.{0,35}\bstake\b|"
     r"\bcapital\s+investment\b|"
+    r"\borders?\s+\d[\d,]*\b.{0,50}\b(?:launches?|rockets?|satellites?)\b|"
     r"\b(?:partners?\s+with|forms?\s+(?:a\s+)?(?:joint\s+venture|partnership)|"
     r"enters?\s+(?:into\s+)?(?:a\s+)?(?:strategic\s+)?(?:partnership|supply\s+agreement|licensing\s+deal)|"
     r"signs?\s+(?:a\s+)?(?:multi-?year\s+|multi-?billion\s+)?(?:deal|contract|agreement|partnership)|"
@@ -1051,7 +1052,7 @@ _RESEARCH_CAMEL_SKIP = frozenset({
 AI_MODEL_TERMS = re.compile(
     r"\b(?:flagship|frontier|foundation|large language|multimodal|reasoning|open[- ]weight|"
     r"open[- ]source|ai|new)\s+(?:[\w-]+\s+){0,2}models?\b|\bmodel weights\b|"
-    r"\b(?:open[- ]weights|(?:code|model) checkpoints?|llm)\b",
+    r"\b(?:open[- ]weights|(?:code|model) checkpoints?|llm|open models?)\b",
     re.I,
 )
 MODEL_NAME = re.compile(
@@ -1475,6 +1476,13 @@ def _issuer(
             if re.search(r"\b(?:sec|doj|ftc|regulators?|commission|export controls?|congress|senate|house|lawmakers|parliament)\b", prefix, re.I) and index <= 76:
                 return entity
         if classification == "releases" and re.fullmatch(r"(?:introducing|meet|announcing|released)\s*", prefix, re.I):
+            return entity
+        if (
+            classification == "releases"
+            and re.search(r"\d", prefix)
+            and re.fullmatch(r"[A-Z][\w.'’+-]*(?:\s+[A-Z0-9][\w.'’+-]*){0,3}\s*:", prefix)
+        ):
+            # "MedGemma 2: Google unveils ..." names the product, then the company that shipped it.
             return entity
         if re.fullmatch(
             r"(?:(?:china['’]s|taiwan['’]s|south korea['’]s|chinese|korean|south korean|taiwanese|u\.?s\.?)\s+)?"
@@ -2086,6 +2094,13 @@ def _memory_price_match(
     return "Memory Prices", "MEMORY PRICE", "HIGH", family
 
 
+_COMMENTARY_FRAME = re.compile(
+    r"\b(?:speaks?|talks?|spoke|talked|comments?|commented|discusses?|discussed)\s+about\b|"
+    r"^(?:he|she|they)\s+(?:speaks?|talks?|spoke|talked|says?|said)\b",
+    re.I,
+)
+
+
 def _news_match(
     title: str,
     hinted_entity: str,
@@ -2140,6 +2155,9 @@ def _news_match(
         # Testimony used as a scene setter is not itself a new hearing or subpoena.
         _, _, remainder = main_clause.partition(",")
         regulatory = _match(REGULATORY, remainder) if remainder else ""
+    if regulatory and _COMMENTARY_FRAME.search(main_clause):
+        # An interview about a filing is not a new filing.
+        regulatory = ""
     if regulatory and (entity := _issuer(main_clause, hinted_entity, "regulatory", allowed_entities=allowed_entities)):
         return entity, "REGULATORY", "CRITICAL", f"reg:{regulatory}"
 

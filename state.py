@@ -138,6 +138,7 @@ class AlertState:
     def claim(
         self, channel: str, keys: tuple[str, ...], now: datetime, *, daily_news_limit: int | None = None,
         superseded_by: tuple[str, ...] = (), covered_releases: tuple[str, ...] = (),
+        entity: str = "", entity_day_limit: int | None = None,
     ) -> str | None:
         claim_id = uuid4().hex
         with self.db:
@@ -152,9 +153,14 @@ class AlertState:
             if daily_news_limit is not None:
                 if self.news_limit_reached(channel, now, daily_news_limit):
                     return None
+                if entity and entity_day_limit is not None and self.news_entity_count(channel, entity, now) >= entity_day_limit:
+                    return None
                 self.db.execute("DELETE FROM news_claims WHERE expires_at <= ?", (int(now.timestamp()),))
                 expires_at = int((now + timedelta(hours=NEWS_LIMIT_WINDOW_HOURS)).timestamp())
-                self.db.execute("INSERT INTO news_claims VALUES (?, ?, ?)", (claim_id, channel, expires_at))
+                self.db.execute(
+                    "INSERT INTO news_claims (claim_id, channel, expires_at, entity) VALUES (?, ?, ?, ?)",
+                    (claim_id, channel, expires_at, entity),
+                )
             self.db.executemany(
                 "INSERT OR IGNORE INTO deliveries VALUES (?, ?, ?, 'claimed', ?)",
                 ((channel, _hash(key), claim_id, _expiry(key, now)) for key in dict.fromkeys(keys + covered_releases)),
@@ -182,6 +188,9 @@ class AlertState:
                 expires_at INTEGER NOT NULL
             )"""
         )
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(news_claims)")}
+        if "entity" not in columns:
+            self.db.execute("ALTER TABLE news_claims ADD COLUMN entity TEXT NOT NULL DEFAULT ''")
 
     def news_limit_reached(self, channel: str, now: datetime, limit: int) -> bool:
         self._news_claims_table()
@@ -190,6 +199,27 @@ class AlertState:
             (channel, int(now.timestamp())),
         ).fetchone()
         return used >= limit
+
+    def news_entity_count(self, channel: str, entity: str, now: datetime) -> int:
+        self._news_claims_table()
+        (used,) = self.db.execute(
+            "SELECT COUNT(*) FROM news_claims WHERE channel = ? AND entity = ? AND expires_at > ?",
+            (channel, entity, int(now.timestamp())),
+        ).fetchone()
+        return int(used or 0)
+
+    def news_usage(self, channel: str, now: datetime) -> tuple[int, float | None]:
+        """How many ordinary alerts are still inside the rolling day, and hours since the latest."""
+        self._news_claims_table()
+        used, latest = self.db.execute(
+            "SELECT COUNT(*), MAX(expires_at) FROM news_claims WHERE channel = ? AND expires_at > ?",
+            (channel, int(now.timestamp())),
+        ).fetchone()
+        if not used or latest is None:
+            return 0, None
+        claimed_at = int(latest) - NEWS_LIMIT_WINDOW_HOURS * 3600
+        quiet_hours = max(0.0, now.timestamp() - claimed_at) / 3600
+        return int(used), quiet_hours
 
     def reserve_whatsapp_attempt(self, sender_id: str, now: float) -> str:
         attempt = uuid4().hex

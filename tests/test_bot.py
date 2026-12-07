@@ -437,43 +437,179 @@ class BotTests(unittest.TestCase):
 
     def test_rolling_news_limit_survives_polls_and_leaves_critical_and_reminders_eligible(self):
         news = [
-            replace(ALERT, entity=f"Company {index}", category="MAJOR NEWS", keys=(f"url:news:{index}",))
-            for index in range(10)
+            replace(
+                ALERT, entity=f"Company {index}", category="MAJOR NEWS",
+                title=f"Company {index} signs a $2B supply deal", keys=(f"url:news:{index}",),
+            )
+            for index in range(12)
         ]
         self.notifier.channels.return_value = ("ntfy",)
-        self.assertEqual(deliver(news[:3], self.settings, self.notifier, NOW, False), (3, 0))
+        # A quiet poll sends the best few, not the whole budget of 10.
+        self.assertEqual(deliver(news[:5], self.settings, self.notifier, NOW, False), (3, 0))
+        # An hour later the pace stays at 2 so one busy hour cannot finish the day.
         self.assertEqual(
-            deliver(news[3:6], self.settings, self.notifier, NOW + timedelta(hours=1), False), (3, 0)
+            deliver(news[3:8], self.settings, self.notifier, NOW + timedelta(hours=1), False), (2, 0)
         )
-        critical = replace(ALERT, urgency="CRITICAL", keys=("url:breaking",))
-        reminder = replace(ALERT, category="EARNINGS REMINDER", keys=("reminder:nvda",))
         counts = DeliveryCounts()
+        false_critical = replace(
+            ALERT, urgency="CRITICAL", category="SEC 8-K", entity="Company 20",
+            title="Company 20 filed an 8-K", keys=("url:false-critical",),
+        )
+        fed = replace(
+            ALERT, urgency="CRITICAL", category="FED RATE", entity="Fed Rate",
+            title="Fed holds at 3.75%", keys=("url:fed",),
+        )
+        reminder = replace(ALERT, category="EARNINGS REMINDER", entity="Nvidia", keys=("reminder:nvda",))
+        # Five already sent. Six hours after the last one, catch-up may send 4, not 10.
         self.assertEqual(
-            deliver([*news[6:], critical, reminder], self.settings, self.notifier,
-                    NOW + timedelta(hours=2), False, counts=counts),
+            deliver(news[5:12], self.settings, self.notifier, NOW + timedelta(hours=7), False, counts=counts),
             (4, 0),
         )
-        self.assertEqual(counts.daily_capped, 2)
+        self.assertEqual(counts.capped, 3)
+        later = DeliveryCounts()
         self.assertEqual(
-            [call.args[1] for call in self.notifier.send.call_args_list[-4:]],
-            [critical, reminder, *news[6:8]],
+            deliver(
+                [false_critical, fed, reminder, news[11]], self.settings, self.notifier,
+                NOW + timedelta(hours=8), False, counts=later,
+            ),
+            (3, 0),
         )
+        self.assertEqual(later.daily_capped, 1)
         self.assertEqual(
-            deliver(news[8:], self.settings, self.notifier, NOW + timedelta(hours=24), False), (2, 0)
+            [call.args[1] for call in self.notifier.send.call_args_list[-3:]],
+            [fed, reminder, news[11]],
+        )
+        # Slots from the start of the window have expired, so held stories can send.
+        self.assertEqual(
+            deliver(news[9:11], self.settings, self.notifier, NOW + timedelta(hours=24), False), (2, 0)
         )
 
-    def test_general_news_does_not_fill_the_day_before_a_material_launch(self):
-        general = [replace(ALERT, entity=f"Company {i}", keys=(f"url:general:{i}",)) for i in range(6)]
+    def test_ten_real_events_fit_and_an_eleventh_ordinary_alert_does_not(self):
+        news = [
+            replace(
+                ALERT, entity=f"Company {index}", category="PRODUCT / CHIP",
+                title=f"Company {index} launches a new chip", keys=(f"url:chip:{index}",),
+            )
+            for index in range(11)
+        ]
         self.notifier.channels.return_value = ("ntfy",)
-        self.assertEqual(deliver(general[:3], self.settings, self.notifier, NOW, False), (3, 0))
-        self.assertEqual(
-            deliver(general[3:], self.settings, self.notifier, NOW + timedelta(hours=1), False), (1, 0)
+        sent = 0
+        for index in range(6):
+            batch = news[sent:sent + 3]
+            if not batch:
+                break
+            delivered, errors = deliver(
+                batch, self.settings, self.notifier, NOW + timedelta(hours=index), False,
+            )
+            self.assertEqual(errors, 0)
+            sent += delivered
+        self.assertEqual(sent, 10)
+        counts = DeliveryCounts()
+        filing = replace(
+            ALERT, urgency="CRITICAL", category="SEC 8-K", entity="Company 30",
+            title="Company 30 filed an 8-K", keys=("url:filing",),
         )
-        launch = replace(ALERT, category="AI RELEASE", keys=("url:model-new", "story:model-new"))
-        self.assertEqual(
-            deliver([general[-1], launch], self.settings, self.notifier, NOW + timedelta(hours=2), False), (1, 0)
+        fed = replace(
+            ALERT, urgency="CRITICAL", category="FED RATE", entity="Fed Rate",
+            title="Fed cuts rates by 25 basis points", keys=("url:cut",),
         )
-        self.notifier.send.assert_called_with("ntfy", launch)
+        self.assertEqual(
+            deliver([filing, fed], self.settings, self.notifier, NOW + timedelta(hours=6), False, counts=counts),
+            (1, 0),
+        )
+        self.assertEqual(counts.daily_capped, 1)
+        self.assertEqual(self.notifier.send.call_args.args[1].category, "FED RATE")
+
+    def test_one_company_cannot_take_the_day(self):
+        nvidia = [
+            replace(ALERT, category="MAJOR NEWS", title=title, keys=(f"url:nv:{index}",))
+            for index, title in enumerate((
+                "Nvidia opens a new chip plant in Arizona",
+                "Nvidia buys a networking company for $5 billion",
+                "Nvidia raises capital spending to $40 billion",
+                "Nvidia ships the first Rubin rack to cloud customers",
+            ))
+        ]
+        amd = replace(
+            ALERT, entity="AMD", category="PRODUCT / CHIP", title="AMD launches MI400",
+            keys=("url:amd",),
+        )
+        self.notifier.channels.return_value = ("ntfy",)
+        self.assertEqual(deliver(nvidia, self.settings, self.notifier, NOW, False), (2, 0))
+        self.assertEqual(
+            deliver(nvidia[2:], self.settings, self.notifier, NOW + timedelta(hours=1), False), (1, 0)
+        )
+        counts = DeliveryCounts()
+        self.assertEqual(
+            deliver([nvidia[3], amd], self.settings, self.notifier, NOW + timedelta(hours=2), False, counts=counts),
+            (1, 0),
+        )
+        self.assertEqual(counts.entity_capped, 1)
+        self.assertEqual(self.notifier.send.call_args.args[1].entity, "AMD")
+
+    def test_catchup_after_a_quiet_stretch_stays_under_the_daily_budget(self):
+        first = replace(ALERT, entity="Intel", category="MAJOR NEWS", keys=("url:intel",))
+        later = [
+            replace(
+                ALERT, entity=f"Company {index}", category="DEAL / M&A",
+                title=f"Company {index} buys a chip team for $500M", keys=(f"url:deal:{index}",),
+            )
+            for index in range(6)
+        ]
+        self.notifier.channels.return_value = ("ntfy",)
+        self.assertEqual(deliver([first], self.settings, self.notifier, NOW, False), (1, 0))
+        counts = DeliveryCounts()
+        self.assertEqual(
+            deliver(later, self.settings, self.notifier, NOW + timedelta(hours=6), False, counts=counts),
+            (4, 0),
+        )
+        self.assertEqual(counts.capped, 2)
+
+    def test_general_news_does_not_fill_the_day_before_a_material_launch(self):
+        general = [
+            replace(ALERT, entity=f"Company {i}", title=f"Company {i} appoints a new finance chief", keys=(f"url:general:{i}",))
+            for i in range(6)
+        ]
+        launch = replace(
+            ALERT, entity="OpenAI", category="AI RELEASE", title="OpenAI launches a new model",
+            keys=("url:model-new", "story:model-new"),
+        )
+        self.notifier.channels.return_value = ("ntfy",)
+        delivered, errors = deliver([*general, launch], self.settings, self.notifier, NOW, False)
+        self.assertEqual((delivered, errors), (3, 0))
+        sent = [call.args[1] for call in self.notifier.send.call_args_list]
+        self.assertEqual(sent[0], launch)
+        self.assertEqual(deliver(general[3:], self.settings, self.notifier, NOW + timedelta(hours=1), False), (2, 0))
+
+    def test_junk_is_not_added_to_fill_the_daily_budget(self):
+        junk = [
+            Candidate(
+                "The Morning Risk Report: Google’s AI School Push Faces Backlash",
+                "https://example.com/risk", "Wall Street Journal", "news", NOW,
+            ),
+            Candidate(
+                "The closed-loop cooling myth: What the label gets wrong about data center water use",
+                "https://example.com/myth", "Amazon News", "news", NOW, entity="Amazon", verified=True,
+            ),
+            Candidate(
+                "Anthropic data centre partner looks to raise $5bn in first post-IPO deal",
+                "https://example.com/raise", "Financial Times", "news", NOW,
+            ),
+            Candidate(
+                "Meta Announces Quarterly Cash Dividend",
+                "https://example.com/dividend", "Meta Investor Press Releases", "news", NOW,
+                entity="Meta", verified=True,
+            ),
+        ]
+        launch = Candidate(
+            "Google launches Gemini 4 Live",
+            "https://example.org/gemini", "Reuters", "news", NOW,
+        )
+        alerts = _candidate_alerts([*junk, launch], self.settings, NOW)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0].entity, "Alphabet / Google")
+        self.notifier.channels.return_value = ("ntfy",)
+        self.assertEqual(deliver(alerts, self.settings, self.notifier, NOW, False), (1, 0))
 
     def test_news_limit_reserves_a_slot_atomically_and_releases_rejected_attempts(self):
         first, second = ("url:one",), ("url:two",)
@@ -1636,14 +1772,17 @@ class BotTests(unittest.TestCase):
             summary="",
         )
         self.notifier.send.reset_mock()
-        with patch(
-            "bot._sources.fetch_article_summary",
-            side_effect=lambda url, timeout=4.0: (
-                "Starting in agy 1.5.17, running custom-agent consumes 4.00x Gemini weekly quota per token compared to 1.5.16, while the default agent is unaffected."
-                if "issues/1890" in url
-                else f"Benchmark breakdown for {url.rsplit('/', 1)[-1]} showing 3x throughput gains."
-            ),
-        ) as mock_fetch:
+        with (
+            patch("bot.MAX_NEWS_PER_POLL", 3),
+            patch(
+                "bot._sources.fetch_article_summary",
+                side_effect=lambda url, timeout=4.0: (
+                    "Starting in agy 1.5.17, running custom-agent consumes 4.00x Gemini weekly quota per token compared to 1.5.16, while the default agent is unaffected."
+                    if "issues/1890" in url
+                    else f"Benchmark breakdown for {url.rsplit('/', 1)[-1]} showing 3x throughput gains."
+                ),
+            ) as mock_fetch,
+        ):
             delivered, errors = deliver([*capped_dupes, gh_winner], self.settings, self.notifier, NOW, False)
         self.assertEqual((delivered, errors), (3, 0))  # 2 Nvidia (capped) + 1 GitHub winner
         self.assertEqual(mock_fetch.call_count, 3)  # Zero fetches wasted on the 8 capped Nvidia alerts!
@@ -1672,6 +1811,7 @@ class BotTests(unittest.TestCase):
         with (
             patch("bot.MAX_NEWS_PER_POLL", 10),
             patch("bot.MAX_NEWS_PER_DAY", 20),
+            patch("bot.MAX_ALERTS_PER_COMPANY_DAY", 20),
             patch("bot.MAX_GENERAL_NEWS_PER_DAY", 20),
             patch(
                 "bot._sources.fetch_article_summary",
