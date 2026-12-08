@@ -58,7 +58,7 @@ COMMENTATOR_MACRO_ENTITIES = frozenset({
 })
 MAX_ALERTS_PER_COMMENTATOR_RUN = 1
 MAX_ALERTS_PER_COMPANY_RUN = 2
-# One company can place a few real events, not the whole day. Ten distinct events still fit.
+# One company can place a few real events, not the whole day. Twelve distinct events still fit.
 MAX_ALERTS_PER_COMPANY_DAY = 3
 _COMMENTATOR_DAY_CAP = {
     "Jim Cramer": 1,
@@ -67,16 +67,27 @@ _COMMENTATOR_DAY_CAP = {
 }
 # The bot stores no phone timezone. QUIET_HOURS_UTC is only a sleep window, so the
 # budget is a rolling 24 hours per destination, the same window news_claims already uses.
-DAILY_PHONE_BUDGET = 10
+# Twelve ordinary alerts, numbered by the hour they go out. Not 24, and not a burst.
+DAILY_PHONE_BUDGET = 12
 MAX_NEWS_PER_DAY = DAILY_PHONE_BUDGET
-# Steady pace after a send in the last few hours. A quiet phone may send one more,
-# and a six-hour gap may catch up, but one poll never empties the daily budget.
-MAX_NEWS_PER_POLL = 2
-QUIET_START_PER_POLL = 3
-CATCHUP_NEWS_PER_POLL = 4
-CATCHUP_GAP_HOURS = 6
-# Kept so older call sites can still raise it. Ordinary alerts share the one budget of 10.
+# One ordinary alert per clock hour. A missed hour is still one alert on the next
+# poll. Tests may raise MAX_NEWS_PER_POLL when they need a larger batch in one call.
+HOURLY_ALERTS_PER_SLOT = 1
+MAX_NEWS_PER_POLL = HOURLY_ALERTS_PER_SLOT
+# Kept so older call sites can still raise it. Ordinary alerts share the one budget of 12.
 MAX_GENERAL_NEWS_PER_DAY = DAILY_PHONE_BUDGET
+# Commentary must not fill an hour that has no new headline.
+_COMMENTARY_CATEGORIES = frozenset({
+    "JIM CRAMER", "MICHAEL BURRY", "TRUMP POST", "MARKET CALL",
+})
+# A concrete event can still be the hour's alert until it is a day old.
+_CONCRETE_EVENT_CATEGORIES = frozenset({
+    "REGULATORY", "FED RATE", "US INFLATION", "EARNINGS", "AI POLICY",
+    "AI OUTAGE", "SUPPLY CHAIN", "SEC ACTION", "SEC 8-K", "SEC FILING",
+    "AI ACCESS", "AI PRICING", "AI RELEASE", "PRODUCT / CHIP", "DEAL / M&A",
+    "FUNDING", "GOVERNANCE", "MAJOR NEWS", "MEMORY PRICE", "AI LEAK", "TRUMP NEWS",
+})
+_VERIFIED_BACKLOG_CATEGORIES = _CONCRETE_EVENT_CATEGORIES | frozenset({"CONTROVERSY", "AI RESEARCH"})
 # These critical categories are rare official events and may still ring after the
 # budget is full. Other critical labels (a routine filing, a post, a commentator)
 # take a normal slot so they cannot crowd out the day.
@@ -1027,18 +1038,8 @@ def _resolve_and_enrich_social_and_links(
                     continue
                 alert = reclassified
 
-        if current.published_at < cutoff:
-            official_event = (
-                current.verified and alert.category in {
-                    "FED RATE", "US INFLATION", "SEC ACTION", "SEC 8-K", "REGULATORY", "EARNINGS",
-                    "AI ACCESS", "AI PRICING", "AI RELEASE", "PRODUCT / CHIP", "DEAL / M&A",
-                    "FUNDING", "GOVERNANCE", "MAJOR NEWS", "CONTROVERSY", "AI LEAK", "AI RESEARCH",
-                }
-            )
-            # A wire report of a filing or enforcement action is still the event after six hours.
-            wire_regulatory = alert.category == "REGULATORY" and _publisher_tier(current.source) == 0
-            if not (official_event or wire_regulatory or alert.category in {"AI POLICY", "SUPPLY CHAIN"}):
-                continue
+        if current.published_at < cutoff and not _in_researched_backlog(current, alert):
+            continue
 
         if current.kind == "social":
             alert = _apply_social_alert_details(alert, current, enriched_meta)
@@ -1159,21 +1160,61 @@ def _daily_news_limit(alert: Alert) -> int | None:
     return MAX_NEWS_PER_DAY
 
 
-def _poll_news_allowance(already_sent: int, quiet_hours: float | None) -> int:
-    """How many ordinary alerts this poll may send without emptying the day in one pass."""
+def _same_clock_hour(left: datetime, right: datetime) -> bool:
+    earlier = left.astimezone(timezone.utc)
+    later = right.astimezone(timezone.utc)
+    return (earlier.year, earlier.month, earlier.day, earlier.hour) == (
+        later.year, later.month, later.day, later.hour,
+    )
+
+
+def hourly_slot_allowance(already_sent: int, last_sent_at: datetime | None, now: datetime) -> int:
+    """How many ordinary alerts this poll may send.
+
+    The live rule is one per clock hour until 12 have gone out in the rolling day.
+    A missed hour still allows one on the next poll, not one for every missed hour.
+    A second poll in the same hour allows none. Raising MAX_NEWS_PER_POLL is a test batch.
+    """
     remaining = MAX_NEWS_PER_DAY - already_sent
     if remaining <= 0:
         return 0
-    # A raised poll cap is an explicit batch size for tests and operators.
-    if MAX_NEWS_PER_POLL > QUIET_START_PER_POLL:
-        pace = MAX_NEWS_PER_POLL
-    elif quiet_hours is not None and quiet_hours >= CATCHUP_GAP_HOURS:
-        pace = CATCHUP_NEWS_PER_POLL
-    elif quiet_hours is None or quiet_hours >= 3:
-        pace = max(MAX_NEWS_PER_POLL, QUIET_START_PER_POLL)
-    else:
-        pace = MAX_NEWS_PER_POLL
-    return min(remaining, pace)
+    if MAX_NEWS_PER_POLL > HOURLY_ALERTS_PER_SLOT:
+        return min(remaining, MAX_NEWS_PER_POLL)
+    if last_sent_at is not None and _same_clock_hour(last_sent_at, now):
+        return 0
+    return 1
+
+
+def _in_researched_backlog(candidate: Candidate, alert: Alert) -> bool:
+    """Keep a concrete unsent event for a quiet hour, up to 24 hours old.
+
+    The feed window already stops at a day. Commentary, a dividend, and a blog
+    post do not stay in that backlog. A tier-1 or official report of a real
+    event does, so an hour with no new headline still has something to send.
+    """
+    if alert.category in _COMMENTARY_CATEGORIES:
+        return False
+    if candidate.kind in {"macro", "filing", "regulator"}:
+        return True
+    if alert.category in {"AI POLICY", "SUPPLY CHAIN"}:
+        return True
+    concrete = alert.category in _CONCRETE_EVENT_CATEGORIES
+    if candidate.verified and (concrete or alert.category in _VERIFIED_BACKLOG_CATEGORIES):
+        return True
+    return concrete and _publisher_tier(candidate.source) == 0
+
+
+def _hourly_delivery_key(alert: Alert, now: datetime) -> tuple:
+    """A headline from this hour comes before an older researched event."""
+    published = alert.published_at
+    fresh = 1
+    if published is not None and published.utcoffset() is not None:
+        age = now - published.astimezone(timezone.utc)
+        if timedelta(0) <= age <= timedelta(hours=1):
+            fresh = 0
+    elif published is None:
+        fresh = 0
+    return (fresh, *_alert_priority_key(alert))
 
 
 def _fuse_sibling_summaries(alerts: list[Alert]) -> list[Alert]:
@@ -1494,7 +1535,7 @@ def deliver(
 ) -> tuple[int, int]:
     if counts is None:
         counts = DeliveryCounts()
-    prioritized = sorted(alerts, key=_alert_priority_key)
+    prioritized = sorted(alerts, key=lambda alert: _hourly_delivery_key(alert, now))
     timeout = min(float(settings.http_timeout), 8.0)
     skip_host_check = getattr(_sources, "_is_article_summary_skipped_host", None)
     fetch_budget = [0]
@@ -1512,8 +1553,8 @@ def deliver(
         entity_counts: dict[str, int] = {}
         day_counts: dict[str, int] = {}
         news_count = 0
-        # A dry run has no production history, so it previews a quiet poll, not the whole day.
-        poll_allowance = _poll_news_allowance(0, None)
+        # A dry run has no production history, so it previews the one alert this hour would send.
+        poll_allowance = hourly_slot_allowance(0, None, now)
         for alert in prioritized:
             if not notifier.channels(alert):
                 counts.channel_filtered += 1
@@ -1532,6 +1573,9 @@ def deliver(
                 counts.duplicate += 1
                 continue
             limited = _daily_news_limit(alert) is not None
+            if limited and alert.category in _COMMENTARY_CATEGORIES:
+                counts.importance_filtered += 1
+                continue
             if limited and news_count >= poll_allowance:
                 counts.capped += 1
                 continue
@@ -1589,8 +1633,9 @@ def deliver(
 
         def allowance_for(channel: str) -> int:
             if channel not in poll_allowance:
-                sent, quiet_hours = state.news_usage(channel, now)
-                poll_allowance[channel] = _poll_news_allowance(sent, quiet_hours)
+                sent, _quiet_hours = state.news_usage(channel, now)
+                last_sent = state.news_last_claimed_at(channel, now)
+                poll_allowance[channel] = hourly_slot_allowance(sent, last_sent, now)
             return poll_allowance[channel]
 
         for alert in prioritized:
@@ -1621,6 +1666,9 @@ def deliver(
                 continue
             if entity_counts.get(alert.entity, 0) >= _entity_run_cap(alert.entity):
                 counts.capped += 1
+                continue
+            if _daily_news_limit(alert) is not None and alert.category in _COMMENTARY_CATEGORIES:
+                counts.importance_filtered += 1
                 continue
             daily_limit = _daily_news_limit(alert)
             if daily_limit is not None:
@@ -1723,7 +1771,7 @@ def _write_poll_summary(
         f"- Duplicate alerts: {counts.duplicate}\n"
         f"- Below destination threshold or channel disabled: {counts.channel_filtered}\n"
         f"- Deferred by per-run caps: {counts.capped}\n"
-        f"- Deferred by the 10-alert daily budget: {counts.daily_capped}\n"
+        f"- Deferred by the {DAILY_PHONE_BUDGET}-alert daily budget: {counts.daily_capped}\n"
         f"- Deferred by the per-name daily cap: {counts.entity_capped}\n"
         f"- Skipped because no direct source link resolved: {counts.unresolved_link}\n"
         f"- Deferred by destination limits: {counts.deferred}\n"

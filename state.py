@@ -1,5 +1,5 @@
 from collections.abc import Iterable
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import re
 from hashlib import sha256
 import json
@@ -220,6 +220,18 @@ class AlertState:
         claimed_at = int(latest) - NEWS_LIMIT_WINDOW_HOURS * 3600
         quiet_hours = max(0.0, now.timestamp() - claimed_at) / 3600
         return int(used), quiet_hours
+
+    def news_last_claimed_at(self, channel: str, now: datetime) -> datetime | None:
+        """UTC time of the newest ordinary alert still inside the rolling day."""
+        self._news_claims_table()
+        row = self.db.execute(
+            "SELECT MAX(expires_at) FROM news_claims WHERE channel = ? AND expires_at > ?",
+            (channel, int(now.timestamp())),
+        ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        claimed_at = int(row[0]) - NEWS_LIMIT_WINDOW_HOURS * 3600
+        return datetime.fromtimestamp(claimed_at, timezone.utc)
 
     def reserve_whatsapp_attempt(self, sender_id: str, now: float) -> str:
         attempt = uuid4().hex
