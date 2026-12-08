@@ -1845,7 +1845,10 @@ def sec_filing_narrative(plain: str) -> str:
         kept.append(sentence)
         if len(kept) == 2:
             break
-    return "\n".join(kept)
+    from filters import plain_event_text
+
+    plain = plain_event_text("", " ".join(kept))
+    return plain or "\n".join(kept)
 
 
 def fetch_sec_filing_brief(url: str, timeout: float = 8.0, user_agent: str = "") -> str:

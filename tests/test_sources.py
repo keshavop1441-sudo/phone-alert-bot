@@ -1881,14 +1881,16 @@ class SecFilingNarrativeTests(unittest.TestCase):
         plain = (
             "Table of Contents ITEM 8.01. OTHER EVENTS. 3 ITEM 9.01. FINANCIAL STATEMENTS AND EXHIBITS. 4 "
             "ITEM 8.01. OTHER EVENTS. On December 4, 2026, Amazon.com, Inc. (the “Company”) completed its "
-            "previously announced private offering of $13,000,000,000 aggregate principal amount of its "
+            "previously announced private unregistered offering of $13,000,000,000 aggregate principal amount of its "
             "0.75% convertible senior notes due 2030 (the “Notes”). The estimated net proceeds from the "
             "offering were approximately $12.960 billion. ITEM 9.01. FINANCIAL STATEMENTS AND EXHIBITS. "
             "The descriptions are qualified in their entirety by the exhibits."
         )
         brief = sec_filing_narrative(plain)
-        self.assertIn("completed its previously announced private offering of $13 billion", brief)
-        self.assertIn("$12.960 billion", brief)
+        self.assertIn("Amazon sold $13 billion of 0.75% convertible notes due 2030.", brief)
+        self.assertIn("It expects about $12.96 billion after fees.", brief)
+        self.assertNotIn("aggregate", brief.lower())
+        self.assertNotIn("unregistered", brief.lower())
         self.assertNotIn("Company", brief)
         self.assertNotIn("qualified in their entirety", brief)
 

@@ -23,7 +23,7 @@ from config import (
     SPEAKER_LABELS,
 )
 from state import AlertState, NtfyLimitError, TelegramLimitError, WhatsAppLimitError
-from filters import INLINE_URL
+from filters import INLINE_URL, plain_event_text
 
 if TYPE_CHECKING:
     from config import Settings
@@ -816,6 +816,30 @@ def _plain_english(text: str) -> str:
             body,
             count=1,
         )
+    for ticker, spoken in (
+        ("GOOGL", "Alphabet"),
+        ("GOOG", "Alphabet"),
+        ("NVDA", "Nvidia"),
+        ("AMZN", "Amazon"),
+        ("MSFT", "Microsoft"),
+        ("INTC", "Intel"),
+        ("SNDK", "SanDisk"),
+        ("AVGO", "Broadcom"),
+        ("BABA", "Alibaba"),
+        ("WDC", "Western Digital"),
+        ("META", "Meta"),
+        ("TSM", "TSMC"),
+        ("MU", "Micron"),
+    ):
+        body = re.sub(rf"(?<![A-Za-z]){ticker}(?![A-Za-z])", spoken, body)
+    body = re.sub(
+        r"\bco-packaged optics(?:\s*\(\s*CPO\s*\))?",
+        "optical links built into the chip package",
+        body,
+        flags=re.I,
+    )
+    body = re.sub(r"\bEMIB\b", "side-by-side chip links", body)
+    body = re.sub(r"\bFoveros\b", "stacked-chip packages", body)
 
     body = _capitalize_sentence_start(body)
     body = " ".join(body.split()).strip()
@@ -1502,9 +1526,41 @@ def _select_best_detail(
     return trimmed if len(trimmed) >= 25 else ""
 
 
+_CHEAP_PHONE_LINE = re.compile(
+    r"\bmajor corporate event\b|"
+    r"\baggregate principal amount\b|"
+    r"\bprivate unregistered\b|\bunregistered offering\b|"
+    r"\btone at the top\b|"
+    r"\bfaults its own bosses\b|"
+    r"\bmaterial weakness(?:es)?\b|"
+    r"^why\b|"
+    r"\bplays down\b|"
+    r"\bpackaging push\b|"
+    r"\baccelerat(?:e|es|ing) development\b|"
+    r"\bEMIB\b|\bFoveros\b|"
+    r"\breportedly\b.{0,80}\b(?:consider|considering)\b",
+    re.I,
+)
+
+
+def phone_line_is_cheap(text: str) -> bool:
+    """A phone line that still names a vibe, a lecture, or a filing cover is not ready to send."""
+    cleaned = " ".join((text or "").split())
+    if not cleaned:
+        return True
+    if re.search(r"\b(?:to|of|for|with|into|about|against|over)\s+\w+(?:\.\.\.|…)\s*$", cleaned):
+        return True
+    return _CHEAP_PHONE_LINE.search(cleaned) is not None
+
+
 def _synthesize_elaborate_heading(alert: Alert) -> str:
     """Build ONE single cohesive, elaborate, plain-English heading (<= 320 chars, zero newlines)."""
+    plain = plain_event_text(getattr(alert, "entity", ""), f"{alert.title} {getattr(alert, 'summary', '') or ''}")
+    if plain:
+        return _trim_at_boundary(plain, NTFY_BODY_MAX_CHARS)
     headline = _clean_ntfy_headline(alert.title) or f"{alert.entity} {alert.category} update"
+    if re.search(r"\bmajor corporate event\b", headline, re.I):
+        return ""
     if re.match(r"^(?:today\s+)?we\b", headline, re.I) and _social_alert_source(alert):
         speaker = "Google" if alert.entity == "Alphabet / Google" else (alert.entity or "").strip()
         if speaker:

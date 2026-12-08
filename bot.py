@@ -24,7 +24,7 @@ from config import (
     SPEAKER_LABELS,
     Settings,
 )
-from filters import INLINE_URL, ImportanceFilter, _clean_url, _digest, classify
+from filters import INLINE_URL, ImportanceFilter, _clean_url, _digest, classify, plain_event_text
 from models import Alert, Candidate, EarningsEvent
 from notifier import (
     DeliveryDeferred,
@@ -36,6 +36,7 @@ from notifier import (
     _ntfy_body,
     _ntfy_title,
     _plain_english,
+    phone_line_is_cheap,
     _rewrite_first_person_detail,
     _select_best_detail,
     _target_already_explained,
@@ -1411,7 +1412,18 @@ def _enrich_winner_alert(
             brief = ""
         if isinstance(brief, str) and brief.strip():
             sentences = _split_detail_sentences(brief)
-            if sentences and "major corporate event" in current.title.casefold():
+            plain = plain_event_text(current.entity, brief)
+            joined = " ".join(sentences).strip()
+            if plain and "major corporate event" in current.title.casefold() and len(plain) <= 320:
+                current = replace(current, title=plain, summary="")
+            elif (
+                joined
+                and "major corporate event" in current.title.casefold()
+                and len(joined) <= 320
+                and "aggregate principal" not in joined.casefold()
+            ):
+                current = replace(current, title=joined, summary="")
+            elif sentences and "major corporate event" in current.title.casefold():
                 current = replace(current, title=sentences[0], summary=" ".join(sentences[1:3]))
             else:
                 current = replace(current, summary=brief.strip())
@@ -1545,7 +1557,10 @@ def deliver(
             if not keep:
                 counts.importance_filtered += 1
                 continue
-            dry_body = _ntfy_body(alert).replace("\n", " — ")
+            dry_body = _ntfy_body(alert).replace("\n", " — ").strip()
+            if phone_line_is_cheap(dry_body):
+                counts.importance_filtered += 1
+                continue
             print(f"{_ntfy_title(alert)} | {dry_body}")
             local_keys.update(alert.keys)
             local_keys.update(alert.covered_releases)
@@ -1647,6 +1662,9 @@ def deliver(
             )
             keep, alert = _apply_importance_filter(importance, alert)
             if not keep:
+                counts.importance_filtered += 1
+                continue
+            if phone_line_is_cheap(_ntfy_body(alert)):
                 counts.importance_filtered += 1
                 continue
             alert_accepted = False

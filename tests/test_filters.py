@@ -1735,24 +1735,24 @@ class RuleTests(unittest.TestCase):
         expected_cases = [
             ("Item 2.02, Item 9.01", "EARNINGS", "Nvidia reported quarterly financial results in an SEC filing"),
             ("Item 5.02", "GOVERNANCE", "Nvidia disclosed a leadership or board change in an SEC filing"),
-            ("Item 1.01", "SEC 8-K", "Nvidia signed a major new business agreement (SEC filing)"),
-            ("Item 1.02", "SEC 8-K", "Nvidia ended a major business agreement (SEC filing)"),
+            ("Item 1.01", "SEC 8-K", "Nvidia signed a new business agreement (SEC filing)"),
+            ("Item 1.02", "SEC 8-K", "Nvidia ended a business agreement (SEC filing)"),
             ("Item 1.03", "SEC 8-K", "Nvidia filed a bankruptcy or receivership notice (SEC filing)"),
-            ("Item 1.05", "SEC 8-K", "Nvidia disclosed a major cybersecurity incident (SEC filing)"),
-            ("Item 2.01", "SEC 8-K", "Nvidia completed a major acquisition or asset sale (SEC filing)"),
-            ("Item 2.03", "SEC 8-K", "Nvidia took on a major new debt or financial obligation (SEC filing)"),
+            ("Item 1.05", "SEC 8-K", "Nvidia disclosed a cybersecurity incident (SEC filing)"),
+            ("Item 2.01", "SEC 8-K", "Nvidia completed an acquisition or asset sale (SEC filing)"),
+            ("Item 2.03", "SEC 8-K", "Nvidia took on new debt (SEC filing)"),
             ("Item 2.04", "SEC 8-K", "Nvidia triggered an early debt repayment event (SEC filing)"),
             ("Item 2.05", "SEC 8-K", "Nvidia reported restructuring or exit costs (SEC filing)"),
-            ("Item 2.06", "SEC 8-K", "Nvidia recorded a major asset write-down (SEC filing)"),
+            ("Item 2.06", "SEC 8-K", "Nvidia recorded an asset write-down (SEC filing)"),
             ("Item 3.01", "SEC 8-K", "Nvidia received a stock exchange listing or compliance notice (SEC filing)"),
             ("Item 4.01", "SEC 8-K", "Nvidia changed its external auditor (SEC filing)"),
             ("Item 4.02", "SEC 8-K", "Nvidia warned that past financial statements must be restated (SEC filing)"),
             ("Item 5.01", "SEC 8-K", "Nvidia reported a change in company control (SEC filing)"),
-            ("Item 1.01, Item 8.01", "SEC 8-K", "Nvidia signed a major new business agreement (SEC filing)"),
+            ("Item 1.01, Item 8.01", "SEC 8-K", "Nvidia signed a new business agreement (SEC filing)"),
             (
                 "Item 1.01, Item 2.03",
                 "SEC 8-K",
-                "Nvidia signed a major new business agreement and took on a major new debt or financial obligation (SEC filing)",
+                "Nvidia signed a new business agreement and took on new debt (SEC filing)",
             ),
             ("Item 8.01", "SEC 8-K", "Nvidia reported a major corporate event in an SEC filing"),
         ]
@@ -1769,6 +1769,40 @@ class RuleTests(unittest.TestCase):
                 self.assertEqual(alert.title, expected_title)
                 self.assertNotIn("Form 8-K", alert.title)
                 self.assertNotIn("furnishes", alert.title.lower())
+
+    def test_explainers_guesses_and_packaging_pushes_do_not_take_a_phone_slot(self):
+        self.assertIsNone(classify(candidate(
+            "Why China plays down immediate threat from AI’s ability to crack encryption",
+            summary=(
+                "Recent AI breakthroughs capable of exposing cracks in next-generation encryption "
+                "have reportedly prompted the US to consider research curbs."
+            ),
+            source="The Decoder",
+            entity="Anthropic",
+            verified=True,
+        )))
+        self.assertIsNone(classify(candidate(
+            "Concerns over artificial intelligence’s growing cryptographic capabilities intensified "
+            "last week after Anthropic disclosed that its unreleased models had discovered a "
+            "theoretical method to attack…",
+            source="Reuters",
+        )))
+        self.assertIsNone(classify(candidate(
+            "Intel Foundry expands EMIB, Foveros advanced packaging push",
+            summary="Accelerating development of glass substrates and co-packaged optics (CPO).",
+            source="Reuters",
+        )))
+        real = classify(candidate(
+            "Anthropic says Claude broke a widely used encryption method in a published paper",
+            source="Reuters",
+        ))
+        self.assertIsNotNone(real)
+        self.assertEqual((real.entity, real.category), ("Anthropic", "AI RESEARCH"))
+        shipped = classify(candidate(
+            "Lip-Bu Tan begins 18A mass production for foundry customers",
+            source="Reuters",
+        ))
+        self.assertEqual((shipped.entity, shipped.category), ("Intel", "PRODUCT / CHIP"))
 
     def test_semiconductor_memory_supply_chain_and_asian_ai_recall(self):
         chip_and_memory_cases = [

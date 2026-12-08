@@ -455,7 +455,11 @@ class NotifierTests(unittest.TestCase):
             ),
             summary="Unlike an annual report, a 10-Q isn’t audited.",
         )
-        self.assertEqual(_ntfy_body(filing), filing.title)
+        self.assertEqual(
+            _ntfy_body(filing),
+            "Nvidia told regulators the people in charge are at fault.",
+        )
+        self.assertNotIn("10-Q", _ntfy_body(filing))
         cutoff = replace(
             ALERT,
             entity="Nvidia",
@@ -1138,7 +1142,12 @@ class NotifierTests(unittest.TestCase):
                 "Instead, Nvidia CFO Colette Kress filed a notification of late filing requesting more time."
             ),
         ))
-        self.assertIn("tone at the top", body)
+        self.assertEqual(
+            body,
+            "Nvidia told regulators its quarterly report is late because the people at the top set a bad example.",
+        )
+        self.assertNotIn("tone at the top", body)
+        self.assertNotIn("faults its own bosses", body)
         self.assertNotIn("Instead, Nvidia CFO", body)
 
         metadata = _ntfy_body(replace(
@@ -1151,8 +1160,51 @@ class NotifierTests(unittest.TestCase):
                 "Item 8.01: Other Events Item 9.01: Financial Statements and Exhibits"
             ),
         ))
-        self.assertEqual(metadata, "Amazon reported a major corporate event in an SEC filing")
+        self.assertEqual(metadata, "")
         self.assertNotIn("AccNo", metadata)
+        self.assertNotIn("major corporate event", metadata)
+
+        offering = _ntfy_body(replace(
+            ALERT,
+            entity="Amazon",
+            category="SEC 8-K",
+            title="Amazon reported a major corporate event in an SEC filing",
+            summary=(
+                "On December 4, 2026, Amazon.com, Inc. completed its previously announced "
+                "private unregistered offering of $13 billion aggregate principal amount of its "
+                "0.75% convertible senior notes due 2030. The estimated net proceeds from the "
+                "offering were approximately $12.960 billion."
+            ),
+        ))
+        self.assertEqual(
+            offering,
+            "Amazon sold $13 billion of 0.75% convertible notes due 2030. "
+            "It expects about $12.96 billion after fees.",
+        )
+        self.assertNotIn("aggregate", offering.lower())
+        self.assertNotIn("unregistered", offering.lower())
+        self.assertNotIn("major corporate", offering.lower())
+
+        late_checks = _ntfy_body(replace(
+            ALERT,
+            entity="Nvidia",
+            category="REGULATORY",
+            title="Nvidia delays its quarterly earnings report after a material weakness in internal controls",
+            summary="",
+        ))
+        self.assertEqual(
+            late_checks,
+            "Nvidia said its quarterly report is late because its own checks on the books failed.",
+        )
+        self.assertNotIn("material weakness", late_checks.lower())
+        self.assertEqual(
+            _plain_english("NVDA board approves a $5 billion stock buyback"),
+            "Nvidia board approves a $5 billion stock buyback",
+        )
+        self.assertEqual(
+            _plain_english(_plain_english("NVDA board approves a $5 billion stock buyback")),
+            "Nvidia board approves a $5 billion stock buyback",
+        )
 
         shipments = _ntfy_body(replace(
             ALERT,

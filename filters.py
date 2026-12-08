@@ -91,6 +91,50 @@ NOISE = re.compile(
     r"what investors should (?:do|know)|here['’]?s what (?:investors|you need))\b",
     re.I,
 )
+_CHEAP_EXPLAINER = re.compile(
+    r"^why\b|"
+    r"^concerns?\s+(?:over|about|around)\b|"
+    r"\bplays?\s+down\b|"
+    r"\bwhat\s+(?:it|this|that)\s+means\b|"
+    r"\bhere(?:['’]s|\s+is)\s+why\b|"
+    r"\bthe\s+(?:real|bigger|untold)\s+story\b|"
+    r"\btakeaways?\b|"
+    r"\breportedly\b.{0,100}\b(?:consider(?:s|ing)?|weigh(?:s|ing)?|mull(?:s|ing)?|could|might|may)\b|"
+    r"\bprompted\b.{0,60}\bto\s+consider\b",
+    re.I,
+)
+_MARKETING_PUSH = re.compile(
+    r"\b(?:expands?|accelerat\w*|ramps?\s+up|doubles\s+down|leans?\s+into)\b.{0,80}"
+    r"\b(?:push|effort|initiative|drive)\b|"
+    r"\b(?:packaging|technology|foundry)\s+push\b|"
+    r"\baccelerat\w+\s+(?:the\s+)?development\b",
+    re.I,
+)
+_CONCRETE_PRODUCT_ANCHOR = re.compile(
+    r"\$\s?\d|\b\d+(?:\.\d+)?\s*%|\b(?:launch(?:es|ed)?|unveil(?:s|ed)?|ships?|shipping|"
+    r"tape-?out|mass\s+production|debut(?:s|ed)?|customers?|orders?|contracts?|"
+    r"priced?|delays?|delayed|shortage|sold\s+out)\b",
+    re.I,
+)
+_OFFERING_RE = re.compile(
+    r"(?P<company>[A-Z][A-Za-z0-9.&'’-]+(?:,\s+Inc\.?)?)\s+"
+    r"(?:completed|closed|priced)\s+its\s+"
+    r"(?:previously\s+announced\s+)?"
+    r"(?:(?:private|unregistered)\s+)*"
+    r"(?:offering|sale)\s+of\s+"
+    r"(?P<amount>\$\d+(?:\.\d+)?\s*(?:billion|million|trillion))"
+    r"(?:\s+aggregate\s+principal\s+amount)?"
+    r"\s+of\s+its\s+"
+    r"(?:(?P<coupon>\d+(?:\.\d+)?%)\s+)?"
+    r"(?:convertible\s+senior\s+notes|convertible\s+notes)"
+    r"(?:\s+due\s+(?P<due>\d{4}))?",
+    re.I,
+)
+_PROCEEDS_RE = re.compile(
+    r"\b(?:estimated\s+)?net\s+proceeds\b.{0,120}?\b(?:approximately|about)\s+"
+    r"(?P<amount>\$\d+(?:\.\d+)?\s*(?:billion|million|trillion))",
+    re.I,
+)
 NON_NEWS_TEASER = re.compile(
     r"\b(?:"
     r"preparing\s+(?:a|an|its|their)\s+(?:(?:joint|official|public|formal)\s+)?statement|"
@@ -1338,15 +1382,15 @@ MATERIAL_8K = {
     "5.05", "5.06", "5.08", "6.01", "6.02", "6.03", "6.04", "6.05", "8.01",
 }
 FILING_HEADLINES = {
-    "1.01": "signed a major new business agreement",
-    "1.02": "ended a major business agreement",
+    "1.01": "signed a new business agreement",
+    "1.02": "ended a business agreement",
     "1.03": "filed a bankruptcy or receivership notice",
-    "1.05": "disclosed a major cybersecurity incident",
-    "2.01": "completed a major acquisition or asset sale",
-    "2.03": "took on a major new debt or financial obligation",
+    "1.05": "disclosed a cybersecurity incident",
+    "2.01": "completed an acquisition or asset sale",
+    "2.03": "took on new debt",
     "2.04": "triggered an early debt repayment event",
     "2.05": "reported restructuring or exit costs",
-    "2.06": "recorded a major asset write-down",
+    "2.06": "recorded an asset write-down",
     "3.01": "received a stock exchange listing or compliance notice",
     "4.01": "changed its external auditor",
     "4.02": "warned that past financial statements must be restated",
@@ -1651,6 +1695,8 @@ def _leak_match(
     tracker: bool = False,
 ) -> tuple[str, str, str, str] | None:
     if not (verified or _is_trusted_news_publisher(source)):
+        return None
+    if _cheap_explainer(title):
         return None
     if title.rstrip(" \"'”’").endswith("?") or LEAK_BREACH_NOISE.search(title):
         return None
@@ -2101,6 +2147,99 @@ _COMMENTARY_FRAME = re.compile(
 )
 
 
+def _cheap_explainer(text: str) -> bool:
+    """A why-piece, vibe, or guess is not the one thing that happened."""
+    cleaned = " ".join((text or "").split()).strip()
+    if not cleaned:
+        return False
+    head = re.split(r"(?<=[.!?])\s+", cleaned, maxsplit=1)[0]
+    return bool(_CHEAP_EXPLAINER.search(head))
+
+
+def _is_marketing_push(title: str) -> bool:
+    """A packaging 'push' with no ship date, customer, price, or volume is not an event."""
+    if not _MARKETING_PUSH.search(title or ""):
+        return False
+    return _CONCRETE_PRODUCT_ANCHOR.search(title or "") is None
+
+
+def _spoken_entity(entity: str) -> str:
+    name = (entity or "").strip()
+    if name == "Alphabet / Google":
+        return "Google"
+    return name
+
+
+def _short_company(name: str) -> str:
+    cleaned = re.sub(r",\s*Inc\.?$", "", (name or "").strip(), flags=re.I)
+    return re.sub(r"\.com$", "", cleaned, flags=re.I)
+
+
+def _trim_money(amount: str) -> str:
+    match = re.match(r"\$(\d+(?:\.\d+)?)\s*(billion|million|trillion)", (amount or "").strip(), re.I)
+    if not match:
+        return (amount or "").strip()
+    number = match.group(1)
+    if "." in number:
+        number = number.rstrip("0").rstrip(".")
+    return f"${number} {match.group(2).lower()}"
+
+
+def _plain_offering(text: str, entity: str = "") -> str:
+    match = _OFFERING_RE.search(text or "")
+    if not match:
+        return ""
+    company = _short_company(match.group("company")) or _spoken_entity(entity)
+    if not company:
+        return ""
+    amount = _trim_money(match.group("amount"))
+    coupon = match.group("coupon")
+    notes = f"{coupon} convertible notes" if coupon else "convertible notes"
+    line = f"{company} sold {amount} of {notes}"
+    if match.group("due"):
+        line += f" due {match.group('due')}"
+    lines = [f"{line}."]
+    proceeds = _PROCEEDS_RE.search(text or "")
+    if proceeds:
+        lines.append(f"It expects about {_trim_money(proceeds.group('amount'))} after fees.")
+    return " ".join(lines)
+
+
+def plain_event_text(entity: str, text: str) -> str:
+    """Rewrite a filing fact into one everyday sentence. Empty when the text is not that fact."""
+    cleaned = " ".join((text or "").split())
+    if not cleaned:
+        return ""
+    offering = _plain_offering(cleaned, entity)
+    if offering:
+        return offering
+    name = _spoken_entity(entity)
+    if not name:
+        return ""
+    late = re.search(
+        r"\bquarterly report is late\b|"
+        r"\b(?:delays?|delayed|late)\b.{0,50}\b(?:quarterly|earnings|10-q|10-k)\b|"
+        r"\b(?:quarterly|earnings|10-q|10-k)\b.{0,50}\b(?:report|filing|results)\b.{0,40}\blate\b",
+        cleaned,
+        re.I,
+    )
+    tone = re.search(r"\btone at the top\b", cleaned, re.I)
+    weakness = re.search(r"\bmaterial weakness", cleaned, re.I)
+    bosses = re.search(
+        r"\bfaults its own bosses\b|\bfault(?:s|ed)?\s+(?:its|their)\s+(?:own\s+)?(?:bosses|executives|leadership)\b",
+        cleaned,
+        re.I,
+    )
+    told = "told regulators" if re.search(r"\b(?:sec|regulators?|filing)\b", cleaned, re.I) else "said"
+    if tone and (late or bosses):
+        return f"{name} {told} its quarterly report is late because the people at the top set a bad example."
+    if late and weakness:
+        return f"{name} {told} its quarterly report is late because its own checks on the books failed."
+    if bosses and re.search(r"\b(?:sec|filing|regulators?)\b", cleaned, re.I):
+        return f"{name} told regulators the people in charge are at fault."
+    return ""
+
+
 def _news_match(
     title: str,
     hinted_entity: str,
@@ -2110,7 +2249,7 @@ def _news_match(
     allowed_entities: set[str] | frozenset[str] | tuple[str, ...] | None = None,
     summary: str = "",
 ) -> tuple[str, str, str, str] | None:
-    if title.rstrip(" \"'”’").endswith("?") or _is_non_news_teaser(title):
+    if title.rstrip(" \"'”’").endswith("?") or _is_non_news_teaser(title) or _cheap_explainer(title):
         return None
     if re.search(r"\b(?:the\s+)?morning risk report\b|\bmyth\b|\bwhat (?:the|this|that)\b.{0,40}\bgets wrong\b", title, re.I):
         # A newsletter, myth, or "what X gets wrong" explainer is not a new event.
@@ -2230,7 +2369,8 @@ def _news_match(
             return entity, "DEAL / M&A", "HIGH", _deal_identity(title, entity)
 
         if (
-            not _vague_unnamed_benefit(title)
+            not _is_marketing_push(title)
+            and not _vague_unnamed_benefit(title)
             and not AI_DERIVATIVE.search(title)
             and not NON_FINANCIAL_GUIDANCE.search(title)
             and (PRODUCT_CHIP_VERB.search(title) or EXTERNAL_CHIP_SALES.search(title))
@@ -2291,6 +2431,8 @@ def _news_ai_research_match(
     allowed_entities: set[str] | frozenset[str] | tuple[str, ...] | None = None,
 ) -> tuple[str, str, str, str] | None:
     if not (verified or _is_trusted_news_publisher(source)):
+        return None
+    if _cheap_explainer(title):
         return None
     if title.rstrip(" \"'”’").endswith("?") or AI_RESEARCH_NOISE.search(title) or NON_ISSUER_ACTION.search(title):
         return None
@@ -2618,7 +2760,8 @@ def _classification_with_title(
                         )
                     if summary_match is not None:
                         # An urgent push must actually state the development that qualified in the lead.
-                        return summary_match, sentence if summary_match[1] in {"REGULATORY", "CONTROVERSY"} else ""
+                        use_sentence = summary_match[1] in {"REGULATORY", "CONTROVERSY"} or _cheap_explainer(title)
+                        return summary_match, sentence if use_sentence else ""
             return None, ""
         case "filing":
             return _filing_match(candidate, title, hinted_entity), ""
@@ -2654,6 +2797,8 @@ def _classification_with_title(
             else:
                 entity = hinted_entity or _infer_entity_from_text(story, "", allowed_entities=allowed_entities)
             if not entity:
+                return None, ""
+            if _cheap_explainer(title) or _is_marketing_push(title):
                 return None, ""
             if entity == "Donald Trump":
                 if account in {"", "realdonaldtrump"} and MARKET_POST.search(story):
