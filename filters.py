@@ -76,7 +76,7 @@ NOISE = re.compile(
     r"preview|rumou?r|reportedly|could|what (?:to (?:expect|watch)|you need to know)|"
     r"why (?:is|are|you|investors|shares?|stock)|\d+\s+reasons)\b|"
     r"\b(?:should you (?:buy|sell)|what to expect|earnings preview|ahead of (?:its |the )?earnings|"
-    r"rumou?red|speculates?|price target|live updates|stock recap|analysts? (?:expect|predict)|"
+    r"rumou?red|speculates?|price target|live updates|stock recap|analysts? (?:expect|predict|say|said|warn|think|believe)|"
     r"for (?:former|ex-) employees|dividend stocks? to buy|"
     r"\d+\s+reasons\s+(?:to|why)|top\s+\d+\s+(?:ai\s+)?stocks?|best\s+(?:ai\s+)?stocks?\s+to\s+buy|"
     r"stocks?\s+to\s+(?:buy|watch|avoid)|price prediction|stock forecast|"
@@ -98,6 +98,8 @@ _CHEAP_EXPLAINER = re.compile(
     r"\bwhat\s+(?:it|this|that)\s+means\b|"
     r"\bhere(?:['’]s|\s+is)\s+why\b|"
     r"\bthe\s+(?:real|bigger|untold)\s+story\b|"
+    r"\bthe bigger picture\b|"
+    r"\bround-?up\b|"
     r"\btakeaways?\b|"
     r"\breportedly\b.{0,100}\b(?:consider(?:s|ing)?|weigh(?:s|ing)?|mull(?:s|ing)?|could|might|may)\b|"
     r"\bprompted\b.{0,60}\bto\s+consider\b",
@@ -769,7 +771,8 @@ MAJOR_NEWS = re.compile(
     r"(?:counter)?sues?\b.{0,55}\b(?:over|for)\b.{0,45}\b(?:trade[- ]secrets?|patent|copyright|antitrust|poaching|coercion|monopoly|infringement)\b|"
     r"(?:new\s+)?countersuits?\b.{0,45}\b(?:accuses?|alleges?|claims?|over|against|for|seeks?|targets?)\b|"
     r"accuses?\b.{0,45}\bunlawfully\b|"
-    r"files? (?:a |new )?(?:patent |copyright |trade[- ]secrets? )?(?:counter)?(?:law)?suits? against|ordered to pay|"
+    r"files? (?:a |new )?(?:patent |copyright |trade[- ]secrets? )?(?:counter)?(?:law)?suits? against|"
+    r"orders?\s+(?:[\w.&'’$-]+\s+){0,6}to\s+pay|ordered to pay|"
     r"jury (?:orders?|awards?|finds?)|patent verdict|"
     rf"settles?\b.{{0,25}}\b(?:lawsuit|class action)\s+for\s+{_CURRENCY}\s*\d+|"
     r"pays?\b.{0,25}\bto\s+settle\b.{0,35}\blawsuits?)\b",
@@ -1824,10 +1827,19 @@ def _slugify_deal_target(phrase: str) -> str:
         if re.fullmatch(r"\d+(?:[bm]|bn|mn|tn)", slug):
             continue
         tokens.append(slug)
+    while len(tokens) > 1 and tokens[-1] in _GENERIC_ORG_TAILS:
+        tokens.pop()
     if not tokens:
         return ""
     result = "-".join(tokens[:3])
     return result if len(result) >= 2 else ""
+
+
+_GENERIC_ORG_TAILS = frozenset({
+    "solutions", "solution", "technologies", "technology", "systems", "system",
+    "holdings", "enterprises", "international", "group", "company", "inc", "corp",
+    "plc", "ltd", "llc",
+})
 
 
 def _deal_identity(title: str, entity: str) -> str:
@@ -1863,6 +1875,204 @@ def _deal_identity(title: str, entity: str) -> str:
     return "deal"
 
 
+_FOLLOW_ON_SPAN = re.compile(
+    r"\b(?:follows?|following|comes after|in the wake of|echoes|mirrors)\b"
+    r"(?:(?!\.).){0,80}"
+    r"\b(?:similar|earlier|previous|another|prior|separate)\b"
+    r"(?:(?!\.).){0,80}"
+    r"\b(?:suit|lawsuit|filing|case|complaint|action)\b"
+    r"(?:(?!\.).)*",
+    re.I,
+)
+_LEGAL_OTHER = re.compile(
+    r"\b(?:against|sues?|sued|suing|countersues?|accuses?)\s+(?:the\s+)?"
+    r"(?P<who>[A-Z][\w&.'’-]+(?:\s+[A-Z][\w&.'’-]+){0,2})",
+)
+_LEGAL_STEPS = (
+    ("pay-order", r"\borders?\b.{0,40}\bto\s+pay\b"),
+    ("verdict", r"\b(?:jury|verdict)\b"),
+    ("settlement", r"\b(?:settles?|settlement)\b"),
+    ("injunction", r"\binjunction\b"),
+    ("dismissed", r"\b(?:dismiss(?:ed|es)|refuses?\s+to\s+dismiss)\b"),
+    ("appeal", r"\bappeals?\b"),
+)
+_RELEASE_MONTHS = frozenset({
+    "january", "february", "march", "april", "may", "june", "july", "august",
+    "september", "october", "november", "december", "jan", "feb", "mar", "apr",
+    "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+})
+_TOOL_MENTION = re.compile(
+    r"\b(?:uses?|using|powered by|built (?:on|with)|based on|via)\s*$",
+    re.I,
+)
+
+
+def _strip_comparison_asides(text: str) -> str:
+    """Drop a clause that only says this story follows an earlier case."""
+    cleaned = _FOLLOW_ON_SPAN.sub(" ", text or "")
+    return " ".join(cleaned.split()).strip(" ,;:-")
+
+
+def _party_slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (name or "").casefold())
+
+
+def _normalize_party(who: str) -> str:
+    for entity, pattern in ENTITY_PATTERNS.items():
+        if pattern.search(who):
+            return _party_slug(entity)
+    for pattern, owner in PRODUCT_ENTITY_PATTERNS:
+        if pattern.search(who):
+            return _party_slug(owner)
+    return _slugify_deal_target(who)
+
+
+def _legal_anchor(text: str) -> str:
+    """One dispute, even when the headline is rewritten. A new party is a new dispute."""
+    main = _strip_comparison_asides(text)
+    found = _LEGAL_OTHER.search(main)
+    if found:
+        primary = _normalize_party(found.group("who"))
+        if primary:
+            return f"lawsuit:{primary}"
+    owners = []
+    for entity, pattern in ENTITY_PATTERNS.items():
+        if pattern.search(main):
+            owners.append(_party_slug(entity))
+    for pattern, owner in PRODUCT_ENTITY_PATTERNS:
+        if pattern.search(main):
+            slug = _party_slug(owner)
+            if slug not in owners:
+                owners.append(slug)
+    if owners:
+        return "lawsuit:" + owners[0]
+    return "lawsuit"
+
+
+def _entity_acts_in(text: str, entity: str) -> bool:
+    """The company did the thing, or its product did. A comparison mention does not count."""
+    main = _strip_comparison_asides(text or "")
+    pattern = ENTITY_PATTERNS.get(entity)
+    if pattern is not None:
+        matches = list(pattern.finditer(main))
+        for match in matches:
+            window = main[max(0, match.start() - 24):match.start()]
+            if not _TOOL_MENTION.search(window):
+                return True
+    for product, owner in PRODUCT_ENTITY_PATTERNS:
+        if owner == entity and product.search(main):
+            return True
+    return False
+
+
+def _title_subject_conflict(title: str, entity: str) -> bool:
+    """The headline already has an actor, and it is not this company."""
+    if not entity or _entity_acts_in(title, entity):
+        return False
+    main = _strip_comparison_asides(title)
+    return bool(re.search(
+        r"\b(?:sues?|sued|suing|countersues?|acquires?|acquired|buys?|bought|"
+        r"raises?|raised|launches?|launched|unveils?|files?|filed)\b",
+        main,
+        re.I,
+    ))
+
+
+def _pointless_follow_on(title: str) -> bool:
+    """A line whose only news is that a case follows an earlier case."""
+    if not _FOLLOW_ON_SPAN.search(title or ""):
+        return False
+    main = _strip_comparison_asides(title)
+    return not re.search(
+        r"\b(?:sues?|sued|suing|files?|filed|countersues?|acquires?|acquired|"
+        r"launches?|launched|unveils?|orders?|ruled|dismissed|settles?|pays?|lays?\s+off)\b|"
+        r"\$\s?\d",
+        main,
+        re.I,
+    )
+
+
+def alert_actor_is_wrong(alert: Alert) -> bool:
+    """The label names a company that did not do the thing in the headline.
+
+    A post can omit the company name when the account is the actor. It is wrong when
+    a different company, or the headline's own subject, did the thing.
+    """
+    if alert.category in {
+        "EARNINGS REMINDER", "TEST", "FED RATE", "US INFLATION", "AI POLICY", "MEMORY PRICE",
+        "TRUMP NEWS", "TRUMP POST", "JIM CRAMER", "MICHAEL BURRY", "MARKET CALL",
+    }:
+        return False
+    if alert.entity not in ENTITY_PATTERNS:
+        return False
+    title = alert.title or ""
+    if _entity_acts_in(title, alert.entity):
+        return False
+    for other in ENTITY_PATTERNS:
+        if other != alert.entity and _entity_acts_in(title, other):
+            return True
+    return _title_subject_conflict(title, alert.entity)
+
+
+def _compact_product(value: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "", (value or "").casefold())
+    for prefix in ("gemini", "google", "openai", "claude", "anthropic", "meta"):
+        if slug.startswith(prefix) and len(slug) - len(prefix) >= 4:
+            return slug[len(prefix):]
+    return slug
+
+
+def _release_slug(text: str) -> str:
+    """A product name that survives a rewritten headline, when no model id was found."""
+    slugs = []
+    for match in re.finditer(r"\(([a-z0-9]+(?:-[a-z0-9]+){1,8})\)", text or "", re.I):
+        slug = _compact_product(match.group(1))
+        if len(slug) >= 5:
+            slugs.append(slug)
+    for match in re.finditer(
+        r"\b([A-Z][A-Za-z0-9]+(?:[ \-][A-Z][A-Za-z0-9]+){1,3})\s+(\d+(?:\.\d+)*)\b",
+        text or "",
+    ):
+        if match.group(1).split()[0].casefold() in _RELEASE_MONTHS:
+            continue
+        slug = _compact_product(match.group(1) + match.group(2))
+        if len(slug) >= 5:
+            slugs.append(slug)
+    if not slugs:
+        return ""
+    return max(slugs, key=len)
+
+
+def _money_fact(text: str) -> str:
+    match = re.search(
+        r"\$\s*(\d+(?:\.\d+)?)\s*(billion|million|trillion|bn|mn)\b|\$\s*(\d+(?:\.\d+)?)([bm])\b",
+        text or "",
+        re.I,
+    )
+    if not match:
+        return ""
+    number = match.group(1) or match.group(3)
+    if "." in number:
+        number = number.rstrip("0").rstrip(".")
+    scale = (match.group(2) or match.group(4) or "").casefold()
+    scale = {"bn": "billion", "b": "billion", "mn": "million", "m": "million"}.get(scale, scale)
+    return f"money:{number}-{scale}" if scale else f"money:{number}"
+
+
+def _fact_keys(category: str, family: str, text: str) -> tuple[str, ...]:
+    """A later headline can send when it adds a number or a court step the first alert lacked."""
+    if category not in {"DEAL / M&A", "MAJOR NEWS", "FUNDING"} or not family:
+        return ()
+    found = []
+    if money := _money_fact(text):
+        found.append(money)
+    if category == "MAJOR NEWS" and family.startswith("lawsuit"):
+        for name, pattern in _LEGAL_STEPS:
+            if re.search(pattern, text, re.I):
+                found.append(f"step:{name}")
+    return tuple(f"fact:{_digest(family + '|' + item)}" for item in dict.fromkeys(found))
+
+
 def _major_news_identity(text: str) -> str:
     if re.search(r"\b(?:outage|(?:service|cloud|network) disruption|breach|cyberattack|ransomware)\b", text, re.I):
         return "outage"
@@ -1873,8 +2083,13 @@ def _major_news_identity(text: str) -> str:
         text, re.I,
     ):
         return "layoffs"
-    if re.search(r"\b(?:lawsuit|lawsuits|countersuits?|(?:counter)?sued|(?:counter)?sues?|unlawfully|jury|verdict|ordered\s+to\s+pay|settle|settles?)\b", text, re.I):
-        return "lawsuit"
+    if re.search(
+        r"\b(?:lawsuit|lawsuits|countersuits?|(?:counter)?sued|(?:counter)?sues?|unlawfully|"
+        r"jury|verdict|ordered\s+to\s+pay|orders?\s+(?:[\w.&'’$-]+\s+){0,6}to\s+pay|"
+        r"settle|settles?)\b",
+        text, re.I,
+    ):
+        return _legal_anchor(text)
     return "major-news"
 
 
@@ -2251,6 +2466,10 @@ def _news_match(
 ) -> tuple[str, str, str, str] | None:
     if title.rstrip(" \"'”’").endswith("?") or _is_non_news_teaser(title) or _cheap_explainer(title):
         return None
+    if _pointless_follow_on(title):
+        return None
+    if hinted_entity and _title_subject_conflict(title, hinted_entity):
+        return None
     if re.search(r"\b(?:the\s+)?morning risk report\b|\bmyth\b|\bwhat (?:the|this|that)\b.{0,40}\bgets wrong\b", title, re.I):
         # A newsletter, myth, or "what X gets wrong" explainer is not a new event.
         return None
@@ -2503,7 +2722,7 @@ def _ai_match(entity: str, story: str, *, verified: bool = False) -> tuple[str, 
         return entity, "AI ACCESS", "HIGH", _access_identity(entity, story, access)
     if AI_API_PRICE.search(story):
         return entity, "AI PRICING", "HIGH", "ai-pricing"
-    named_model = _model_identity(story)
+    named_model = _model_identity(story) or _release_slug(story)
     if _named_model_retirement(entity, story, named_model):
         return entity, "AI RELEASE", "HIGH", f"model:{named_model}"
     if (
@@ -2520,12 +2739,14 @@ def _ai_match(entity: str, story: str, *, verified: bool = False) -> tuple[str, 
         if entity in AI_ENTITIES and not (
             FUNDING.search(story) or DEAL_MA.search(story) or MAJOR_NEWS_CAPEX.search(story) or MAJOR_NEWS.search(story)
         ):
+            release_slug = _release_slug(story)
+            family = f"model:{release_slug}" if release_slug else ""
             if TRACKED_AI_PRODUCT.search(story) or AI_OPEN_SOURCE.search(story):
-                return entity, "AI RELEASE", "HIGH", ""
+                return entity, "AI RELEASE", "HIGH", family
             if (entity in PURE_AI_LABS or CHINESE_AI_BRAND.search(story)) and AI_LAB_FEATURE_TERMS.search(story):
-                return entity, "AI RELEASE", "HIGH", ""
+                return entity, "AI RELEASE", "HIGH", family
             if verified and (SOCIAL_AI_PRODUCT.search(story) or entity in PURE_AI_LABS):
-                return entity, "AI RELEASE", "HIGH", ""
+                return entity, "AI RELEASE", "HIGH", family
     return None
 
 
@@ -3361,6 +3582,7 @@ def classify(
     if family:
         prefix = "story:project" if family.startswith("project:") else "event"
         keys.append(f"{prefix}:{_digest(f'{entity}|{family}')}")
+        keys.extend(_fact_keys(category, family, f"{display_title} {_clean(candidate.summary)}"))
     if not covered_releases and not family.startswith(("preview:", "retirement:")) and (
         coverage := _coverage_key(candidate, title, entity, category, urgency, family)
     ):

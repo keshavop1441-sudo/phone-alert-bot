@@ -1433,6 +1433,37 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(event_keys(cs_reuters), event_keys(cs_ft))
         self.assertEqual(event_keys(cs_reuters), event_keys(cs_tc))
 
+        nano_ga = classify(candidate(
+            "Gemini Nano Banana 3 (gemini-nano-banana-3) generally available (GA)",
+            source="Gemini API Changelog",
+            entity="Alphabet / Google",
+            verified=True,
+            external_id="gemini-changelog:2026-12-09:nano",
+            url="https://ai.google.dev/gemini-api/docs/changelog#nano",
+        ))
+        nano_intro = classify(candidate(
+            "Google introduced Nano Banana 3 and a fresh new image experience in Gemini",
+            url="https://www.reuters.com/technology/nano-banana",
+        ))
+        self.assertIsNotNone(nano_ga)
+        self.assertIsNotNone(nano_intro)
+        self.assertEqual(nano_ga.entity, "Alphabet / Google")
+        self.assertEqual(event_keys(nano_ga), event_keys(nano_intro))
+        self.assertIsNone(classify(candidate(
+            "New York Times sues SpaceX over alleged Grok copyright breaches",
+            summary=(
+                "Lawsuit targeting Elon Musk's company follows similar filing "
+                "brought by publisher against OpenAI and Microsoft."
+            ),
+            source="New York Times",
+            url="https://www.nytimes.com/grok-suit",
+        )))
+        self.assertIsNone(classify(candidate(
+            "Grubhub co-founder’s AI-native food-ordering startup Bites raises $6M",
+            summary="The startup uses OpenAI models to take orders.",
+            url="https://www.reuters.com/technology/bites",
+        )))
+
         # 2. AI RESEARCH in _news_match() + cross-outlet dedup + anti-noise
         dca_hn = classify(candidate(
             "Google's DeepCrossAttention achieves comparable model quality up to 3x faster",

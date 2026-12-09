@@ -248,6 +248,8 @@ _DETAIL_COPYPASTE_REJECT_RE = re.compile(
     r"^\s*according\s+to\s+|"
     r"\((?:globe newswire|business wire|pr newswire)\)|"
     r"^\s*(?:this|that|it)\s+(?:is\s+despite|was\s+despite|comes|follows|marks)\b|"
+    r"\bfollows?\s+(?:a\s+)?similar\s+(?:filing|lawsuit|suit|case|complaint)\b|"
+    r"\bsimilar\s+filing\s+brought\b|"
     r"\braises\s+broader\s+questions\b|"
     r"\bshows\s+europe['’]?s\s+dependence\b|"
     r"\bunderscores\s+(?:broader|growing)\s+(?:concerns|dependence)\b|"

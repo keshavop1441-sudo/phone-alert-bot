@@ -21,6 +21,24 @@ SIMILAR_JACCARD_THRESHOLD = 0.45
 SIMILAR_OVERLAP_THRESHOLD = 0.65
 
 
+_STICKY_KEY_PREFIXES = ("url:", "id:", "title:", "story:", "recap:", "reminder:")
+
+
+def keys_are_repeat(keys: tuple[str, ...], known) -> bool:
+    """True when every identity on the alert was already sent and no new fact was added.
+
+    A new dollar amount or court step is a fact key. That key can pass even when the
+    underlying dispute was already sent. The same article, title, or story still blocks.
+    """
+    if not keys:
+        return False
+    facts = tuple(key for key in keys if key.startswith("fact:"))
+    if facts and any(not known((fact,)) for fact in facts):
+        sticky = tuple(key for key in keys if key.startswith(_STICKY_KEY_PREFIXES))
+        return bool(sticky) and known(sticky)
+    return known(tuple(keys))
+
+
 def tokens_similar(left: frozenset[str] | set[str], right: frozenset[str] | set[str]) -> bool:
     smaller = min(len(left), len(right))
     if smaller < SIMILAR_MIN_SHARED:
@@ -144,7 +162,9 @@ class AlertState:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             self.db.execute("DELETE FROM deliveries WHERE expires_at <= ?", (int(now.timestamp()),))
-            if self.seen(channel, keys + superseded_by, now):
+            if keys_are_repeat(keys, lambda subset: bool(subset) and self.seen(channel, subset, now)):
+                return None
+            if superseded_by and self.seen(channel, superseded_by, now):
                 return None
             if covered_releases:
                 statuses = self._release_claim_statuses(channel, covered_releases, now)

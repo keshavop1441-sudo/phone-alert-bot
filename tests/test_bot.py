@@ -494,7 +494,10 @@ class BotTests(unittest.TestCase):
         )
 
     def test_missed_hour_sends_one_on_the_next_poll(self):
-        first = replace(ALERT, entity="Intel", category="MAJOR NEWS", keys=("url:intel",))
+        first = replace(
+            ALERT, entity="Intel", category="MAJOR NEWS",
+            title="Intel opens a new chip plant in Ohio", keys=("url:intel",),
+        )
         later = [
             replace(
                 ALERT, entity=f"Company {index}", category="DEAL / M&A",
@@ -542,6 +545,117 @@ class BotTests(unittest.TestCase):
             (1, 0),
         )
         self.assertEqual(self.notifier.send.call_args.args[1], real)
+
+    def test_repeat_headline_does_not_take_the_next_hour_and_a_new_fact_does(self):
+        filing = classify(Candidate(
+            "New York Times files copyright lawsuit against OpenAI",
+            "https://www.reuters.com/technology/nyt-openai",
+            "Reuters", "news", published_at=NOW,
+        ))
+        rewrite = classify(Candidate(
+            "NYT sues OpenAI and Microsoft over ChatGPT copyright",
+            "https://www.bloomberg.com/news/nyt-openai-chatgpt",
+            "Bloomberg", "news", published_at=NOW,
+        ))
+        order = classify(Candidate(
+            "Judge orders OpenAI to pay $300 million in New York Times copyright case",
+            "https://www.reuters.com/technology/nyt-openai-order",
+            "Reuters", "news", published_at=NOW,
+        ))
+        self.assertIsNotNone(filing)
+        self.assertIsNotNone(rewrite)
+        self.assertIsNotNone(order)
+        self.assertEqual(filing.entity, "OpenAI")
+        self.assertEqual(
+            {key for key in filing.keys if key.startswith("event:")},
+            {key for key in rewrite.keys if key.startswith("event:")},
+        )
+        self.assertTrue(any(key.startswith("fact:") for key in order.keys))
+        self.notifier.channels.return_value = ("ntfy",)
+        self.assertEqual(deliver([filing], self.settings, self.notifier, NOW, False), (1, 0))
+        counts = DeliveryCounts()
+        self.assertEqual(
+            deliver([rewrite], self.settings, self.notifier, NOW + timedelta(hours=1), False, counts=counts),
+            (0, 0),
+        )
+        self.assertGreaterEqual(counts.duplicate, 1)
+        self.notifier.send.reset_mock()
+        self.assertEqual(
+            deliver([order], self.settings, self.notifier, NOW + timedelta(hours=2), False),
+            (1, 0),
+        )
+        self.assertEqual(self.notifier.send.call_args.args[1].entity, "OpenAI")
+        self.assertIn("300", self.notifier.send.call_args.args[1].title)
+
+    def test_pointless_follow_on_does_not_fill_the_hour(self):
+        follow = Candidate(
+            "New York Times sues SpaceX over alleged Grok copyright breaches",
+            "https://www.nytimes.com/2026/12/08/technology/grok-suit",
+            "New York Times",
+            "news",
+            published_at=NOW,
+            summary=(
+                "Lawsuit targeting Elon Musk's company follows similar filing "
+                "brought by publisher against OpenAI and Microsoft."
+            ),
+        )
+        self.assertEqual(_candidate_alerts([follow], self.settings, NOW), [])
+        mistagged = replace(
+            ALERT,
+            entity="OpenAI",
+            category="MAJOR NEWS",
+            title="New York Times sues SpaceX over alleged Grok copyright breaches",
+            summary=follow.summary,
+            keys=("url:grok-follow", "event:grok-follow"),
+        )
+        real = replace(
+            ALERT,
+            entity="Samsung",
+            category="DEAL / M&A",
+            title="Samsung to buy Modexus for $14.5 billion",
+            keys=("url:modexus-real", "event:modexus-real"),
+        )
+        self.notifier.channels.return_value = ("ntfy",)
+        empty = DeliveryCounts()
+        self.assertEqual(
+            deliver([mistagged], self.settings, self.notifier, NOW, False, counts=empty),
+            (0, 0),
+        )
+        self.assertGreaterEqual(empty.importance_filtered, 1)
+        self.notifier.send.assert_not_called()
+        self.assertEqual(
+            deliver([mistagged, real], self.settings, self.notifier, NOW + timedelta(hours=1), False),
+            (1, 0),
+        )
+        self.assertEqual(self.notifier.send.call_args.args[1], real)
+
+    def test_same_deal_collapses_across_wording_and_a_price_still_sends(self):
+        bare = classify(Candidate(
+            "Samsung to Buy Modexus Solutions",
+            "https://www.reuters.com/technology/samsung-modexus",
+            "Reuters", "news", published_at=NOW,
+        ))
+        priced = classify(Candidate(
+            "Samsung to Buy Modexus for $14.5 Billion in Data Center Push",
+            "https://www.bloomberg.com/news/samsung-modexus-price",
+            "Bloomberg", "news", published_at=NOW,
+        ))
+        self.assertIsNotNone(bare)
+        self.assertIsNotNone(priced)
+        self.assertEqual(
+            {key for key in bare.keys if key.startswith("event:")},
+            {key for key in priced.keys if key.startswith("event:")},
+        )
+        self.assertFalse(any(key.startswith("fact:") for key in bare.keys))
+        self.assertTrue(any(key.startswith("fact:") for key in priced.keys))
+        self.notifier.channels.return_value = ("ntfy",)
+        self.assertEqual(deliver([bare], self.settings, self.notifier, NOW, False), (1, 0))
+        self.notifier.send.reset_mock()
+        self.assertEqual(
+            deliver([priced], self.settings, self.notifier, NOW + timedelta(hours=1), False),
+            (1, 0),
+        )
+        self.assertIn("14.5", self.notifier.send.call_args.args[1].title)
 
     def test_quiet_hour_uses_an_unsent_concrete_event_from_the_last_day(self):
         fresh = replace(

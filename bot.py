@@ -24,7 +24,16 @@ from config import (
     SPEAKER_LABELS,
     Settings,
 )
-from filters import INLINE_URL, ImportanceFilter, _clean_url, _digest, classify, plain_event_text
+from filters import (
+    INLINE_URL,
+    ImportanceFilter,
+    _clean_url,
+    _digest,
+    alert_actor_is_wrong,
+    _pointless_follow_on,
+    classify,
+    plain_event_text,
+)
 from models import Alert, Candidate, EarningsEvent
 from notifier import (
     DeliveryDeferred,
@@ -43,7 +52,7 @@ from notifier import (
 )
 import sources as _sources
 from sources import get_sources
-from state import AlertState, SIMILAR_MIN_SHARED, tokens_similar
+from state import AlertState, SIMILAR_MIN_SHARED, keys_are_repeat, tokens_similar
 
 
 LOG = logging.getLogger("phone-alerts")
@@ -454,6 +463,46 @@ def _story_tokens(entity: str, title: str) -> frozenset[str]:
         if len(normalized) >= 2 and normalized not in excluded:
             tokens.add(normalized)
     return frozenset(tokens)
+
+
+def _known_in(seen: set[str]):
+    def known(subset: tuple[str, ...]) -> bool:
+        return bool(subset) and not seen.isdisjoint(subset)
+    return known
+
+
+def _local_repeat(alert: Alert, seen: set[str]) -> bool:
+    known = _known_in(seen)
+    if alert.superseded_by and known(alert.superseded_by):
+        return True
+    if alert.covered_releases and seen.issuperset(alert.covered_releases):
+        return True
+    return keys_are_repeat(alert.keys, known)
+
+
+def _unseen_fact(alert: Alert, known) -> bool:
+    facts = tuple(key for key in alert.keys if key.startswith("fact:"))
+    return bool(facts) and any(not known((fact,)) for fact in facts)
+
+
+def _stored_repeat(state: AlertState, channel: str, alert: Alert, now: datetime) -> bool:
+    def known(subset: tuple[str, ...]) -> bool:
+        return bool(subset) and state.seen_report(channel, subset, now)
+
+    if alert.superseded_by and state.seen(channel, alert.superseded_by, now):
+        return True
+    if state.all_seen(channel, alert.covered_releases, now):
+        return True
+    return keys_are_repeat(alert.keys, known)
+
+
+def _phone_alert_is_pointless(alert: Alert, line: str) -> bool:
+    """A mis-tagged company, a follow-on, or a cheap line does not get the hour."""
+    return (
+        alert_actor_is_wrong(alert)
+        or _pointless_follow_on(alert.title)
+        or phone_line_is_cheap(line)
+    )
 
 
 def _uses_story_dedup(alert: Alert) -> bool:
@@ -1559,9 +1608,7 @@ def deliver(
             if not notifier.channels(alert):
                 counts.channel_filtered += 1
                 continue
-            if not local_keys.isdisjoint(alert.keys + alert.superseded_by) or (
-                alert.covered_releases and local_keys.issuperset(alert.covered_releases)
-            ):
+            if _local_repeat(alert, local_keys):
                 counts.duplicate += 1
                 continue
             if entity_counts.get(alert.entity, 0) >= _entity_run_cap(alert.entity):
@@ -1569,7 +1616,11 @@ def deliver(
                 continue
             tokens = _story_tokens(alert.entity, alert.title) if _uses_story_dedup(alert) else frozenset()
             scope = _story_scope(alert)
-            if tokens and any(tokens_similar(tokens, prior) for prior in local_stories.get(scope, ())):
+            if (
+                tokens
+                and not _unseen_fact(alert, _known_in(local_keys))
+                and any(tokens_similar(tokens, prior) for prior in local_stories.get(scope, ()))
+            ):
                 counts.duplicate += 1
                 continue
             limited = _daily_news_limit(alert) is not None
@@ -1586,7 +1637,7 @@ def deliver(
             if alert is None:
                 counts.unresolved_link += 1
                 continue
-            if not local_keys.isdisjoint(alert.keys):
+            if _local_repeat(alert, local_keys):
                 counts.duplicate += 1
                 continue
             alert = _enrich_winner_alert(
@@ -1602,7 +1653,7 @@ def deliver(
                 counts.importance_filtered += 1
                 continue
             dry_body = _ntfy_body(alert).replace("\n", " — ").strip()
-            if phone_line_is_cheap(dry_body):
+            if _phone_alert_is_pointless(alert, dry_body):
                 counts.importance_filtered += 1
                 continue
             print(f"{_ntfy_title(alert)} | {dry_body}")
@@ -1651,11 +1702,13 @@ def deliver(
             scope = _story_scope(alert)
             channels = tuple(
                 channel for channel in available
-                if not state.seen_report(channel, alert.keys, now)
-                and not (alert.superseded_by and state.seen(channel, alert.superseded_by, now))
-                and not state.all_seen(channel, alert.covered_releases, now)
+                if not _stored_repeat(state, channel, alert, now)
                 and not (
-                    tokens and (
+                    tokens
+                    and not _unseen_fact(
+                        alert, lambda subset, channel=channel: bool(subset) and state.seen_report(channel, subset, now),
+                    )
+                    and (
                         any(tokens_similar(tokens, prior) for prior in sent_stories.get((channel, scope), ()))
                         or state.seen_similar(channel, scope, tokens, now)
                     )
@@ -1696,7 +1749,9 @@ def deliver(
                 counts.unresolved_link += 1
                 continue
             if linked_alert is not alert:
-                channels = tuple(channel for channel in channels if not state.seen_report(channel, linked_alert.keys, now))
+                channels = tuple(
+                    channel for channel in channels if not _stored_repeat(state, channel, linked_alert, now)
+                )
                 if not channels:
                     counts.duplicate += 1
                     continue
@@ -1712,7 +1767,7 @@ def deliver(
             if not keep:
                 counts.importance_filtered += 1
                 continue
-            if phone_line_is_cheap(_ntfy_body(alert)):
+            if _phone_alert_is_pointless(alert, _ntfy_body(alert)):
                 counts.importance_filtered += 1
                 continue
             alert_accepted = False
