@@ -918,7 +918,7 @@ def review(
     result.model = model
     if isinstance(reply.get("picks"), list):
         result.raw = reply["picks"]
-    if "lite" in model or "mini" in model:
+    if re.search(r"(?:^|[-/])(?:lite|mini|nano)(?:$|[-/])", model):
         # A smaller fallback model is looser with the rubric, so it must score one point higher.
         config = replace(config, min_score=min(10, config.min_score + 1))
     result.picks = choose(reply, items, sent, config, room)

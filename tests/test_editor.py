@@ -305,6 +305,12 @@ class RunEditorTests(unittest.TestCase):
         _code, sent, _ = self.run_with([item], reply, model="gemini-flash-lite-latest")
         self.assertEqual(sent, [])
 
+    def test_full_gemini_model_keeps_the_normal_bar(self):
+        item = news("Meta loses EU court fight over Facebook and Instagram ad data")
+        reply = {"picks": [{"id": "N1", "score": 8, "headline": "Meta loses EU court fight over ad data"}]}
+        _code, sent, _ = self.run_with([item], reply, model="gemini-3.6-flash")
+        self.assertEqual(len(sent), 1)
+
     def test_without_a_key_the_built_in_scorer_sends_only_big_news(self):
         os.environ.pop("LLM_API_KEY")
         big = news("Samsung to Buy Modexus for $14.5 Billion in AI Infrastructure Push", source="Wall Street Journal")
