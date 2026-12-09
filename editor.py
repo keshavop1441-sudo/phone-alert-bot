@@ -3,13 +3,13 @@
 Each poll hands the editor every fresh headline. The editor
 
 1. drops headlines it has already judged or sent (it remembers real headlines for 14 days),
-2. asks a language model on GitHub Models (free with the workflow's own token) to score
-   what is left against a strict "important, concrete, tech or finance" bar, and to say
-   whether a story is the same event as something already sent,
+2. asks a language model (by default the Gemini API free tier, through its OpenAI-compatible
+   endpoint) to score what is left against a strict "important, concrete, tech or finance"
+   bar, and to say whether a story is the same event as something already sent,
 3. sends only high scorers, with no daily quota to fill, and records them.
 
-If the model cannot be reached, a conservative rule fallback sends only critical rule
-matches, so an outage never turns into a flood of weak alerts.
+Without an API key, or when the model is down, a strict built-in scorer takes over, so an
+outage never turns into a flood of weak alerts.
 """
 
 from __future__ import annotations
@@ -32,14 +32,9 @@ from models import Alert, Candidate
 
 LOG = logging.getLogger("phone-alert-bot.editor")
 
-MODELS_URL = "https://models.github.ai/inference/chat/completions"
-CATALOG_URL = "https://models.github.ai/catalog/models"
-DEFAULT_MODELS = (
-    "openai/gpt-4.1",
-    "openai/gpt-4o",
-    "openai/gpt-4.1-mini",
-    "openai/gpt-4o-mini",
-)
+DEFAULT_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+# Stable Gemini aliases; when the provider lists its models, newer Flash models are tried first.
+DEFAULT_MODELS = ("gemini-flash-latest", "gemini-flash-lite-latest")
 SENT_MEMORY_DAYS = 14
 SCREENED_MEMORY_DAYS = 4
 PROMPT_SENT_HOURS = 72
@@ -63,7 +58,9 @@ WORD = re.compile(r"[a-z0-9$%.]+")
 class EditorConfig:
     enabled: bool = True
     token: str = field(default="", repr=False)
+    api_url: str = DEFAULT_API_URL
     models: tuple[str, ...] = DEFAULT_MODELS
+    auto_models: bool = True
     min_score: int = 8
     max_per_run: int = 3
     max_per_day: int = 12
@@ -81,11 +78,17 @@ class EditorConfig:
                 return default
             return min(max(value, low), high)
 
-        models = tuple(m.strip() for m in os.getenv("EDITOR_MODELS", "").split(",") if m.strip())
+        raw_models = os.getenv("EDITOR_MODELS", "") or os.getenv("LLM_MODEL", "")
+        models = tuple(m.strip() for m in raw_models.split(",") if m.strip())
+        api_url = (os.getenv("LLM_API_URL") or "").strip() or DEFAULT_API_URL
+        if not api_url.startswith("https://"):
+            api_url = DEFAULT_API_URL
         return cls(
             enabled=os.getenv("EDITOR_ENABLED", "true").strip().lower() not in {"0", "false", "no", "off"},
-            token=(os.getenv("MODELS_TOKEN") or os.getenv("GITHUB_TOKEN") or "").strip(),
+            token=(os.getenv("LLM_API_KEY") or "").strip(),
+            api_url=api_url,
             models=models or DEFAULT_MODELS,
+            auto_models=not models,
             min_score=number("EDITOR_MIN_SCORE", 8, 5, 10),
             max_per_run=number("EDITOR_MAX_PER_RUN", 3, 1, 10),
             max_per_day=number("EDITOR_MAX_PER_DAY", 12, 1, 50),
@@ -316,8 +319,13 @@ def fresh_candidates(
     window_hours: float,
     *,
     already_sent: Callable[[Candidate], bool] | None = None,
+    collapsed: list[Candidate] | None = None,
 ) -> list[Candidate]:
-    """New headlines inside the window, minus ones judged or sent before, one per near-identical title."""
+    """New headlines inside the window, minus ones judged or sent before, one per near-identical title.
+
+    Near-identical titles dropped in favour of a newer one are added to ``collapsed`` so the
+    caller can mark them as judged too.
+    """
     since = now - timedelta(hours=window_hours)
     sent = memory.recent(now, PROMPT_SENT_HOURS)
     picked: list[tuple[Candidate, frozenset[str]]] = []
@@ -336,6 +344,8 @@ def fresh_candidates(
             # Same wording as a sent story; a real follow-up will carry new words.
             continue
         if any(similar(tokens, other) for _, other in picked):
+            if collapsed is not None:
+                collapsed.append(candidate)
             continue
         picked.append((candidate, tokens))
         if len(picked) >= MAX_PROMPT_ITEMS:
@@ -344,7 +354,7 @@ def fresh_candidates(
 
 
 # ---------------------------------------------------------------------------
-# GitHub Models
+# Language model (any OpenAI-compatible chat endpoint)
 
 
 class ModelUnavailable(RuntimeError):
@@ -420,42 +430,61 @@ def build_user_prompt(items: list[Candidate], sent: list[SentStory], now: dateti
     return "\n".join(lines)
 
 
-def _available_models(token: str, timeout: float) -> set[str] | None:
+def _listed_models(config: EditorConfig) -> list[str]:
+    """Newest Flash-class text models the provider lists, best first (empty when unknown)."""
+    base = config.api_url.rsplit("/chat/completions", 1)[0]
     try:
-        response = requests.get(
-            CATALOG_URL, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"}, timeout=timeout
-        )
+        response = requests.get(base + "/models", headers={"Authorization": f"Bearer {config.token}"}, timeout=15)
         if response.status_code != 200:
-            return None
-        return {str(m.get("id")) for m in response.json() if isinstance(m, dict)}
-    except (requests.RequestException, ValueError):
-        return None
+            return []
+        data = response.json()
+        listed = data.get("data") if isinstance(data, dict) else data
+        ids = [str(m.get("id", "")) for m in listed or [] if isinstance(m, dict)]
+    except (requests.RequestException, ValueError, AttributeError):
+        return []
+    ranked = []
+    for model_id in ids:
+        name = model_id.split("/", 1)[1] if model_id.startswith("models/") else model_id
+        match = re.fullmatch(r"gemini-(\d+(?:\.\d+)?)-flash(-lite)?", name)
+        if match:
+            ranked.append((match.group(2) is None, float(match.group(1)), name))
+    ranked.sort(reverse=True)
+    return [name for *_rest, name in ranked[:3]]
+
+
+def _post_chat(config: EditorConfig, body: dict) -> requests.Response:
+    return requests.post(
+        config.api_url,
+        headers={"Authorization": f"Bearer {config.token}", "Content-Type": "application/json"},
+        json=body,
+        timeout=config.timeout,
+    )
 
 
 def ask_model(config: EditorConfig, system: str, user: str) -> tuple[str, dict]:
     if not config.token:
-        raise ModelUnavailable("no GitHub Models token")
-    available = _available_models(config.token, 15)
-    models = [m for m in config.models if available is None or m in available] or list(config.models)
+        raise ModelUnavailable("no LLM_API_KEY")
+    models = list(config.models)
+    if config.auto_models:
+        models = list(dict.fromkeys(_listed_models(config) + models))
+    gemini = "generativelanguage.googleapis.com" in config.api_url
     last_error = "no model tried"
     for model in models:
+        body = {
+            "model": model,
+            "temperature": 0.1,
+            "max_tokens": 4000,
+            "response_format": {"type": "json_object"},
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        }
+        if gemini:
+            body["reasoning_effort"] = "low"
         try:
-            response = requests.post(
-                MODELS_URL,
-                headers={
-                    "Authorization": f"Bearer {config.token}",
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                },
-                json={
-                    "model": model,
-                    "temperature": 0.1,
-                    "max_tokens": 1800,
-                    "response_format": {"type": "json_object"},
-                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                },
-                timeout=config.timeout,
-            )
+            response = _post_chat(config, body)
+            if response.status_code == 400 and "reasoning_effort" in body:
+                # Some models reject the thinking setting; ask once more without it.
+                body = {key: value for key, value in body.items() if key != "reasoning_effort"}
+                response = _post_chat(config, body)
         except requests.RequestException as error:
             last_error = f"{model}: {type(error).__name__}"
             LOG.warning("Editor model %s unreachable (%s).", model, type(error).__name__)
@@ -575,14 +604,153 @@ def to_alert(pick: Pick, url: str) -> Alert:
     )
 
 
+# ---------------------------------------------------------------------------
+# Built-in scorer (no API key, or the model is down)
+
+_RX = lambda pattern: re.compile(pattern, re.I)  # noqa: E731
+RULE_ENTITIES = {
+    "Nvidia": r"nvidia|\bnvda\b|jensen huang", "AMD": r"\bamd\b|advanced micro", "Intel": r"\bintel\b",
+    "TSMC": r"\btsmc\b|taiwan semiconductor", "Broadcom": r"broadcom", "Micron": r"\bmicron\b",
+    "SK Hynix": r"hynix", "Samsung": r"samsung", "SanDisk": r"sandisk", "Western Digital": r"western digital",
+    "ASML": r"\basml\b", "Qualcomm": r"qualcomm", "Arm": r"\barm holdings\b", "Microsoft": r"microsoft|\bazure\b",
+    "Google": r"google|alphabet|gemini|deepmind|waymo", "Amazon": r"amazon|\baws\b", "Meta": r"\bmeta\b|facebook|instagram|whatsapp",
+    "Apple": r"\bapple\b|iphone", "Alibaba": r"alibaba|\bqwen\b", "Tesla": r"tesla|elon musk", "OpenAI": r"openai|chatgpt|sam altman",
+    "Anthropic": r"anthropic|\bclaude\b", "xAI": r"\bxai\b|\bgrok\b", "DeepSeek": r"deepseek", "Moonshot AI": r"moonshot|\bkimi\b",
+    "Zhipu AI": r"zhipu|\bglm-", "ByteDance": r"bytedance|tiktok", "Thinking Machines Lab": r"thinking machines",
+    "Oracle": r"\boracle\b", "Fed": r"\bfed\b|federal reserve|fomc|powell", "US Inflation": r"\bu\.?s\.? (?:cpi|inflation|pce)|consumer price",
+    "Jobs": r"payrolls|jobs report|unemployment rate", "RBI": r"\brbi\b|reserve bank of india", "ECB": r"\becb\b|european central bank",
+}
+RULE_ENTITIES = {name: _RX(pattern) for name, pattern in RULE_ENTITIES.items()}
+RULE_TOPIC = _RX(r"\bai\b|artificial intelligence|chip|semiconductor|\bhbm\b|\bdram\b|\bnand\b|memory price|data cent(?:er|re)|"
+                 r"export (?:control|curb|ban|restriction)|antitrust|cyber|breach|ransomware|zero-day|\bipo\b|merger|acquisition|"
+                 r"interest rate|rate (?:hike|cut)|\bcpi\b|inflation|treasury|bitcoin|stock market|s&p 500|nasdaq|sensex|nifty")
+RULE_EVENT = _RX(r"\b(?:acquires?|acquired|to (?:buy|acquire)|buys|agrees? to (?:buy|acquire|merge|sell)|takeover|merger deal|"
+                 r"launch(?:es|ed)?|unveil(?:s|ed)?|releases?d?|introduc(?:es|ed)|debuts?|rolls out|"
+                 r"rais(?:es|ed) \$|funding round|valued at|files? for (?:an? )?ipo|prices? ipo|"
+                 r"sues?|sued|lawsuit|fined?|fines|penalty|bans?|banned|approv(?:es|ed)|clears?|cleared|blocks?|blocked|"
+                 r"indict(?:s|ed|ment)?|charged|convicted|rul(?:es|ed|ing)|verdict|loses? (?:\w+ ){0,3}(?:case|fight|appeal|bid)|wins? (?:\w+ ){0,3}(?:case|appeal)|"
+                 r"lay(?:s|ing)? off|layoffs?|job cuts|cut(?:s|ting)? (?:\w+ ){0,3}(?:jobs|workforce)|"
+                 r"(?:reports?|posts?|beats?|miss(?:es)?|tops?) (?:\w+ ){0,3}(?:revenue|profit|earnings|estimates|loss)|"
+                 r"(?:raises?|cuts?|lowers?|lifts?) (?:\w+ ){0,2}(?:guidance|forecast|outlook)|"
+                 r"(?:hikes?|cuts?|raises?|holds?|keeps?|leaves?) (?:\w+ ){0,2}rates?|"
+                 r"(?:cpi|inflation|prices?|payrolls) (?:rose|rises|fell|falls|jumps?|slows?|accelerates?|eases?)|"
+                 r"outage|breach(?:ed)?|hacked|recalls?|export (?:curbs?|controls?|restrictions?)|tariffs? on|sanctions?)\b")
+RULE_WEAK = _RX(r"\bahead of\b|\bawait|\blooms?\b|\beyes\b|what to (?:expect|know|watch)|preview|\bcould\b|\bmay\b|\bmight\b|"
+                r"\bshould\b|\bwould\b|\?|podcast|\bvideo\b|\bwatch\b|interview|opinion|analysis|explainer|how to|\bwhy\b|"
+                r"price target|upgrade|downgrade|(?:stocks?|shares|futures|indexes|indices|markets?) (?:\w+ ){0,2}(?:rise|rises|fall|falls|dip|dips|gain|gains|slip|slips|edge|edges|climb|climbs|slide|slides|rally|tumble)|"
+                r"little changed|\blive\b|q&a|submit your questions|top .* searches|rumou?r|\bleak|forecast 👀|"
+                r"\bsays\b|\bsaid\b|\btold\b|\bset to\b|\bplans? to\b|\bconsider|\bweighs?\b|\bin talks\b|\breportedly\b")
+RULE_INTERVIEW = re.compile(r"^(?:\[[^\]]+\]\s*)?[^:]{2,45}:\s")
+RULE_JUNK = _RX(r"deals? and freebies|app deals|price drop|lowest price|discount|\bon sale\b|\bkb\d{6,}|cumulative update|"
+                r"\bdrivers?\b|interesting fact|\bguide\b|takeaways|key facts|newsletter|risk report|stock market news|"
+                r"live updates|\bseries\b|\bpodcast|\bquiz|\bhoroscope|\brecipe|\bdeal of the day")
+RULE_SMALL_MONEY = re.compile(r"\$\s?(\d+(?:\.\d+)?)\s?(?:million|mn|m)\b", re.I)
+RULE_MONEY = re.compile(r"\$\s?(\d+(?:\.\d+)?)\s?(billion|bn|b\b|trillion|tn)", re.I)
+TIER1 = _RX(r"reuters|bloomberg|wall street journal|\bwsj\b|financial times|\bcnbc\b|associated press|\bap news|"
+            r"the information|nikkei|techcrunch|the verge|axios|federal reserve|bureau of labor|\bbea\b|\bsec\b|newsroom|"
+            r"official|blog|press release|investor relations|openai|anthropic|google|nvidia|microsoft")
+LOW_TIER = _RX(r"富途|futu|marketscreener|inshorts|yugatech|dataconomy|arise|benzinga|investing\.com|seeking alpha|"
+               r"motley fool|zacks|tipranks|gurufocus|stocktwits|msn|yahoo|ndtv|times now|news18|x: |reddit|medium|substack")
+
+
+def rule_score(item: Candidate) -> tuple[int, str]:
+    """A strict, explainable importance score for one headline, with the entity it is about."""
+    title = clean_title(item.title)
+    text = f"{title} {(item.summary or '')[:200]}"
+    if RULE_JUNK.search(title):
+        return 1, ""
+    entity = next((name for name, pattern in RULE_ENTITIES.items() if pattern.search(title)), "")
+    score = 4
+    if entity:
+        score += 2
+    else:
+        entity = next((name for name, pattern in RULE_ENTITIES.items() if pattern.search(text)), "")
+        if entity or RULE_TOPIC.search(text):
+            score += 1
+        else:
+            return 2, ""
+    if RULE_EVENT.search(title):
+        score += 2
+    money = max((float(n) * (1000 if unit.lower().startswith("t") else 1) for n, unit in RULE_MONEY.findall(text)),
+                default=0)
+    if money >= 10:
+        score += 2
+    elif money >= 1:
+        score += 1
+    elif RULE_SMALL_MONEY.search(title):
+        score -= 2  # a small funding round or deal
+    if TIER1.search(item.source):
+        score += 1
+    if LOW_TIER.search(item.source) or item.kind == "social":
+        score -= 2
+    if RULE_WEAK.search(title):
+        score -= 3
+    elif RULE_INTERVIEW.match(title):
+        score -= 2
+    if not RULE_ENTITIES.get(entity, re.compile("^$")).search(title) and money < 10:
+        score = min(score, 7)  # not clearly about a followed company or the Fed
+    return max(1, min(score, 10)), entity or "Markets"
+
+
+def rule_category(text: str) -> str:
+    checks = (
+        ("Macro", r"\bfed\b|federal reserve|fomc|\bcpi\b|inflation|payrolls|\brbi\b|\becb\b|rate (?:hike|cut)|rates"),
+        ("Regulation", r"court|ruling|lawsuit|sue|fine|ban|antitrust|indict|charged|regulator|export"),
+        ("Deal", r"acquir|to buy|buys|merger|takeover|deal"),
+        ("Funding", r"rais(?:es|ed) \$|funding|valued at|\bipo\b"),
+        ("Earnings", r"revenue|profit|earnings|guidance|quarter"),
+        ("Security", r"breach|hack|ransomware|zero-day|vulnerabilit|outage"),
+        ("Memory", r"\bdram\b|\bnand\b|\bhbm\b|memory"),
+        ("Chips", r"chip|semiconductor|gpu"),
+        ("AI", r"\bai\b|model|chatbot|gemini|claude|chatgpt|grok"),
+    )
+    return next((name for name, pattern in checks if re.search(pattern, text, re.I)), "Big Tech")
+
+
+RULE_MIN_SCORE = 9
+
+
+def rule_picks(
+    items: list[Candidate], sent: list[SentStory], config: EditorConfig, room: int, now: datetime,
+) -> list[Pick]:
+    min_score = max(config.min_score, RULE_MIN_SCORE)
+    recent_entities = {story.entity for story in sent if now - story.sent_at < timedelta(hours=20)}
+    picks = []
+    for item in items:
+        score, entity = rule_score(item)
+        if score < min_score:
+            continue
+        title = _short(clean_title(item.title), 110)
+        tokens = title_tokens(title)
+        if any(similar(tokens, story.tokens) for story in sent):
+            continue
+        if any(similar(tokens, title_tokens(p.headline)) for p in picks):
+            continue
+        # Without a model to tell events apart, allow one alert per company or topic a day.
+        if entity in recent_entities or any(p.entity == entity for p in picks):
+            continue
+        picks.append(Pick(item, score, entity, rule_category(title), title, "", False))
+    picks.sort(key=lambda p: p.score, reverse=True)
+    return picks[: max(0, min(2, config.max_per_run, room))]
+
+
 @dataclass
 class EditorResult:
     model: str = ""
     considered: int = 0
     picks: list[Pick] = field(default_factory=list)
-    fallback: bool = False
+    fallback: bool = False  # the model was configured but failed; items stay open for the next run
     note: str = ""
     raw: list = field(default_factory=list)
+    judged: list = field(default_factory=list)  # every headline this run settled, to skip next time
+
+    @property
+    def judge(self) -> str:
+        if self.model:
+            return self.model
+        if self.fallback:
+            return f"built-in scorer (model unavailable: {self.note})"
+        return "built-in scorer" if self.considered else "not needed"
 
 
 def review(
@@ -602,18 +770,24 @@ def review(
             window = min(max(window, gap + 1), config.max_window_hours)
         except ValueError:
             pass
-    items = fresh_candidates(news, memory, now, window, already_sent=already_sent)
-    result = EditorResult(considered=len(items))
+    collapsed: list[Candidate] = []
+    items = fresh_candidates(news, memory, now, window, already_sent=already_sent, collapsed=collapsed)
+    result = EditorResult(considered=len(items), judged=items + collapsed)
     if not items:
         result.note = "no fresh headlines"
         return result, items
     sent = memory.recent(now, PROMPT_SENT_HOURS)
     room = max(0, config.max_per_day - memory.sent_count(now))
+    if not config.token:
+        result.picks = rule_picks(items, sent, config, room, now)
+        return result, items
     try:
         model, reply = ask_model(config, SYSTEM_PROMPT, build_user_prompt(items, sent, now))
     except ModelUnavailable as error:
+        # Only clear-cut big news goes out while the model is down.
         result.fallback = True
         result.note = str(error)
+        result.picks = rule_picks(items, sent, config, room, now)
         return result, items
     result.model = model
     if isinstance(reply.get("picks"), list):

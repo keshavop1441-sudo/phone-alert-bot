@@ -131,28 +131,69 @@ class ChooseTests(MemoryCase):
         self.assertEqual(choose(reply, items, [], self.config, room_today=12), [])
 
 
+class RuleScoreTests(unittest.TestCase):
+    def score(self, title, source="Reuters"):
+        return editor.rule_score(news(title, source=source))[0]
+
+    def test_concrete_big_news_clears_the_bar(self):
+        self.assertGreaterEqual(self.score("Meta Loses EU Court Fight Over Facebook, Instagram Ad Data", "Bloomberg"), 9)
+        self.assertGreaterEqual(self.score("Fed raises interest rates by a quarter point to 4.75%"), 9)
+
+    def test_previews_commentary_and_junk_do_not(self):
+        for title in (
+            "US tech stocks under pressure ahead of Fed decision",
+            "KKR's Wood: We're Looking for Lots of Public-to-Privates",
+            "Today's Android app deals and freebies: GTA Vice City and more",
+            "Grubhub co-founder's AI-native food-ordering startup Bites raises $6M",
+            "Volkswagen Offers Cash Bonuses to Tempt Workers to Quit",
+        ):
+            self.assertLess(self.score(title, "TechCrunch"), 9, title)
+
+
 class ModelTests(unittest.TestCase):
     def test_falls_through_models_until_one_answers(self):
         config = EditorConfig(token="t", models=("a/big", "a/small"))
         bad = Mock(status_code=429)
         good = Mock(status_code=200)
         good.json.return_value = {"choices": [{"message": {"content": '```json\n{"picks": []}\n```'}}]}
-        with patch.object(editor, "_available_models", return_value=None), \
+        with patch.object(editor, "_listed_models", return_value=[]), \
                 patch.object(editor.requests, "post", side_effect=[bad, good]) as post:
             model, reply = editor.ask_model(config, "s", "u")
         self.assertEqual((model, reply), ("a/small", {"picks": []}))
         self.assertEqual(post.call_count, 2)
 
+    def test_retries_without_thinking_setting_when_rejected(self):
+        config = EditorConfig(token="t", models=("gemini-flash-latest",), auto_models=False)
+        rejected = Mock(status_code=400)
+        good = Mock(status_code=200)
+        good.json.return_value = {"choices": [{"message": {"content": '{"picks": []}'}}]}
+        with patch.object(editor.requests, "post", side_effect=[rejected, good]) as post:
+            editor.ask_model(config, "s", "u")
+        self.assertIn("reasoning_effort", post.call_args_list[0].kwargs["json"])
+        self.assertNotIn("reasoning_effort", post.call_args_list[1].kwargs["json"])
+
     def test_no_token_is_unavailable(self):
         with self.assertRaises(editor.ModelUnavailable):
             editor.ask_model(EditorConfig(token=""), "s", "u")
 
-    def test_config_reads_workflow_token(self):
-        with patch.dict(os.environ, {"GITHUB_TOKEN": "abc", "EDITOR_MIN_SCORE": "99"}, clear=False):
-            os.environ.pop("MODELS_TOKEN", None)
+    def test_config_defaults_to_gemini_with_the_existing_secret(self):
+        with patch.dict(os.environ, {"LLM_API_KEY": "abc", "EDITOR_MIN_SCORE": "99", "LLM_API_URL": "",
+                                     "LLM_MODEL": "", "EDITOR_MODELS": ""}):
             config = EditorConfig.from_env()
         self.assertEqual(config.token, "abc")
         self.assertEqual(config.min_score, 10)
+        self.assertIn("generativelanguage.googleapis.com", config.api_url)
+        self.assertTrue(config.auto_models)
+
+    def test_newest_flash_model_is_tried_first(self):
+        listing = Mock(status_code=200)
+        listing.json.return_value = {"data": [
+            {"id": "models/gemini-2.5-flash"}, {"id": "models/gemini-3.6-flash"}, {"id": "models/gemini-3.6-flash-lite"},
+            {"id": "models/gemini-3.6-flash-image"}, {"id": "models/gemini-3.1-pro"},
+        ]}
+        with patch.object(editor.requests, "get", return_value=listing):
+            self.assertEqual(editor._listed_models(EditorConfig(token="t")),
+                             ["gemini-3.6-flash", "gemini-2.5-flash", "gemini-3.6-flash-lite"])
 
 
 class RunEditorTests(unittest.TestCase):
@@ -165,7 +206,7 @@ class RunEditorTests(unittest.TestCase):
         self.settings.notification_channels = ("ntfy",)
         self.settings.enabled_entities = ("Nvidia",)
         self.settings.ntfy_url = ""
-        self.env = patch.dict(os.environ, {"MODELS_TOKEN": "t", "EDITOR_ENABLED": "true"})
+        self.env = patch.dict(os.environ, {"LLM_API_KEY": "t", "EDITOR_ENABLED": "true"})
         self.env.start()
 
     def tearDown(self):
@@ -194,6 +235,15 @@ class RunEditorTests(unittest.TestCase):
         code, sent, ask = self.run_with([item, rewrite], reply, NOW + timedelta(hours=1))
         self.assertEqual(sent, [])
         ask.assert_not_called()
+
+    def test_without_a_key_the_built_in_scorer_sends_only_big_news(self):
+        os.environ.pop("LLM_API_KEY")
+        big = news("Samsung to Buy Modexus for $14.5 Billion in AI Infrastructure Push", source="Wall Street Journal")
+        weak = news("Nasdaq futures fall as investors await Nvidia's delayed quarterly report", source="Financial Times")
+        code, sent, ask = self.run_with([big, weak], {})
+        ask.assert_not_called()
+        self.assertEqual([a.entity for a in sent], ["Samsung"])
+        self.assertEqual(sent[0].category, "DEAL")
 
     def test_model_outage_uses_strict_fallback_and_keeps_items_for_later(self):
         item = news("Some ordinary company news about a product refresh")

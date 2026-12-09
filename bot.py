@@ -1921,22 +1921,10 @@ def run_editor(
 
         result, items = _editor.review(news, memory, config, now, already_sent=old_bot_sent)
         picks = result.picks
-        alerts: list[tuple[Alert, Candidate, str]] = []
         if result.fallback:
-            LOG.warning("News editor model unavailable (%s); using the strict rule fallback.", result.note)
-            for candidate in items:
-                try:
-                    alert = classify(candidate, allowed_entities=frozenset(settings.enabled_entities))
-                except Exception:
-                    continue
-                if alert is not None and alert.urgency.upper() == "CRITICAL" and _valid_link(alert.url):
-                    headline = _editor.clean_title(candidate.title)
-                    alerts.append((replace(alert, title=headline, editorial=True), candidate, headline))
-                    break
-        else:
-            for pick in picks:
-                url = _editor_link(pick.candidate.url)
-                alerts.append((_editor.to_alert(pick, url), pick.candidate, pick.headline))
+            LOG.warning("News editor model unavailable (%s); using the strict built-in scorer.", result.note)
+        alerts = [(_editor.to_alert(pick, _editor_link(pick.candidate.url)), pick.candidate, pick.headline)
+                  for pick in picks]
 
         if dry_run and result.raw:
             print("Model scores (7+ only):")
@@ -1949,7 +1937,7 @@ def run_editor(
         delivered = 0
         for alert, candidate, headline in alerts:
             if dry_run:
-                print(f"{alert.entity} · {alert.category} | {alert.title}\n    {alert.url}")
+                print(f"SEND {alert.entity} · {alert.category} | {alert.title}\n    {alert.url}")
                 continue
             row = memory.begin_send(headline, candidate, alert.entity, alert.url, now)
             status = _send_editor_alert(alert, notifier)
@@ -1961,7 +1949,7 @@ def run_editor(
 
         if not dry_run and not result.fallback:
             memory.mark_screened(
-                (key for item in items for key in _editor.candidate_keys(item)), now,
+                (key for item in result.judged for key in _editor.candidate_keys(item)), now,
             )
             memory.set_meta("last_review_at", now.isoformat())
 
@@ -1970,16 +1958,15 @@ def run_editor(
 
     scores = ", ".join(f"{p.score}:{p.entity}" for p in picks) or "none"
     LOG.info(
-        "Sources %d/%d | headlines %d | new to the editor %d | model %s | picked %s | sent %d%s.",
-        successes, total, len(news), result.considered,
-        result.model or ("rule fallback" if result.fallback else "not needed"),
+        "Sources %d/%d | headlines %d | new to the editor %d | judged by %s | picked %s | sent %d%s.",
+        successes, total, len(news), result.considered, result.judge,
         scores, delivered, " | dry run" if dry_run else "",
     )
     _write_editor_summary([
         f"Mode: {'dry run' if dry_run else 'live'}",
         f"Sources read: {successes}/{total}",
         f"New headlines judged: {result.considered}",
-        f"Model: {result.model or ('unavailable, rule fallback: ' + result.note if result.fallback else 'not needed')}",
+        f"Judged by: {result.judge}",
         *[f"Picked {p.score}/10 — {p.entity}: {p.headline}" for p in picks],
         f"Sent: {delivered}",
         f"Delivery errors: {errors}",

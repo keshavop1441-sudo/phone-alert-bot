@@ -21,8 +21,6 @@ on:
 
 permissions:
   contents: read
-  # Free GitHub Models access for the news editor, using this run's own token.
-  models: read
 
 concurrency:
   group: phone-alert-state
@@ -55,7 +53,9 @@ jobs:
 
       - name: Run tests and check public feeds
         env:
-          MODELS_TOKEN: ${{ github.token }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_API_URL: ${{ vars.LLM_API_URL }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
         shell: bash
         run: |
           python -m unittest discover -s tests
@@ -142,7 +142,6 @@ jobs:
           NEWS_MAX_AGE_MINUTES: ${{ vars.NEWS_MAX_AGE_MINUTES }}
           HTTP_TIMEOUT: ${{ vars.HTTP_TIMEOUT }}
           FETCH_WORKERS: ${{ vars.FETCH_WORKERS }}
-          MODELS_TOKEN: ${{ github.token }}
           EDITOR_ENABLED: ${{ vars.EDITOR_ENABLED }}
           EDITOR_MODELS: ${{ vars.EDITOR_MODELS }}
           EDITOR_MIN_SCORE: ${{ vars.EDITOR_MIN_SCORE }}
@@ -180,7 +179,9 @@ jobs:
 
       - name: Run tests and check public feeds
         env:
-          MODELS_TOKEN: ${{ github.token }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_API_URL: ${{ vars.LLM_API_URL }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
         shell: bash
         run: |
           python -m unittest discover -s tests
@@ -253,7 +254,6 @@ jobs:
           NEWS_MAX_AGE_MINUTES: ${{ vars.NEWS_MAX_AGE_MINUTES }}
           HTTP_TIMEOUT: ${{ vars.HTTP_TIMEOUT }}
           FETCH_WORKERS: ${{ vars.FETCH_WORKERS }}
-          MODELS_TOKEN: ${{ github.token }}
           EDITOR_ENABLED: ${{ vars.EDITOR_ENABLED }}
           EDITOR_MODELS: ${{ vars.EDITOR_MODELS }}
           EDITOR_MIN_SCORE: ${{ vars.EDITOR_MIN_SCORE }}
