@@ -14,7 +14,7 @@ The phone line is one sentence of what happened plus a short reason it matters, 
 
 **Free Gemini key.** Open [Google AI Studio](https://aistudio.google.com/app/apikey), create an API key in a project **without billing** (the key page shows the project's tier as "Free"), then add it as the repository secret `LLM_API_KEY` (GitHub → Settings → Secrets and variables → Actions → New repository secret). Free-tier requests may be used by Google to improve its products. The bot makes one request per poll, well inside the free limits.
 
-Optional repository variables: `EDITOR_MIN_SCORE` (default 8), `EDITOR_MAX_PER_RUN` (3), `EDITOR_MAX_PER_DAY` (12), `EDITOR_MODELS` (comma-separated model ids; by default the newest listed Gemini Flash model, then `gemini-flash-latest`), `LLM_API_URL` (any OpenAI-compatible chat-completions URL; default Gemini), and `EDITOR_ENABLED=false` to return to the original rule pipeline. Each run's GitHub summary lists what the editor judged and picked.
+Optional repository variables: `EDITOR_MIN_SCORE` (default 8), `EDITOR_MAX_PER_RUN` (3), `EDITOR_MAX_PER_DAY` (12), `EDITOR_MODELS` (comma-separated model ids; by default the newest listed Gemini Flash model, then `gemini-flash-latest`), `LLM_API_URL` (leave unset for Gemini, called through Google's native endpoint so new `AQ.` keys work; or any OpenAI-compatible chat-completions URL such as Groq), and `EDITOR_ENABLED=false` to return to the original rule pipeline. Each run's GitHub summary lists what the editor judged and picked.
 
 ## 1. Set up Python and the project
 

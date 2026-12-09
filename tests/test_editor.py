@@ -184,7 +184,8 @@ class NtfySeedTests(MemoryCase):
 
 class ModelTests(unittest.TestCase):
     def test_falls_through_models_until_one_answers(self):
-        config = EditorConfig(token="t", models=("a/big", "a/small"))
+        config = EditorConfig(token="t", models=("a/big", "a/small"),
+                              api_url="https://api.groq.com/openai/v1/chat/completions")
         bad = Mock(status_code=429)
         good = Mock(status_code=200)
         good.json.return_value = {"choices": [{"message": {"content": '```json\n{"picks": []}\n```'}}]}
@@ -194,15 +195,28 @@ class ModelTests(unittest.TestCase):
         self.assertEqual((model, reply), ("a/small", {"picks": []}))
         self.assertEqual(post.call_count, 2)
 
-    def test_retries_without_thinking_setting_when_rejected(self):
-        config = EditorConfig(token="t", models=("gemini-flash-latest",), auto_models=False)
+    def test_gemini_uses_native_endpoint_header_and_skips_thoughts(self):
+        config = EditorConfig(token="AQ.key", models=("gemini-flash-latest",), auto_models=False)
         rejected = Mock(status_code=400)
         good = Mock(status_code=200)
-        good.json.return_value = {"choices": [{"message": {"content": '{"picks": []}'}}]}
+        good.json.return_value = {"candidates": [{"content": {"parts": [
+            {"text": "thinking...", "thought": True}, {"text": '{"picks": []}'}]}}]}
         with patch.object(editor.requests, "post", side_effect=[rejected, good]) as post:
-            editor.ask_model(config, "s", "u")
-        self.assertIn("reasoning_effort", post.call_args_list[0].kwargs["json"])
-        self.assertNotIn("reasoning_effort", post.call_args_list[1].kwargs["json"])
+            model, reply = editor.ask_model(config, "s", "u")
+        self.assertEqual((model, reply), ("gemini-flash-latest", {"picks": []}))
+        first, second = post.call_args_list
+        self.assertIn("models/gemini-flash-latest:generateContent", first.args[0])
+        self.assertEqual(first.kwargs["headers"]["x-goog-api-key"], "AQ.key")
+        self.assertNotIn("Authorization", first.kwargs["headers"])
+        self.assertIn("thinkingConfig", first.kwargs["json"]["generationConfig"])
+        self.assertNotIn("thinkingConfig", second.kwargs["json"]["generationConfig"])
+
+    def test_refused_key_stops_after_one_model(self):
+        config = EditorConfig(token="bad", models=("gemini-a", "gemini-b"), auto_models=False)
+        with patch.object(editor.requests, "post", return_value=Mock(status_code=401)) as post:
+            with self.assertRaises(editor.ModelUnavailable):
+                editor.ask_model(config, "s", "u")
+        self.assertEqual(post.call_count, 1)
 
     def test_no_token_is_unavailable(self):
         with self.assertRaises(editor.ModelUnavailable):
@@ -219,9 +233,10 @@ class ModelTests(unittest.TestCase):
 
     def test_newest_flash_model_is_tried_first(self):
         listing = Mock(status_code=200)
-        listing.json.return_value = {"data": [
-            {"id": "models/gemini-2.5-flash"}, {"id": "models/gemini-3.6-flash"}, {"id": "models/gemini-3.6-flash-lite"},
-            {"id": "models/gemini-3.6-flash-image"}, {"id": "models/gemini-3.1-pro"},
+        listing.json.return_value = {"models": [
+            {"name": "models/gemini-2.5-flash"}, {"name": "models/gemini-3.6-flash"},
+            {"name": "models/gemini-3.6-flash-lite"}, {"name": "models/gemini-3.6-flash-image"},
+            {"name": "models/gemini-3.1-pro"},
         ]}
         with patch.object(editor.requests, "get", return_value=listing):
             self.assertEqual(editor._listed_models(EditorConfig(token="t")),

@@ -3,8 +3,8 @@
 Each poll hands the editor every fresh headline. The editor
 
 1. drops headlines it has already judged or sent (it remembers real headlines for 14 days),
-2. asks a language model (by default the Gemini API free tier, through its OpenAI-compatible
-   endpoint) to score what is left against a strict "important, concrete, tech or finance"
+2. asks a language model (by default the Gemini API free tier, through Google's native endpoint,
+   which accepts both older AIza and newer AQ. keys) to score what is left against a strict "important, concrete, tech or finance"
    bar, and to say whether a story is the same event as something already sent,
 3. sends only high scorers, with no daily quota to fill, and records them.
 
@@ -436,16 +436,27 @@ def build_user_prompt(items: list[Candidate], sent: list[SentStory], now: dateti
     return "\n".join(lines)
 
 
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
+
+
+def _is_gemini(config: EditorConfig) -> bool:
+    return "generativelanguage.googleapis.com" in config.api_url
+
+
 def _listed_models(config: EditorConfig) -> list[str]:
     """Newest Flash-class text models the provider lists, best first (empty when unknown)."""
-    base = config.api_url.rsplit("/chat/completions", 1)[0]
     try:
-        response = requests.get(base + "/models", headers={"Authorization": f"Bearer {config.token}"}, timeout=15)
+        if _is_gemini(config):
+            response = requests.get(f"{GEMINI_BASE}/models", params={"pageSize": 1000},
+                                    headers={"x-goog-api-key": config.token}, timeout=15)
+        else:
+            base = config.api_url.rsplit("/chat/completions", 1)[0]
+            response = requests.get(base + "/models", headers={"Authorization": f"Bearer {config.token}"}, timeout=15)
         if response.status_code != 200:
             return []
         data = response.json()
-        listed = data.get("data") if isinstance(data, dict) else data
-        ids = [str(m.get("id", "")) for m in listed or [] if isinstance(m, dict)]
+        listed = (data.get("models") or data.get("data")) if isinstance(data, dict) else data
+        ids = [str(m.get("name") or m.get("id") or "") for m in listed or [] if isinstance(m, dict)]
     except (requests.RequestException, ValueError, AttributeError):
         return []
     ranked = []
@@ -458,13 +469,58 @@ def _listed_models(config: EditorConfig) -> list[str]:
     return [name for *_rest, name in ranked[:3]]
 
 
-def _post_chat(config: EditorConfig, body: dict) -> requests.Response:
-    return requests.post(
+def _call_gemini(config: EditorConfig, model: str, system: str, user: str) -> tuple[int, str]:
+    """Google's native endpoint, which accepts both AIza and newer AQ. keys in x-goog-api-key."""
+    body = {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": user}]}],
+        "generationConfig": {
+            "temperature": 0.1,
+            "maxOutputTokens": 8192,
+            "responseMimeType": "application/json",
+            "thinkingConfig": {"thinkingLevel": "low"},
+        },
+    }
+
+    def post(payload: dict) -> requests.Response:
+        return requests.post(f"{GEMINI_BASE}/models/{model}:generateContent",
+                             headers={"x-goog-api-key": config.token, "Content-Type": "application/json"},
+                             json=payload, timeout=config.timeout)
+
+    response = post(body)
+    if response.status_code == 400:
+        # Older models reject thinkingLevel; ask once more without it.
+        body = {**body, "generationConfig": {k: v for k, v in body["generationConfig"].items() if k != "thinkingConfig"}}
+        response = post(body)
+    if response.status_code != 200:
+        return response.status_code, ""
+    try:
+        parts = response.json()["candidates"][0]["content"]["parts"]
+    except (KeyError, IndexError, TypeError, ValueError):
+        return 200, ""
+    return 200, "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict) and not p.get("thought"))
+
+
+def _call_openai_compatible(config: EditorConfig, model: str, system: str, user: str) -> tuple[int, str]:
+    body = {
+        "model": model,
+        "temperature": 0.1,
+        "max_tokens": 4000,
+        "response_format": {"type": "json_object"},
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+    }
+    response = requests.post(
         config.api_url,
         headers={"Authorization": f"Bearer {config.token}", "Content-Type": "application/json"},
         json=body,
         timeout=config.timeout,
     )
+    if response.status_code != 200:
+        return response.status_code, ""
+    try:
+        return 200, str(response.json()["choices"][0]["message"]["content"] or "")
+    except (KeyError, IndexError, TypeError, ValueError):
+        return 200, ""
 
 
 def ask_model(config: EditorConfig, system: str, user: str) -> tuple[str, dict]:
@@ -473,36 +529,24 @@ def ask_model(config: EditorConfig, system: str, user: str) -> tuple[str, dict]:
     models = list(config.models)
     if config.auto_models:
         models = list(dict.fromkeys(_listed_models(config) + models))
-    gemini = "generativelanguage.googleapis.com" in config.api_url
+    call = _call_gemini if _is_gemini(config) else _call_openai_compatible
     last_error = "no model tried"
     for model in models:
-        body = {
-            "model": model,
-            "temperature": 0.1,
-            "max_tokens": 4000,
-            "response_format": {"type": "json_object"},
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        }
-        if gemini:
-            body["reasoning_effort"] = "low"
         try:
-            response = _post_chat(config, body)
-            if response.status_code == 400 and "reasoning_effort" in body:
-                # Some models reject the thinking setting; ask once more without it.
-                body = {key: value for key, value in body.items() if key != "reasoning_effort"}
-                response = _post_chat(config, body)
+            status, content = call(config, model, system, user)
         except requests.RequestException as error:
             last_error = f"{model}: {type(error).__name__}"
             LOG.warning("Editor model %s unreachable (%s).", model, type(error).__name__)
             continue
-        if response.status_code != 200:
-            last_error = f"{model}: HTTP {response.status_code}"
-            LOG.warning("Editor model %s returned HTTP %d.", model, response.status_code)
+        if status != 200:
+            last_error = f"{model}: HTTP {status}"
+            LOG.warning("Editor model %s returned HTTP %d.", model, status)
+            if status in (401, 403):
+                break  # the key itself was refused; other models will refuse it too
             continue
         try:
-            content = response.json()["choices"][0]["message"]["content"]
             return model, parse_json(content)
-        except (KeyError, IndexError, TypeError, ValueError) as error:
+        except ValueError as error:
             last_error = f"{model}: bad reply ({type(error).__name__})"
             LOG.warning("Editor model %s gave an unreadable reply.", model)
     raise ModelUnavailable(last_error)
