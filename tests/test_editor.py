@@ -193,11 +193,11 @@ class ModelTests(unittest.TestCase):
         bad = Mock(status_code=429)
         good = Mock(status_code=200)
         good.json.return_value = {"choices": [{"message": {"content": '```json\n{"picks": []}\n```'}}]}
-        with patch.object(editor, "_listed_models", return_value=[]), \
-                patch.object(editor.requests, "post", side_effect=[bad, good]) as post:
+        with patch.object(editor, "_listed_models", return_value=[]), patch.object(editor.time, "sleep"), \
+                patch.object(editor.requests, "post", side_effect=[bad, bad, good]) as post:
             model, reply = editor.ask_model(config, "s", "u")
         self.assertEqual((model, reply), ("a/small", {"picks": []}))
-        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_count, 3)
 
     def test_gemini_uses_native_endpoint_header_and_skips_thoughts(self):
         config = EditorConfig(token="AQ.key", models=("gemini-flash-latest",), auto_models=False)
@@ -220,7 +220,8 @@ class ModelTests(unittest.TestCase):
         good = Mock(status_code=200)
         good.json.return_value = {"candidates": [{"content": {"parts": [{"text": '{"picks": []}'}]}}]}
         failed = []
-        with patch.object(editor.requests, "post", side_effect=[Mock(status_code=503), good]) as post:
+        with patch.object(editor.time, "sleep"), \
+                patch.object(editor.requests, "post", side_effect=[Mock(status_code=503), Mock(status_code=503), good]) as post:
             model, _ = editor.ask_model(config, "s", "u", skip=frozenset({"gemini-slow"}), on_failure=failed.append)
         self.assertIn("gemini-ok", post.call_args_list[0].args[0])
         self.assertEqual(failed, ["gemini-ok"])
@@ -275,13 +276,13 @@ class RunEditorTests(unittest.TestCase):
         self.env.stop()
         self.tmp.cleanup()
 
-    def run_with(self, records, reply, now=NOW):
+    def run_with(self, records, reply, now=NOW, model="m"):
         sent = []
         notifier = Mock()
         notifier.channels.return_value = ("ntfy",)
         notifier.send.side_effect = lambda channel, alert: sent.append(alert)
         with patch.object(self.bot, "Notifier", return_value=notifier), \
-                patch.object(editor, "ask_model", return_value=("m", reply)) as ask:
+                patch.object(editor, "ask_model", return_value=(model, reply)) as ask:
             code = self.bot.run_editor(self.settings, records, 1, 1, now, dry_run=False)
         return code, sent, ask
 
@@ -297,6 +298,12 @@ class RunEditorTests(unittest.TestCase):
         code, sent, ask = self.run_with([item, rewrite], reply, NOW + timedelta(hours=1))
         self.assertEqual(sent, [])
         ask.assert_not_called()
+
+    def test_lite_fallback_model_needs_one_point_more(self):
+        item = news("Spotify to cut 5% of its workforce")
+        reply = {"picks": [{"id": "N1", "score": 8, "headline": "Spotify to cut 5% of its workforce"}]}
+        _code, sent, _ = self.run_with([item], reply, model="gemini-flash-lite-latest")
+        self.assertEqual(sent, [])
 
     def test_without_a_key_the_built_in_scorer_sends_only_big_news(self):
         os.environ.pop("LLM_API_KEY")

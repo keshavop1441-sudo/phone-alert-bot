@@ -14,7 +14,7 @@ outage never turns into a flood of weak alerts.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header, make_header
 from hashlib import sha256
@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import time
 from typing import Callable, Iterable
 
 import requests
@@ -543,6 +544,9 @@ def ask_model(
     for model in models:
         try:
             status, content = call(config, model, system, user)
+            if status in (429, 503):
+                time.sleep(5)  # Gemini is often briefly overloaded; one short retry usually succeeds
+                status, content = call(config, model, system, user)
         except requests.RequestException as error:
             last_error = f"{model}: {type(error).__name__}"
             LOG.warning("Editor model %s unreachable (%s).", model, type(error).__name__)
@@ -914,5 +918,8 @@ def review(
     result.model = model
     if isinstance(reply.get("picks"), list):
         result.raw = reply["picks"]
+    if "lite" in model or "mini" in model:
+        # A smaller fallback model is looser with the rubric, so it must score one point higher.
+        config = replace(config, min_score=min(10, config.min_score + 1))
     result.picks = choose(reply, items, sent, config, room)
     return result, items
