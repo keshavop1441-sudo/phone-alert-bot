@@ -21,6 +21,8 @@ on:
 
 permissions:
   contents: read
+  # Free GitHub Models access for the news editor, using this run's own token.
+  models: read
 
 concurrency:
   group: phone-alert-state
@@ -52,6 +54,8 @@ jobs:
         run: python -m pip install -r requirements.txt
 
       - name: Run tests and check public feeds
+        env:
+          MODELS_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           python -m unittest discover -s tests
@@ -138,6 +142,12 @@ jobs:
           NEWS_MAX_AGE_MINUTES: ${{ vars.NEWS_MAX_AGE_MINUTES }}
           HTTP_TIMEOUT: ${{ vars.HTTP_TIMEOUT }}
           FETCH_WORKERS: ${{ vars.FETCH_WORKERS }}
+          MODELS_TOKEN: ${{ github.token }}
+          EDITOR_ENABLED: ${{ vars.EDITOR_ENABLED }}
+          EDITOR_MODELS: ${{ vars.EDITOR_MODELS }}
+          EDITOR_MIN_SCORE: ${{ vars.EDITOR_MIN_SCORE }}
+          EDITOR_MAX_PER_RUN: ${{ vars.EDITOR_MAX_PER_RUN }}
+          EDITOR_MAX_PER_DAY: ${{ vars.EDITOR_MAX_PER_DAY }}
         shell: bash
         run: |
           umask 077
@@ -169,6 +179,8 @@ jobs:
         run: python -m pip install -r requirements.txt
 
       - name: Run tests and check public feeds
+        env:
+          MODELS_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           python -m unittest discover -s tests
@@ -187,7 +199,7 @@ jobs:
       vars.HOSTED_POLL_ENABLED == 'true' &&
       github.ref_name == github.event.repository.default_branch)
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.external_timer && 2 || 8 }}
+    timeout-minutes: ${{ inputs.external_timer && 6 || 8 }}
     steps:
       - name: Check out alert bot
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -241,6 +253,12 @@ jobs:
           NEWS_MAX_AGE_MINUTES: ${{ vars.NEWS_MAX_AGE_MINUTES }}
           HTTP_TIMEOUT: ${{ vars.HTTP_TIMEOUT }}
           FETCH_WORKERS: ${{ vars.FETCH_WORKERS }}
+          MODELS_TOKEN: ${{ github.token }}
+          EDITOR_ENABLED: ${{ vars.EDITOR_ENABLED }}
+          EDITOR_MODELS: ${{ vars.EDITOR_MODELS }}
+          EDITOR_MIN_SCORE: ${{ vars.EDITOR_MIN_SCORE }}
+          EDITOR_MAX_PER_RUN: ${{ vars.EDITOR_MAX_PER_RUN }}
+          EDITOR_MAX_PER_DAY: ${{ vars.EDITOR_MAX_PER_DAY }}
         shell: bash
         run: |
           set -euo pipefail

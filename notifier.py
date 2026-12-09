@@ -110,6 +110,16 @@ _NTFY_CATEGORY_TAGS = {
     "SEC ACTION": "scales",
     "FED RATE": "bank",
     "US INFLATION": "bank",
+    # News editor categories
+    "AI": "robot",
+    "CHIPS": "computer",
+    "MEMORY": "computer",
+    "BIG TECH": "office",
+    "DEAL": "moneybag",
+    "MACRO": "bank",
+    "MARKETS": "chart_with_upwards_trend",
+    "REGULATION": "scales",
+    "SECURITY": "lock",
 }
 
 
