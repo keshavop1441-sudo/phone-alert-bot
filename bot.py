@@ -10,6 +10,7 @@ import re
 import sqlite3
 import sys
 import threading
+from pathlib import Path
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 
@@ -50,6 +51,7 @@ from notifier import (
     _select_best_detail,
     _target_already_explained,
 )
+import editor as _editor
 import sources as _sources
 from sources import get_sources
 from state import AlertState, SIMILAR_MIN_SHARED, keys_are_repeat, tokens_similar
@@ -1842,6 +1844,136 @@ def _write_poll_summary(
         LOG.warning("Could not write poll summary.")
 
 
+def _send_editor_alert(alert: Alert, notifier: Notifier) -> str:
+    """Send one alert to every enabled destination. Returns sent, uncertain or failed."""
+    outcomes = []
+    for channel in notifier.channels(alert):
+        try:
+            notifier.send(channel, alert)
+            outcomes.append("sent")
+            LOG.info("%s accepted %s for %s.", channel, alert.category, alert.entity)
+        except DeliveryDeferred as error:
+            LOG.warning("%s deferred an alert (%s).", channel, error)
+            outcomes.append("failed")
+        except DeliveryError as error:
+            LOG.warning("%s delivery failed (%s).", channel, error)
+            outcomes.append("uncertain" if error.uncertain else "failed")
+    if "sent" in outcomes:
+        return "sent"
+    return "uncertain" if "uncertain" in outcomes else "failed"
+
+
+def _editor_link(url: str) -> str:
+    if _is_google_news_article_url(url):
+        decoded = _decode_google_news_url(url, timeout=3.0)
+        if _valid_link(decoded):
+            return decoded
+    return url
+
+
+def _write_editor_summary(lines: list[str]) -> None:
+    destination = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not destination:
+        return
+    try:
+        with open(destination, "a", encoding="utf-8") as output:
+            output.write("\n### News editor\n\n" + "\n".join(f"- {line}" for line in lines) + "\n")
+    except OSError:
+        LOG.warning("Could not write editor summary.")
+
+
+def run_editor(
+    settings: Settings, records: list, successes: int, total: int, now: datetime, *, dry_run: bool,
+) -> int:
+    """Pick the few important tech and finance stories, send them, and remember them."""
+    config = _editor.EditorConfig.from_env()
+    news = [r for r in records if isinstance(r, Candidate) and _valid_link(r.url)]
+    events = [r for r in records if isinstance(r, EarningsEvent)]
+    notifier = Notifier(settings)
+    errors = 0
+
+    reminders = reminder_alerts(events, now, allowed_entities=frozenset(settings.enabled_entities))
+    if reminders:
+        _sent, reminder_errors = deliver(reminders, settings, notifier, now, dry_run, counts=DeliveryCounts())
+        errors += reminder_errors
+
+    state_path = settings.state_path
+    scratch = None
+    if dry_run:
+        import shutil
+        import tempfile
+        scratch = tempfile.TemporaryDirectory()
+        state_path = Path(scratch.name) / "state.sqlite3"
+        if settings.state_path.is_file():
+            shutil.copyfile(settings.state_path, state_path)
+
+    channels = settings.notification_channels
+    with AlertState(state_path) as old_state, _editor.NewsMemory(state_path) as memory:
+        memory.prune(now)
+        if memory.is_empty() and "ntfy" in channels and settings.ntfy_url:
+            seeded = _editor.seed_from_ntfy(memory, settings.ntfy_url, settings.ntfy_token, now)
+            if seeded:
+                LOG.info("Editor memory was empty; loaded %d recent alerts from ntfy.", seeded)
+
+        def old_bot_sent(candidate: Candidate) -> bool:
+            key = f"url:{_digest(_clean_url(candidate.url))}"
+            return any(old_state.seen(channel, (key,), now) for channel in channels)
+
+        result, items = _editor.review(news, memory, config, now, already_sent=old_bot_sent)
+        picks = result.picks
+        if result.fallback:
+            LOG.warning("News editor model unavailable (%s); using the strict built-in scorer.", result.note)
+        alerts = [(_editor.to_alert(pick, _editor_link(pick.candidate.url)), pick.candidate, pick.headline)
+                  for pick in picks]
+
+        if dry_run and result.raw:
+            print("Model scores (7+ only):")
+            for entry in result.raw:
+                if isinstance(entry, dict):
+                    item_id = str(entry.get("id", ""))
+                    index = int(item_id[1:]) - 1 if item_id[1:].isdigit() else -1
+                    original = items[index].title if 0 <= index < len(items) else "?"
+                    print(f"  {entry.get('score')} {item_id} {entry.get('headline')}  <=  {original[:100]}")
+        delivered = 0
+        for alert, candidate, headline in alerts:
+            if dry_run:
+                print(f"SEND {alert.entity} · {alert.category} | {alert.title}\n    {alert.url}")
+                continue
+            row = memory.begin_send(headline, candidate, alert.entity, alert.url, now)
+            status = _send_editor_alert(alert, notifier)
+            memory.finish_send(row, status)
+            if status == "failed":
+                errors += 1
+            else:
+                delivered += 1
+
+        if not dry_run and not result.fallback:
+            memory.mark_screened(
+                (key for item in result.judged for key in _editor.candidate_keys(item)), now,
+            )
+            memory.set_meta("last_review_at", now.isoformat())
+
+    if scratch is not None:
+        scratch.cleanup()
+
+    scores = ", ".join(f"{p.score}:{p.entity}" for p in picks) or "none"
+    LOG.info(
+        "Sources %d/%d | headlines %d | new to the editor %d | judged by %s | picked %s | sent %d%s.",
+        successes, total, len(news), result.considered, result.judge,
+        scores, delivered, " | dry run" if dry_run else "",
+    )
+    _write_editor_summary([
+        f"Mode: {'dry run' if dry_run else 'live'}",
+        f"Sources read: {successes}/{total}",
+        f"New headlines judged: {result.considered}",
+        f"Judged by: {result.judge}",
+        *[f"Picked {p.score}/10 — {p.entity}: {p.headline}" for p in picks],
+        f"Sent: {delivered}",
+        f"Delivery errors: {errors}",
+    ])
+    return int(bool(errors))
+
+
 def run_once(
     settings: Settings, *, dry_run: bool = False, now: datetime | None = None, with_llm: bool = False,
 ) -> int:
@@ -1853,6 +1985,8 @@ def run_once(
         _write_poll_summary(0, total, 0, 0, 0, counts, dry_run=dry_run)
         return 1
     check_time = now or utc_now()
+    if _editor.EditorConfig.from_env().enabled:
+        return run_editor(settings, records, successes, total, check_time, dry_run=dry_run)
     news = [record for record in records if isinstance(record, Candidate) and _valid_link(record.url)]
     events = [record for record in records if isinstance(record, EarningsEvent)]
     allowed_entities = frozenset(settings.enabled_entities)

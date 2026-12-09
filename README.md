@@ -2,6 +2,20 @@
 
 This Python bot sends high-signal technology and market news to Telegram and, during an open reply window, to WhatsApp. It can also send critical alerts to ntfy at maximum priority. It runs from a terminal or service and stores its deduplication history in SQLite.
 
+## How stories are chosen (the news editor)
+
+Every poll, `editor.py` takes the fresh headlines from all sources and decides which few deserve a phone alert:
+
+1. **Skip what it has already seen.** It remembers the real headline of every alert it sent for 14 days, and every headline it has already judged for 4 days. Rewrites of a sent story by another outlet are dropped before any scoring.
+2. **Judge importance.** With a free Gemini API key in the `LLM_API_KEY` secret, a Gemini Flash model scores each headline 1–10 against a strict "important, concrete, tech or finance" bar and sees the list of alerts already sent. It drops previews, opinion, interviews, market chatter and rumours, picks one item per event, and only lets a repeat through as an `Update:` with a materially new fact. Without a key, or while the model is down, a strict built-in scorer sends only clear-cut big news (score 9+), at most one alert per company a day.
+3. **Send only what clears the bar.** Score 8+ with the model (9+ for the built-in scorer), at most 3 per poll and 12 a day. There is no quota to fill, so a quiet day stays quiet. A 10 (a Fed decision, a CPI print, a flagship model launch) goes out at top priority even when the day is full.
+
+The phone line is one sentence of what happened plus a short reason it matters, e.g. `Samsung · DEAL — Samsung agrees to buy Modexus for $14.5B. Pushes the memory-chip maker into AI data-center cooling.`
+
+**Free Gemini key.** Open [Google AI Studio](https://aistudio.google.com/app/apikey), create an API key in a project **without billing** (the key page shows the project's tier as "Free"), then add it as the repository secret `LLM_API_KEY` (GitHub → Settings → Secrets and variables → Actions → New repository secret). Free-tier requests may be used by Google to improve its products. The bot makes one request per poll, well inside the free limits.
+
+Optional repository variables: `EDITOR_MIN_SCORE` (default 8), `EDITOR_MAX_PER_RUN` (3), `EDITOR_MAX_PER_DAY` (12), `EDITOR_MODELS` (comma-separated model ids; by default the newest listed Gemini Flash model, then `gemini-flash-latest`), `LLM_API_URL` (any OpenAI-compatible chat-completions URL; default Gemini), and `EDITOR_ENABLED=false` to return to the original rule pipeline. Each run's GitHub summary lists what the editor judged and picked.
+
 ## 1. Set up Python and the project
 
 1. Extract the ZIP. Open the extracted `phone-alert-bot` folder in File Explorer. You should see `bot.py` and `requirements.txt`.
@@ -130,9 +144,9 @@ If you also want direct first-party social polling:
 2. In the app, subscribe to the topic you generated or the existing private topic. In `.env`, set `NTFY_URL` to the complete address of that topic and set `NOTIFICATION_CHANNELS=telegram,ntfy`. You can use `ntfy` by itself for critical alerts only.
 3. Run `bot.py --test` using the same Python as above. Verify both apps on the phone. ntfy sends at priority 5. The phone's notification settings, OS permissions and Do Not Disturb mode govern the sound. [ntfy message priority](https://docs.ntfy.sh/publish/#message-priority)
 
-### Optional importance score
+### Optional importance score (original rule pipeline only)
 
-Leave `LLM_FILTER_ENABLED=false` for rules-only operation. To use an existing OpenAI-compatible scoring endpoint, set it to `true`, set `LLM_API_URL` to the full chat-completions URL, set `LLM_MODEL`, and set `LLM_API_KEY` if the endpoint requires one. The scorer receives the alert headline, entity, and category. It retains scores of 8–10 and skips candidates it cannot score. Scheduled reminders bypass scoring. Costs depend on the endpoint you configure.
+This applies only with `EDITOR_ENABLED=false`; the news editor above uses `LLM_API_KEY` on its own. Leave `LLM_FILTER_ENABLED=false` for rules-only operation. To use an existing OpenAI-compatible scoring endpoint, set it to `true`, set `LLM_API_URL` to the full chat-completions URL, set `LLM_MODEL`, and set `LLM_API_KEY` if the endpoint requires one. The scorer receives the alert headline, entity, and category. It retains scores of 8–10 and skips candidates it cannot score. Scheduled reminders bypass scoring. Costs depend on the endpoint you configure.
 
 ## 4. Keep it running with your laptop shut
 
@@ -214,9 +228,9 @@ The workflow stores its database under `${XDG_STATE_HOME:-$HOME/.local/state}/ph
 | Feature | Behavior |
 | --- | --- |
 | Freshness | The default freshness window is six hours (`NEWS_MAX_AGE_MINUTES=360`). Major first-party company and macro releases and high-impact policy news from trusted sources can remain eligible for 24 hours after a delayed poll. Every candidate needs a publication timestamp. |
-| Filtering | The rules select governance, regulatory actions, material filings, earnings and guidance, market-relevant Trump posts, and major AI releases, pricing, quotas and free-tier changes. They reject many previews, opinion pieces, stock recaps and rumors. Rule-based classification can miss unusual headlines. |
-| Feed balance | Each destination gets up to 3 regular news alerts per poll and 8 in a rolling 24 hours. Once 4 regular alerts have gone out, the remaining daily slots go to material developments such as named launches, deals, pricing and access changes. Critical alerts and timed earnings reminders bypass these new limits. Existing per-entity caps still apply. |
-| Repeat prevention | SQLite keeps exact alert identity across runs. Common rewrites are matched for 36 hours, and identified developments such as launches reported across several categories are matched for up to 72 hours. A dispatch without confirmation is kept in state to avoid a repeat push. |
+| Filtering | The news editor (top of this file) chooses what is sent. With `EDITOR_ENABLED=false`, the original rules select governance, regulatory actions, material filings, earnings and guidance, market-relevant Trump posts, and major AI releases, pricing, quotas and free-tier changes. They reject many previews, opinion pieces, stock recaps and rumors. Rule-based classification can miss unusual headlines. |
+| Feed balance | News editor: at most 3 per poll and 12 a day, no minimum. Original pipeline: each destination gets up to 3 regular news alerts per poll and 8 in a rolling 24 hours. Once 4 regular alerts have gone out, the remaining daily slots go to material developments such as named launches, deals, pricing and access changes. Critical alerts and timed earnings reminders bypass these new limits. Existing per-entity caps still apply. |
+| Repeat prevention | The news editor stores real headlines for 14 days and shows the last 72 hours of alerts to the model. If its memory is ever empty, it first reads back the ntfy topic's recent alerts. The original pipeline's SQLite keeps exact alert identity across runs. Common rewrites are matched for 36 hours, and identified developments such as launches reported across several categories are matched for up to 72 hours. A dispatch without confirmation is kept in state to avoid a repeat push. |
 | Feed caching & speed | Direct RSS/Atom and Hugging Face feeds send conditional `If-None-Match` / `If-Modified-Since` headers backed by a 7-day SQLite cache (`feed_http_cache`) to skip unchanged `304 Not Modified` feeds. Per-process bounded caches prevent duplicate Google News URL decodes, X post enrichments, and article summary fetches within a run. |
 | Plain English & quiet hours | Alerts automatically expand common finance/AI jargon into plain English and decode Google News redirects to direct publisher links. Setting `QUIET_HOURS_UTC` (`HH:MM-HH:MM`) downgrades `HIGH` alerts to silent ntfy priority `2` during that UTC window while keeping `CRITICAL` alerts at priority `5`. |
 | Reminder timing | A reminder is eligible at 24 hours and 1 hour before its published timestamp. A delayed run has 45 and 30 minutes respectively to catch up. Date-only entries are counted in the log. |

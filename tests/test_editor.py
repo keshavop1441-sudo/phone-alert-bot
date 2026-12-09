@@ -1,0 +1,283 @@
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import os
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import editor
+from editor import EditorConfig, NewsMemory, choose, fresh_candidates, similar, title_tokens
+from models import Candidate
+
+
+NOW = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+
+
+def news(title, url=None, minutes_ago=20, source="Reuters", summary=""):
+    return Candidate(
+        title=title,
+        url=url or f"https://example.com/{abs(hash(title))}",
+        source=source,
+        kind="news",
+        published_at=NOW - timedelta(minutes=minutes_ago),
+        summary=summary,
+    )
+
+
+class MemoryCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "state.sqlite3"
+        self.memory = NewsMemory(self.path)
+
+    def tearDown(self):
+        self.memory.db.close()
+        self.tmp.cleanup()
+
+    def send(self, title, hours_ago=1, headline=None):
+        candidate = news(title)
+        row = self.memory.begin_send(headline or title, candidate, "Co", candidate.url, NOW - timedelta(hours=hours_ago))
+        self.memory.finish_send(row, "sent")
+        return candidate
+
+
+class TextTests(unittest.TestCase):
+    def test_same_story_from_two_outlets_is_similar(self):
+        self.assertTrue(similar(
+            title_tokens("Samsung to Buy Modexus for $14.5 Billion in AI Infrastructure Push - WSJ"),
+            title_tokens("Samsung agrees to buy Modexus for $14.5 billion in AI data center push"),
+        ))
+
+    def test_different_stories_about_one_company_are_not_similar(self):
+        self.assertFalse(similar(
+            title_tokens("Nvidia unveils Rubin Ultra GPU at GTC"),
+            title_tokens("US indicts Chinese CEO over Nvidia chip diversion"),
+        ))
+
+
+class FreshCandidateTests(MemoryCase):
+    def test_keeps_only_new_unjudged_headlines_inside_window(self):
+        old = news("Old story about chip export rules from yesterday", minutes_ago=600)
+        judged = news("Meta loses EU court fight over ad data")
+        fresh = news("Micron raises guidance on record HBM demand")
+        self.memory.mark_screened(editor.candidate_keys(judged), NOW)
+        result = fresh_candidates([old, judged, fresh], self.memory, NOW, 3)
+        self.assertEqual(result, [fresh])
+
+    def test_rewrite_of_already_sent_story_is_dropped(self):
+        self.send("Samsung to Buy Modexus for $14.5 Billion in AI Infrastructure Push")
+        rewrite = news("Samsung agrees to buy Modexus for $14.5 billion in AI infrastructure push", source="CNBC")
+        self.assertEqual(fresh_candidates([rewrite], self.memory, NOW, 3), [])
+
+    def test_sent_memory_lasts_beyond_old_36_hour_window(self):
+        self.send("Samsung to Buy Modexus for $14.5 Billion in AI Infrastructure Push", hours_ago=60)
+        rewrite = news("Samsung to buy Modexus for $14.5 billion in AI infrastructure push")
+        self.assertEqual(fresh_candidates([rewrite], self.memory, NOW, 3), [])
+
+    def test_near_identical_titles_in_one_batch_collapse(self):
+        a = news("Google introduces Nano Banana 3 image model with 8K output", minutes_ago=10)
+        b = news("Google introduces Nano Banana 3 image model, adds 8K output", minutes_ago=30)
+        self.assertEqual(len(fresh_candidates([a, b], self.memory, NOW, 3)), 1)
+
+
+class ChooseTests(MemoryCase):
+    config = EditorConfig(token="x", min_score=8, max_per_run=3, max_per_day=12)
+
+    def test_threshold_and_ordering(self):
+        items = [news("Fed raises rates by 25 basis points"), news("Analyst says stocks could rise")]
+        reply = {"picks": [
+            {"id": "N2", "score": 6, "headline": "Analyst view", "why": "", "category": "Markets"},
+            {"id": "N1", "score": 10, "entity": "Fed", "category": "macro",
+             "headline": "Fed raises rates by 0.25 points to 4.75%", "why": "Higher borrowing costs for markets."},
+        ]}
+        picks = choose(reply, items, [], self.config, room_today=12)
+        self.assertEqual([p.entity for p in picks], ["Fed"])
+        self.assertEqual(picks[0].category, "Macro")
+        alert = editor.to_alert(picks[0], items[0].url)
+        self.assertEqual(alert.urgency, "CRITICAL")
+        self.assertIn("Higher borrowing costs", alert.title)
+
+    def test_repeat_of_sent_event_is_dropped_but_real_update_passes(self):
+        self.send("Samsung to Buy Modexus for $14.5 Billion", headline="Samsung agrees to buy Modexus for $14.5B")
+        sent = self.memory.recent(NOW, 72)
+        sid = f"S{sent[0].row_id}"
+        items = [news("Samsung Modexus deal analysis: what it means"), news("Regulators clear Samsung's Modexus takeover")]
+        reply = {"picks": [
+            {"id": "N1", "score": 8, "headline": "Samsung Modexus deal explained", "sent_id": sid, "update": False},
+            {"id": "N2", "score": 8, "headline": "EU clears Samsung's $14.5B Modexus takeover", "sent_id": sid,
+             "update": True, "entity": "Samsung", "category": "Deal"},
+        ]}
+        picks = choose(reply, items, sent, self.config, room_today=12)
+        self.assertEqual(len(picks), 1)
+        self.assertTrue(picks[0].headline.startswith("Update: EU clears"))
+
+    def test_daily_room_and_per_run_caps(self):
+        items = [news(t) for t in (
+            "Micron raises guidance on HBM demand", "JPMorgan settles probe for $2 billion",
+            "OPEC agrees deeper output cuts", "OpenAI releases GPT model for agents", "Apple delays foldable iPhone")]
+        reply = {"picks": [{"id": f"N{i}", "score": 9, "headline": items[i - 1].title} for i in range(1, 6)]}
+        self.assertEqual(len(choose(reply, items, [], self.config, room_today=12)), 3)
+        self.assertEqual(len(choose(reply, items, [], self.config, room_today=1)), 1)
+        self.assertEqual(len(choose(reply, items, [], self.config, room_today=0)), 0)
+
+    def test_score_ten_still_goes_out_when_day_is_full(self):
+        items = [news("US CPI rises 3.1% in November")]
+        reply = {"picks": [{"id": "N1", "score": 10, "headline": "US CPI rose 3.1% in November"}]}
+        self.assertEqual(len(choose(reply, items, [], self.config, room_today=0)), 1)
+
+    def test_ignores_unknown_ids_and_garbage(self):
+        items = [news("Real headline about a chip deal worth $2B")]
+        reply = {"picks": [{"id": "N9", "score": 10}, "junk", {"id": "N1", "score": "high"}]}
+        self.assertEqual(choose(reply, items, [], self.config, room_today=12), [])
+
+
+class RuleScoreTests(unittest.TestCase):
+    def score(self, title, source="Reuters"):
+        return editor.rule_score(news(title, source=source))[0]
+
+    def test_concrete_big_news_clears_the_bar(self):
+        self.assertGreaterEqual(self.score("Meta Loses EU Court Fight Over Facebook, Instagram Ad Data", "Bloomberg"), 9)
+        self.assertGreaterEqual(self.score("Fed raises interest rates by a quarter point to 4.75%"), 9)
+
+    def test_previews_commentary_and_junk_do_not(self):
+        for title in (
+            "US tech stocks under pressure ahead of Fed decision",
+            "KKR's Wood: We're Looking for Lots of Public-to-Privates",
+            "Today's Android app deals and freebies: GTA Vice City and more",
+            "Grubhub co-founder's AI-native food-ordering startup Bites raises $6M",
+            "Volkswagen Offers Cash Bonuses to Tempt Workers to Quit",
+        ):
+            self.assertLess(self.score(title, "TechCrunch"), 9, title)
+
+
+class NtfySeedTests(MemoryCase):
+    def test_reads_back_recent_alerts_with_encoded_titles(self):
+        from email.header import Header
+        import json as _json
+        encoded = Header("Alphabet / Google · AI RELEASE", "utf-8").encode()
+        lines = [
+            _json.dumps({"event": "open"}),
+            _json.dumps({"event": "message", "time": int(NOW.timestamp()) - 3600, "title": encoded,
+                         "message": "Google launched Nano Banana 3 with layered image editing", "click": "https://x.com/a"}),
+        ]
+        response = Mock(status_code=200, text="\n".join(lines))
+        with patch.object(editor.requests, "get", return_value=response):
+            self.assertEqual(editor.seed_from_ntfy(self.memory, "https://ntfy.sh/topic", "", NOW), 1)
+        story = self.memory.recent(NOW, 72)[0]
+        self.assertEqual(story.entity, "Alphabet / Google")
+        # The built-in scorer then treats Google as already covered today.
+        item = news("Google launches Gemini 4 Ultra model for all paying users", source="Reuters")
+        picks = editor.rule_picks([item], self.memory.recent(NOW, 72), EditorConfig(), 5, NOW)
+        self.assertEqual(picks, [])
+
+
+class ModelTests(unittest.TestCase):
+    def test_falls_through_models_until_one_answers(self):
+        config = EditorConfig(token="t", models=("a/big", "a/small"))
+        bad = Mock(status_code=429)
+        good = Mock(status_code=200)
+        good.json.return_value = {"choices": [{"message": {"content": '```json\n{"picks": []}\n```'}}]}
+        with patch.object(editor, "_listed_models", return_value=[]), \
+                patch.object(editor.requests, "post", side_effect=[bad, good]) as post:
+            model, reply = editor.ask_model(config, "s", "u")
+        self.assertEqual((model, reply), ("a/small", {"picks": []}))
+        self.assertEqual(post.call_count, 2)
+
+    def test_retries_without_thinking_setting_when_rejected(self):
+        config = EditorConfig(token="t", models=("gemini-flash-latest",), auto_models=False)
+        rejected = Mock(status_code=400)
+        good = Mock(status_code=200)
+        good.json.return_value = {"choices": [{"message": {"content": '{"picks": []}'}}]}
+        with patch.object(editor.requests, "post", side_effect=[rejected, good]) as post:
+            editor.ask_model(config, "s", "u")
+        self.assertIn("reasoning_effort", post.call_args_list[0].kwargs["json"])
+        self.assertNotIn("reasoning_effort", post.call_args_list[1].kwargs["json"])
+
+    def test_no_token_is_unavailable(self):
+        with self.assertRaises(editor.ModelUnavailable):
+            editor.ask_model(EditorConfig(token=""), "s", "u")
+
+    def test_config_defaults_to_gemini_with_the_existing_secret(self):
+        with patch.dict(os.environ, {"LLM_API_KEY": "abc", "EDITOR_MIN_SCORE": "99", "LLM_API_URL": "",
+                                     "LLM_MODEL": "", "EDITOR_MODELS": ""}):
+            config = EditorConfig.from_env()
+        self.assertEqual(config.token, "abc")
+        self.assertEqual(config.min_score, 10)
+        self.assertIn("generativelanguage.googleapis.com", config.api_url)
+        self.assertTrue(config.auto_models)
+
+    def test_newest_flash_model_is_tried_first(self):
+        listing = Mock(status_code=200)
+        listing.json.return_value = {"data": [
+            {"id": "models/gemini-2.5-flash"}, {"id": "models/gemini-3.6-flash"}, {"id": "models/gemini-3.6-flash-lite"},
+            {"id": "models/gemini-3.6-flash-image"}, {"id": "models/gemini-3.1-pro"},
+        ]}
+        with patch.object(editor.requests, "get", return_value=listing):
+            self.assertEqual(editor._listed_models(EditorConfig(token="t")),
+                             ["gemini-3.6-flash", "gemini-2.5-flash", "gemini-3.6-flash-lite"])
+
+
+class RunEditorTests(unittest.TestCase):
+    def setUp(self):
+        import bot
+        self.bot = bot
+        self.tmp = tempfile.TemporaryDirectory()
+        self.settings = Mock()
+        self.settings.state_path = Path(self.tmp.name) / "state.sqlite3"
+        self.settings.notification_channels = ("ntfy",)
+        self.settings.enabled_entities = ("Nvidia",)
+        self.settings.ntfy_url = ""
+        self.env = patch.dict(os.environ, {"LLM_API_KEY": "t", "EDITOR_ENABLED": "true"})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def run_with(self, records, reply, now=NOW):
+        sent = []
+        notifier = Mock()
+        notifier.channels.return_value = ("ntfy",)
+        notifier.send.side_effect = lambda channel, alert: sent.append(alert)
+        with patch.object(self.bot, "Notifier", return_value=notifier), \
+                patch.object(editor, "ask_model", return_value=("m", reply)) as ask:
+            code = self.bot.run_editor(self.settings, records, 1, 1, now, dry_run=False)
+        return code, sent, ask
+
+    def test_sends_once_and_never_repeats(self):
+        item = news("Nvidia files delayed 10-Q, reports $80B quarterly revenue")
+        reply = {"picks": [{"id": "N1", "score": 9, "entity": "Nvidia", "category": "Earnings",
+                            "headline": "Nvidia files delayed 10-Q with $80B revenue", "why": "Clears a filing risk."}]}
+        code, sent, _ = self.run_with([item], reply)
+        self.assertEqual((code, len(sent)), (0, 1))
+        self.assertEqual(sent[0].title, "Nvidia files delayed 10-Q with $80B revenue. Clears a filing risk.")
+        # Same article next hour, and a rewrite from another outlet: neither reaches the model again.
+        rewrite = news("Nvidia files its delayed 10-Q and reports $80B in quarterly revenue", source="CNBC")
+        code, sent, ask = self.run_with([item, rewrite], reply, NOW + timedelta(hours=1))
+        self.assertEqual(sent, [])
+        ask.assert_not_called()
+
+    def test_without_a_key_the_built_in_scorer_sends_only_big_news(self):
+        os.environ.pop("LLM_API_KEY")
+        big = news("Samsung to Buy Modexus for $14.5 Billion in AI Infrastructure Push", source="Wall Street Journal")
+        weak = news("Nasdaq futures fall as investors await Nvidia's delayed quarterly report", source="Financial Times")
+        code, sent, ask = self.run_with([big, weak], {})
+        ask.assert_not_called()
+        self.assertEqual([a.entity for a in sent], ["Samsung"])
+        self.assertEqual(sent[0].category, "DEAL")
+
+    def test_model_outage_uses_strict_fallback_and_keeps_items_for_later(self):
+        item = news("Some ordinary company news about a product refresh")
+        notifier = Mock()
+        notifier.channels.return_value = ("ntfy",)
+        with patch.object(self.bot, "Notifier", return_value=notifier), \
+                patch.object(editor, "ask_model", side_effect=editor.ModelUnavailable("HTTP 429")):
+            code = self.bot.run_editor(self.settings, [item], 1, 1, NOW, dry_run=False)
+        self.assertEqual(code, 0)
+        notifier.send.assert_not_called()
+        with NewsMemory(self.settings.state_path) as memory:
+            self.assertFalse(memory.knows(*editor.candidate_keys(item)))
+
+
+if __name__ == "__main__":
+    unittest.main()

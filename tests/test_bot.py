@@ -13,6 +13,9 @@ from threading import Thread
 import unittest
 from unittest.mock import Mock, patch
 
+# These tests cover the original rule pipeline; the news editor has its own tests.
+os.environ["EDITOR_ENABLED"] = "false"
+
 from bot import (
     DeliveryCounts,
     _candidate_alerts,
