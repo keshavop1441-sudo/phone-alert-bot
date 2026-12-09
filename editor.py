@@ -592,7 +592,33 @@ def choose(
     return kept
 
 
+NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+
+
+def _numbers(text: str) -> set[str]:
+    return {n.replace(",", "").rstrip(".0") or "0" for n in NUMBER.findall(text or "")}
+
+
+def numbers_grounded(written: str, source: str) -> bool:
+    """True when every number the model wrote appears in the source title or summary."""
+    return _numbers(written) <= _numbers(source)
+
+
+def _grounded(pick: Pick) -> Pick:
+    source = f"{pick.candidate.title} {pick.candidate.summary}"
+    headline, why = pick.headline, pick.why
+    body = headline[len("Update: "):] if pick.update and headline.startswith("Update: ") else headline
+    if not numbers_grounded(body, source):
+        LOG.warning("Editor headline changed a number; using the source headline instead.")
+        body = _short(clean_title(pick.candidate.title), 110)
+        headline = ("Update: " + body) if pick.update else body
+    if why and not numbers_grounded(why, source):
+        why = ""
+    return Pick(pick.candidate, pick.score, pick.entity, pick.category, headline, why, pick.update)
+
+
 def to_alert(pick: Pick, url: str) -> Alert:
+    pick = _grounded(pick)
     line = pick.headline.rstrip(".")
     if pick.why:
         line = f"{line}. {pick.why}"

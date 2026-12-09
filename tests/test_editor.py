@@ -125,6 +125,17 @@ class ChooseTests(MemoryCase):
         reply = {"picks": [{"id": "N1", "score": 10, "headline": "US CPI rose 3.1% in November"}]}
         self.assertEqual(len(choose(reply, items, [], self.config, room_today=0)), 1)
 
+    def test_model_cannot_change_a_number(self):
+        item = news("Samsung to Buy Modexus for $14.5 Billion in AI Infrastructure Push")
+        reply = {"picks": [{"id": "N1", "score": 10, "entity": "Samsung", "category": "Deal",
+                            "headline": "Samsung buys Modexus for $15B", "why": "Its largest deal since 2017."}]}
+        alert = editor.to_alert(choose(reply, [item], [], self.config, room_today=12)[0], item.url)
+        self.assertEqual(alert.title, "Samsung to Buy Modexus for $14.5 Billion in AI Infrastructure Push")
+        ok = {"picks": [{"id": "N1", "score": 10, "headline": "Samsung agrees to buy Modexus for $14.5 billion",
+                         "why": "Pushes the chipmaker into AI data-center cooling."}]}
+        alert = editor.to_alert(choose(ok, [item], [], self.config, room_today=12)[0], item.url)
+        self.assertEqual(alert.title, "Samsung agrees to buy Modexus for $14.5 billion. Pushes the chipmaker into AI data-center cooling.")
+
     def test_ignores_unknown_ids_and_garbage(self):
         items = [news("Real headline about a chip deal worth $2B")]
         reply = {"picks": [{"id": "N9", "score": 10}, "junk", {"id": "N1", "score": "high"}]}

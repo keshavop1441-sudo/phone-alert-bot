@@ -1923,8 +1923,10 @@ def run_editor(
         picks = result.picks
         if result.fallback:
             LOG.warning("News editor model unavailable (%s); using the strict built-in scorer.", result.note)
-        alerts = [(_editor.to_alert(pick, _editor_link(pick.candidate.url)), pick.candidate, pick.headline)
-                  for pick in picks]
+        alerts = []
+        for pick in picks:
+            alert = _editor.to_alert(pick, _editor_link(pick.candidate.url))
+            alerts.append((alert, pick.candidate, alert.title))
 
         if dry_run and result.raw:
             print("Model scores (7+ only):")
