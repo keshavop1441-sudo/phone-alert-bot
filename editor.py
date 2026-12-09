@@ -67,7 +67,7 @@ class EditorConfig:
     max_per_day: int = 12
     window_hours: float = 3.0
     max_window_hours: float = 12.0
-    timeout: float = 60.0
+    timeout: float = 40.0
 
     @classmethod
     def from_env(cls) -> "EditorConfig":
@@ -385,9 +385,11 @@ What he follows most:
 Score each item 1-10:
 - 10: market-moving or industry-defining and already happened. Fed decision, CPI print, flagship model launch
   from a top lab, $20B+ deal, sweeping ban or export control, megacap earnings shock.
-- 8-9: important and concrete. A real product or model launch, a $1B+ deal or funding round, earnings of a
-  followed company, a court ruling or regulator action, large layoffs, a major breach or outage, official
-  memory-price moves.
+- 8-9: important and concrete news about the companies and topics above. A real product or model launch, a $1B+
+  deal or funding round, earnings, a court ruling or regulator action, layoffs of thousands of people or 10%+
+  of staff, a major breach or outage, official memory-price moves.
+- Companies outside the list above score 8+ only for market-moving events: a $10B+ deal, a large IPO, a
+  collapse or bankruptcy. Their routine layoffs, product news and smaller deals score 6 or less.
 - 6-7: real but minor or niche news.
 - 1-5: everything else, including previews ("ahead of", "awaits", "what to expect", "eyes"), daily market
   wraps and "stocks rise/fall" pieces unless the move is extreme, opinion, analysis, interviews, podcasts,
@@ -524,12 +526,18 @@ def _call_openai_compatible(config: EditorConfig, model: str, system: str, user:
         return 200, ""
 
 
-def ask_model(config: EditorConfig, system: str, user: str) -> tuple[str, dict]:
+def ask_model(
+    config: EditorConfig, system: str, user: str, *,
+    skip: frozenset[str] = frozenset(), on_failure: Callable[[str], None] | None = None,
+) -> tuple[str, dict]:
     if not config.token:
         raise ModelUnavailable("no LLM_API_KEY")
     models = list(config.models)
     if config.auto_models:
         models = list(dict.fromkeys(_listed_models(config) + models))
+    if skip:
+        # Try models that failed recently last, so one slow or overloaded model does not cost every run a minute.
+        models = [m for m in models if m not in skip] + [m for m in models if m in skip]
     call = _call_gemini if _is_gemini(config) else _call_openai_compatible
     last_error = "no model tried"
     for model in models:
@@ -538,12 +546,16 @@ def ask_model(config: EditorConfig, system: str, user: str) -> tuple[str, dict]:
         except requests.RequestException as error:
             last_error = f"{model}: {type(error).__name__}"
             LOG.warning("Editor model %s unreachable (%s).", model, type(error).__name__)
+            if on_failure:
+                on_failure(model)
             continue
         if status != 200:
             last_error = f"{model}: HTTP {status}"
             LOG.warning("Editor model %s returned HTTP %d.", model, status)
             if status in (401, 403):
                 break  # the key itself was refused; other models will refuse it too
+            if on_failure:
+                on_failure(model)
             continue
         try:
             return model, parse_json(content)
@@ -846,6 +858,11 @@ class EditorResult:
         return "built-in scorer" if self.considered else "not needed"
 
 
+def _known_failed(memory: NewsMemory) -> list[str]:
+    rows = memory.db.execute("SELECT key FROM editor_meta WHERE key LIKE 'model_failed:%'").fetchall()
+    return [key.split(":", 1)[1] for (key,) in rows]
+
+
 def review(
     news: list[Candidate],
     memory: NewsMemory,
@@ -874,8 +891,20 @@ def review(
     if not config.token:
         result.picks = rule_picks(items, sent, config, room, now)
         return result, items
+    def recently_failed(model: str) -> bool:
+        stamp = memory.get_meta(f"model_failed:{model}")
+        try:
+            return bool(stamp) and now - datetime.fromisoformat(stamp) < timedelta(hours=12)
+        except ValueError:
+            return False
+
+    candidates_models = set(config.models)
+    skip = frozenset(m for m in candidates_models | set(_known_failed(memory)) if recently_failed(m))
     try:
-        model, reply = ask_model(config, SYSTEM_PROMPT, build_user_prompt(items, sent, now))
+        model, reply = ask_model(
+            config, SYSTEM_PROMPT, build_user_prompt(items, sent, now), skip=skip,
+            on_failure=lambda name: memory.set_meta(f"model_failed:{name}", now.isoformat()),
+        )
     except ModelUnavailable as error:
         # Only clear-cut big news goes out while the model is down.
         result.fallback = True

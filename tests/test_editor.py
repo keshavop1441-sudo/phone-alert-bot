@@ -215,6 +215,17 @@ class ModelTests(unittest.TestCase):
         self.assertIn("thinkingConfig", first.kwargs["json"]["generationConfig"])
         self.assertNotIn("thinkingConfig", second.kwargs["json"]["generationConfig"])
 
+    def test_recently_failed_model_is_tried_last_and_failures_are_reported(self):
+        config = EditorConfig(token="k", models=("gemini-slow", "gemini-ok"), auto_models=False)
+        good = Mock(status_code=200)
+        good.json.return_value = {"candidates": [{"content": {"parts": [{"text": '{"picks": []}'}]}}]}
+        failed = []
+        with patch.object(editor.requests, "post", side_effect=[Mock(status_code=503), good]) as post:
+            model, _ = editor.ask_model(config, "s", "u", skip=frozenset({"gemini-slow"}), on_failure=failed.append)
+        self.assertIn("gemini-ok", post.call_args_list[0].args[0])
+        self.assertEqual(failed, ["gemini-ok"])
+        self.assertEqual(model, "gemini-slow")
+
     def test_refused_key_stops_after_one_model(self):
         config = EditorConfig(token="bad", models=("gemini-a", "gemini-b"), auto_models=False)
         with patch.object(editor.requests, "post", return_value=Mock(status_code=401)) as post:
