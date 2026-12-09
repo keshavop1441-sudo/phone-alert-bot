@@ -21,8 +21,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          curl -s https://models.github.ai/catalog/models -H "Authorization: Bearer $GH_TOKEN" \
-            | python -c "import json,sys; [print(m['id'], m.get('rate_limit_tier')) for m in json.load(sys.stdin)]"
+          curl -s -w "\nHTTP %{http_code}\n" https://models.github.ai/catalog/models -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" | head -c 3000 || true
+          echo
+          curl -s -w "\nHTTP %{http_code}\n" https://models.github.ai/inference/chat/completions -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/json" -d '{"model":"openai/gpt-4.1","messages":[{"role":"user","content":"Say OK"}],"max_tokens":5}' | head -c 1500 || true
       - run: python -m unittest discover -s tests
       - name: Editor dry run (no notifications)
         env:
