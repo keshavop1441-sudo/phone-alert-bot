@@ -406,8 +406,9 @@ Rules:
 Write for a phone lock screen:
 - "headline": plain English, at most 100 characters, says what happened, with the key name and number.
   No publisher names, no clickbait, no emojis.
-- "why": at most 110 characters, why it matters for markets or the tech industry, without repeating the
-  headline.
+- "why": at most 110 characters of context the headline lacks: what an unfamiliar company is, or the concrete
+  consequence for markets or the industry. Do not repeat the headline's words or numbers, and avoid filler like
+  "major", "significant" or "marks a". Use "" if there is nothing useful to add.
 - "entity": the main company, lab or topic (e.g. "Nvidia", "Fed", "OpenAI").
 - "category": one of {", ".join(CATEGORIES)}.
 
@@ -644,8 +645,19 @@ def _numbers(text: str) -> set[str]:
 
 
 def numbers_grounded(written: str, source: str) -> bool:
-    """True when every number the model wrote appears in the source title or summary."""
-    return _numbers(written) <= _numbers(source)
+    """True when every number the model wrote appears in the source, allowing plain rounding (11.44 -> 11.4)."""
+    available = _numbers(source)
+    for number in _numbers(written):
+        if number in available:
+            continue
+        decimals = len(number.split(".")[1]) if "." in number else 0
+        try:
+            value = float(number)
+            if not any(round(float(s), decimals) == value and float(s) != 0 for s in available):
+                return False
+        except ValueError:
+            return False
+    return True
 
 
 def _grounded(pick: Pick) -> Pick:

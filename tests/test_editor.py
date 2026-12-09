@@ -136,6 +136,10 @@ class ChooseTests(MemoryCase):
         alert = editor.to_alert(choose(ok, [item], [], self.config, room_today=12)[0], item.url)
         self.assertEqual(alert.title, "Samsung agrees to buy Modexus for $14.5 billion. Pushes the chipmaker into AI data-center cooling.")
 
+    def test_rounded_numbers_are_allowed(self):
+        self.assertTrue(editor.numbers_grounded("Melrose gets $11.4B offer", "Melrose Gets $11.44 Billion Offer"))
+        self.assertFalse(editor.numbers_grounded("Melrose gets $12B offer", "Melrose Gets $11.44 Billion Offer"))
+
     def test_ignores_unknown_ids_and_garbage(self):
         items = [news("Real headline about a chip deal worth $2B")]
         reply = {"picks": [{"id": "N9", "score": 10}, "junk", {"id": "N1", "score": "high"}]}
