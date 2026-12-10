@@ -239,7 +239,9 @@ _NTFY_FLUFF_RE = re.compile(
     r"\binvestors?\s+await\b|"
     r"\b(?:stocks?|shares?|markets?)\s+(?:have|had)\s+a\s+mixed\b|"
     r"\b(?:pwc|mckinsey|gartner|idc|deloitte)\b.{0,60}\b(?:predict(?:s|ing|ed)?|forecast(?:s|ing|ed)?|estimat\w*)|"
-    r"\bunlike an annual report\b.{0,80}\baudited\b"
+    r"\bunlike an annual report\b.{0,80}\baudited\b|"
+    r"\bwhat(?:['’]s| is) at stake\b|"
+    r"\bproblematic ai behavior\b"
     r")",
     re.I,
 )
@@ -1588,6 +1590,7 @@ _CHEAP_PHONE_LINE = re.compile(
     r"\bEMIB\b|\bFoveros\b|"
     r"\breportedly\b.{0,80}\b(?:consider|considering)\b|"
     r"\bsaid to (?:target|seek|plan|be worth|be valued)\b|"
+    r"\b(?:preparing a public stock listing|plans ipo at)\b|"
     r"\bleadership or board change\b",
     re.I,
 )
@@ -1601,6 +1604,19 @@ def phone_line_is_cheap(text: str) -> bool:
     if re.search(r"\b(?:to|of|for|with|into|about|against|over)\s+\w+(?:\.\.\.|…)\s*$", cleaned):
         return True
     if re.search(r"\bsoaring\b", cleaned, re.I) and not re.search(r"\d", cleaned):
+        return True
+    # A future hearing with no day and no result is a teaser. A dated schedule still sends.
+    if re.search(r"\b(?:will testify|to face)\b", cleaned, re.I) and re.search(r"\bhearing\b", cleaned, re.I):
+        has_day = re.search(
+            r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|"
+            r"\b\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)",
+            cleaned,
+            re.I,
+        )
+        has_result = re.search(r"\b(?:said|told|testified|asked|answered)\b", cleaned, re.I)
+        if not has_day and not has_result:
+            return True
+    if re.search(r"\b(?:another round of|set to drill|tough questioning)\b", cleaned, re.I):
         return True
     return _CHEAP_PHONE_LINE.search(cleaned) is not None
 
@@ -1711,13 +1727,20 @@ def _speakable_line(text: str) -> str:
         buyer = f"{customer}, a Singapore customer" if re.search(r"\bSingaporean\b", cleaned) else customer
         sentences = [
             f"A federal grand jury subpoenaed {company} over restricted chip shipments through {place} to {buyer}.",
-            f"{company} may face US penalties.",
         ]
         if re.search(r"\bdelayed quarterly report\b", cleaned, re.I):
             sentences.append(f"{company} filed its quarterly report late.")
         if ceo := re.search(r"\bslashed CEO (?P<ceo>.+?)['’]s salary", cleaned, re.I):
             sentences.append(f"It cut CEO {ceo.group('ceo').strip()}’s salary.")
         return " ".join(sentences)
+    hearing = re.search(
+        r"^(?P<who>.+?) to [Ff]ace (?:a )?Closed-Door Hearing on (?P<topic>.+?)"
+        r"(?:\s+[—–-]\s+What(?:['’]s| is) at stake\b.*)?$",
+        cleaned,
+    )
+    if hearing:
+        topic = hearing.group("topic").strip(" .")
+        return f"{hearing.group('who').strip()} will testify in a closed-door hearing on {topic}."
     listing = re.search(
         r"^(?P<company>[A-Z][\w.&'’-]+)\s+Plans IPO at (?P<amount>\$[\d.]+\s*Billion) Valuation"
         r"(?:,\s*Reuters Says)?\.?$",

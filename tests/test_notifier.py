@@ -20,6 +20,7 @@ from notifier import (
     _ntfy_body,
     _plain_english,
     _select_best_detail,
+    phone_line_is_cheap,
 )
 from state import AlertState, WHATSAPP_DAILY_LIMIT
 
@@ -1258,6 +1259,37 @@ class NotifierTests(unittest.TestCase):
         ))
         self.assertEqual(listing, "DeepSeek is preparing a public stock listing at a $250 billion valuation.")
         self.assertNotIn("Reuters", listing)
+        self.assertTrue(phone_line_is_cheap(listing))
+        hearing = _ntfy_body(replace(
+            ALERT,
+            entity="Nvidia",
+            category="CONTROVERSY",
+            title="Nvidia’s Jensen Huang to Face Closed-Door Hearing on China Espionage Concerns",
+            summary="What’s at stake as the Nvidia CEO testifies behind closed doors",
+        ))
+        self.assertIn("will testify in a closed-door hearing", hearing)
+        self.assertNotIn("at stake", hearing.lower())
+        self.assertTrue(phone_line_is_cheap(hearing))
+        dated = _ntfy_body(replace(
+            ALERT,
+            entity="Nvidia",
+            category="REGULATORY",
+            title="Jensen Huang scheduled to testify before Congress this week",
+            summary=(
+                "Huang will appear in a closed-door House hearing Tuesday and a public Senate hearing Thursday, "
+                "while General Counsel Tim Teter testifies Wednesday."
+            ),
+        ))
+        self.assertFalse(phone_line_is_cheap(dated))
+        leak = _ntfy_body(replace(
+            ALERT,
+            entity="Anthropic",
+            category="AI LEAK",
+            title="Anthropic's unreleased internal model reasoned about how its answers would change future training updates before post-training even started",
+            summary="A new Anthropic study finds that problematic AI behavior emerges as early as pretraining.",
+        ))
+        self.assertNotIn("problematic", leak.lower())
+        self.assertIn("training updates", leak)
         self.assertEqual(
             _plain_english("NVDA board approves a $5 billion stock buyback"),
             "Nvidia board approves a $5 billion stock buyback",
