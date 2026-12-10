@@ -1223,7 +1223,8 @@ class NotifierTests(unittest.TestCase):
             summary="Fed Raises Benchmark Rate 25 Basis Points, Predicts Another 50 in 2027",
         ))
         self.assertIn("4.00%", fed)
-        self.assertIn("2027", fed)
+        self.assertIn("basis points of rate increases in 2027", fed)
+        self.assertNotIn("Predicts Another", fed)
         self.assertNotIn("Benchmark Rate", fed)
         restated = _ntfy_body(replace(
             ALERT,
@@ -1233,6 +1234,30 @@ class NotifierTests(unittest.TestCase):
             summary="US Federal Reserve Raises Benchmark Rate 25 Basis Points",
         ))
         self.assertEqual(restated, "Fed raises 25 bp to 4.00%–4.25%")
+        wire = _ntfy_body(replace(
+            ALERT,
+            entity="Nvidia",
+            category="REGULATORY",
+            title=(
+                "Nvidia is facing potential US penalties over shipments of restricted chips in Taiwan "
+                "and a federal grand jury subpoena tied to Singaporean customer Megaspeed, the chipmaker has warned"
+            ),
+            summary="As it filed a delayed quarterly report and slashed CEO Jensen Huang’s salary.",
+        ))
+        self.assertIn("grand jury subpoenaed Nvidia", wire)
+        self.assertIn("Megaspeed, a Singapore customer", wire)
+        self.assertIn("cut CEO Jensen Huang", wire)
+        self.assertNotIn("has warned", wire)
+        self.assertNotIn("potential US penalties over shipments", wire)
+        listing = _ntfy_body(replace(
+            ALERT,
+            entity="DeepSeek",
+            category="FUNDING",
+            title="DeepSeek Plans IPO at $250 Billion Valuation, Reuters Says",
+            summary="",
+        ))
+        self.assertEqual(listing, "DeepSeek is preparing a public stock listing at a $250 billion valuation.")
+        self.assertNotIn("Reuters", listing)
         self.assertEqual(
             _plain_english("NVDA board approves a $5 billion stock buyback"),
             "Nvidia board approves a $5 billion stock buyback",

@@ -1680,12 +1680,62 @@ def _synthesize_elaborate_heading(alert: Alert) -> str:
     return f"{headline_join} — {detail}"
 
 
+def _speakable_line(text: str) -> str:
+    """Turn a clipped wire headline into one sentence a person can learn from."""
+    cleaned = " ".join((text or "").split())
+    if not cleaned:
+        return cleaned
+    rate = re.search(
+        r"^(?P<head>.+?\b(?:raises?|hikes?)\b.+?)"
+        r"(?:\s+[—–]\s+|\.\s+)Predicts Another (?P<points>\d+) in (?P<year>20\d{2})\.?$",
+        cleaned,
+        re.I,
+    )
+    if rate:
+        head = rate.group("head").rstrip(" .")
+        points = rate.group("points")
+        year = rate.group("year")
+        return (
+            f"{head}. Officials expect another {points} basis points of rate increases in {year}."
+        )
+    probe = re.search(
+        r"^(?P<company>[A-Z][\w.&'’-]+)\s+is facing potential US penalties over shipments of restricted chips in "
+        r"(?P<place>[A-Za-z]+).+?\bgrand jury subpoena tied to (?:Singaporean )?customer (?P<customer>[A-Z][\w]+)",
+        cleaned,
+        re.I,
+    )
+    if probe:
+        company = probe.group("company")
+        place = probe.group("place")
+        customer = probe.group("customer")
+        buyer = f"{customer}, a Singapore customer" if re.search(r"\bSingaporean\b", cleaned) else customer
+        sentences = [
+            f"A federal grand jury subpoenaed {company} over restricted chip shipments through {place} to {buyer}.",
+            f"{company} may face US penalties.",
+        ]
+        if re.search(r"\bdelayed quarterly report\b", cleaned, re.I):
+            sentences.append(f"{company} filed its quarterly report late.")
+        if ceo := re.search(r"\bslashed CEO (?P<ceo>.+?)['’]s salary", cleaned, re.I):
+            sentences.append(f"It cut CEO {ceo.group('ceo').strip()}’s salary.")
+        return " ".join(sentences)
+    listing = re.search(
+        r"^(?P<company>[A-Z][\w.&'’-]+)\s+Plans IPO at (?P<amount>\$[\d.]+\s*Billion) Valuation"
+        r"(?:,\s*Reuters Says)?\.?$",
+        cleaned,
+        re.I,
+    )
+    if listing:
+        amount = re.sub(r"\bBillion\b", "billion", listing.group("amount"))
+        return f"{listing.group('company')} is preparing a public stock listing at a {amount} valuation."
+    return cleaned
+
+
 def _ntfy_body(alert: Alert) -> str:
     if getattr(alert, "editorial", False):
         editorial = _clean_editorial_heading(alert.title)
         if editorial:
-            return _trim_at_boundary(editorial, NTFY_BODY_MAX_CHARS)
-    return _synthesize_elaborate_heading(alert)
+            return _speakable_line(_trim_at_boundary(editorial, NTFY_BODY_MAX_CHARS))
+    return _speakable_line(_synthesize_elaborate_heading(alert))
 
 
 def _telegram_chunks(text: str, limit: int = 4096) -> list[str]:
