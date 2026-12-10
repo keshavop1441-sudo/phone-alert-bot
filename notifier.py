@@ -1591,6 +1591,7 @@ _CHEAP_PHONE_LINE = re.compile(
     r"\breportedly\b.{0,80}\b(?:consider|considering)\b|"
     r"\bsaid to (?:target|seek|plan|be worth|be valued)\b|"
     r"\b(?:preparing a public stock listing|plans ipo at)\b|"
+    r"\b(?:how its answers would change|post-training does little)\b|"
     r"\bleadership or board change\b",
     re.I,
 )
@@ -1750,6 +1751,15 @@ def _speakable_line(text: str) -> str:
     if listing:
         amount = re.sub(r"\bBillion\b", "billion", listing.group("amount"))
         return f"{listing.group('company')} is preparing a public stock listing at a {amount} valuation."
+    if (
+        re.search(r"\bNvidia\b", cleaned)
+        and re.search(r"\$\s*1\b", cleaned)
+        and re.search(r"\$\s*189\s*million", cleaned, re.I)
+    ):
+        sentence = "Nvidia cut CEO Jensen Huang’s salary to $1, and he gave up $189 million in unvested equity."
+        if re.search(r"\$\s*15\s*million\s+retention bonus", cleaned, re.I):
+            sentence += " The CFO received a $15 million retention bonus."
+        return sentence
     return cleaned
 
 

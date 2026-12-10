@@ -1290,6 +1290,18 @@ class NotifierTests(unittest.TestCase):
         ))
         self.assertNotIn("problematic", leak.lower())
         self.assertIn("training updates", leak)
+        self.assertTrue(phone_line_is_cheap(leak))
+        pay = _ntfy_body(replace(
+            ALERT,
+            entity="Nvidia",
+            category="GOVERNANCE",
+            title="Nvidia Files Its Delayed 10-Q, Awards CFO $15 Million Retention Bonus",
+            summary="Huang to lead Nvidia for nominal $1 salary, loses $189 million in unvested equity",
+        ))
+        self.assertIn("salary to $1", pay)
+        self.assertIn("$189 million", pay)
+        self.assertIn("$15 million retention bonus", pay)
+        self.assertNotIn("10-Q", pay)
         self.assertEqual(
             _plain_english("NVDA board approves a $5 billion stock buyback"),
             "Nvidia board approves a $5 billion stock buyback",

@@ -1734,6 +1734,34 @@ class RuleTests(unittest.TestCase):
         self.assertIsNotNone(status_alert)
         self.assertEqual(status_alert.summary, "")
 
+    def test_a_pay_cut_a_halted_project_and_a_court_loss_are_news(self):
+        bonus = classify(candidate(
+            "Nvidia Files Its Delayed 10-Q, Awards CFO $15 Million Retention Bonus",
+            source="Reuters", verified=True,
+        ))
+        salary = classify(candidate(
+            "Huang to lead Nvidia for nominal $1 salary, loses $189 million in unvested equity",
+            source="Reuters", verified=True,
+        ))
+        self.assertEqual((bonus.entity, bonus.category), ("Nvidia", "GOVERNANCE"))
+        self.assertEqual((salary.entity, salary.category), ("Nvidia", "GOVERNANCE"))
+        self.assertEqual(
+            [key for key in bonus.keys if key.startswith("event:")],
+            [key for key in salary.keys if key.startswith("event:")],
+        )
+        contract = classify(candidate("Pentagon awards Amazon $10 billion cloud contract", source="Reuters", verified=True))
+        self.assertEqual((contract.entity, contract.category), ("Amazon", "DEAL / M&A"))
+        halt = classify(candidate(
+            "Nscale halts construction of $45bn Anthropic data centre",
+            source="Financial Times", verified=True,
+        ))
+        self.assertEqual((halt.entity, halt.category), ("Anthropic", "MAJOR NEWS"))
+        court = classify(candidate(
+            "Meta loses court fight against EU ban on targeted advertising",
+            source="Reuters", verified=True,
+        ))
+        self.assertEqual((court.entity, court.category), ("Meta", "REGULATORY"))
+
     def test_non_news_teaser_rejection_preserves_concrete_leaks_and_launches(self):
         # Live Run #75 exact non-news teaser MUST be rejected.
         self.assertIsNone(classify(candidate(

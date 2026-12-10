@@ -1156,7 +1156,18 @@ def _valid_link(url: str) -> bool:
 def _bypasses_daily_budget(alert: Alert) -> bool:
     if alert.category in {"EARNINGS REMINDER", "TEST"}:
         return True
-    return alert.urgency.upper() == "CRITICAL" and alert.category in TRUE_URGENT_CATEGORIES
+    if alert.urgency.upper() != "CRITICAL" or alert.category not in TRUE_URGENT_CATEGORIES:
+        return False
+    # A decision from this morning should not keep ringing on top of newer news.
+    published = alert.published_at
+    if published is not None and published.utcoffset() is not None:
+        age = utc_now() - published.astimezone(timezone.utc)
+        if age > timedelta(minutes=360):
+            return False
+    # "Sees more hikes" adds no decision. The headline that states the size can still ring.
+    if alert.category in {"FED RATE", "US INFLATION"} and not re.search(r"\d", alert.title or ""):
+        return False
+    return True
 
 
 def _alert_priority_key(alert: Alert) -> tuple[int, int, int, bool, bool]:

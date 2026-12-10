@@ -592,6 +592,11 @@ REGULATORY = (
         r"\b(?:summoned|grilled)\s+by\s+(?:congress|senators|lawmakers|parliament)\b|"
         r"\b(?:congress|senate|house|senators|lawmakers|parliament)\s+(?:summons?|grills?)\b",
     ),
+    (
+        "court-ruling",
+        r"\b(?:loses?|lost|wins?|won)\b.{0,40}\b(?:court fight|lawsuit|appeal|case|ruling)\b|"
+        r"\bcourt\b.{0,30}\b(?:upholds?|strikes down|overturns?)\b.{0,40}\b(?:ban|fine|order)\b",
+    ),
 )
 
 EARNINGS_REPORT = re.compile(
@@ -634,6 +639,14 @@ GOVERNANCE = (
     ("dividend", r"\b(?:declares?|announces?|approves?|raises?|increases?|boosts?|cuts?|reduces?|suspends?|reinstates?|initiates?)\b.{0,55}\bdividends?\b|\bdividends?\b.{0,30}\b(?:declared|raised|cut|suspended|increased|reinstated)\b"),
     ("executive-change", r"\b(?:appoints?|names?|elects?|promotes?|replaces?|ousts?|fires?|hires?|removes?|taps?|loses?|reinstates?|reinstated|rehires?|rehired)\b.{0,75}\b(?:ceo|cfo|coo|cto|president|executive|board member|director|chair(?:man|woman|person)?|chief [a-z ]{1,35} officer)\b|\b(?:ceo|cfo|coo|cto|president|executive|board member|director|chair(?:man|woman|person)?|chief [a-z ]{1,35} officer)\b.{0,55}\b(?:resigns?|retires?|steps? down|departs?|leaves?|is replaced|to leave|will leave)\b|\b(?:announc\w+|unveil\w+|nam\w+|appoint\w+)\b.{0,40}\bnew\s+leadership\b"),
     ("board", r"\bboard\b.{0,55}\b(?:appoints?|elects?|resigns?|votes? to|approves?|rejects?|expands?|forms? a (?:special|independent) committee)\b|\b(?:nominates?|adds?|appoints?|elects?)\b.{0,50}\b(?:to (?:its |the )?board|(?:new|independent) director)\b"),
+    (
+        "pay",
+        r"\b(?:salary|compensation)\b[^.]{0,30}\$\s*\d|"
+        r"\$\s*\d[^.]{0,20}\b(?:salary|compensation)\b|"
+        r"\b(?:cuts?|slashes?|reduces?|forfeits?|gives up|loses)\b[^.]{0,50}\b(?:salary|compensation|unvested equity)\b|"
+        r"\bretention bonus\b|"
+        r"\$\s*\d[\d,]*(?:\.\d+)?\s*(?:million|billion)\b[^.]{0,40}\b(?:unvested|equity|salary|compensation|bonus)\b",
+    ),
 )
 
 _CURRENCY = r"(?<![A-Za-z])(?:(?:US|AU|CA|HK|S)?\$|€|£|(?:USD|EUR|GBP)\s+\$?)"
@@ -752,6 +765,16 @@ CHIP_SUPPLY_SIGNAL = re.compile(
     rf"\b{_CHIP_SUPPLY_SUBJECT}\b.{{0,50}}\b{_CHIP_SUPPLY_EVENT}\b|"
     rf"\b(?:hikes?|raises?|lifts?|boosts?|cuts?|slashes?|lowers?)\b.{{0,35}}\b{_CHIP_SUPPLY_SUBJECT}\b.{{0,25}}\bprices?\b|"
     rf"\b(?:qualif(?:y|ies|ied)|delays?|delayed|postpones?|postponed|ramps?\s+up)\b.{{0,35}}\b{_CHIP_SUPPLY_SUBJECT}\b",
+    re.I,
+)
+_PROJECT_HALT = re.compile(
+    r"\b(?:halts?|halted|stops?|stopped|suspends?|suspended|cancels?|cancelled|shelves|shelved)\b"
+    r".{0,50}\b(?:construction|building)\b.{0,60}\bdata[- ]?cent(?:er|re)",
+    re.I,
+)
+_COMPENSATION_NOT_A_DEAL = re.compile(
+    r"\b(?:retention bonus|salary|compensation)\b|"
+    r"\bawards?\b.{0,30}\b(?:cfo|ceo|bonus)\b",
     re.I,
 )
 MAJOR_NEWS_CAPEX = re.compile(
@@ -2152,6 +2175,8 @@ def _governance_identity(family: str, text: str) -> str:
         return ""
     if family == "buyback":
         return family
+    if family == "pay":
+        return "executive-pay"
     return ""
 
 
@@ -2628,8 +2653,12 @@ def _news_match(
     ):
         # A routine dividend notice with no amount or change is not a new development.
         governance = ""
-    if governance and (entity := _issuer(title, hinted_entity, "governance", allowed_entities=allowed_entities)):
-        return entity, "GOVERNANCE", "HIGH", _governance_identity(governance, title)
+    if governance:
+        entity = _issuer(title, hinted_entity, "governance", allowed_entities=allowed_entities)
+        if not entity and governance == "pay":
+            entity = _infer_entity_from_text(title, hinted_entity, allowed_entities=allowed_entities)
+        if entity:
+            return entity, "GOVERNANCE", "HIGH", _governance_identity(governance, title)
 
     if not SPECULATIVE_EVENT.search(title) and FUNDING_IPO.search(title) and (
         entity := _issuer(title, hinted_entity, "deal", allowed_entities=allowed_entities)
@@ -2663,8 +2692,20 @@ def _news_match(
         ):
             return entity, "MAJOR NEWS", "HIGH", _capex_family(title)
 
-        if DEAL_MA.search(title) and (
-            entity := _issuer(title, hinted_entity, "deal", allowed_entities=allowed_entities)
+        if (
+            _PROJECT_HALT.search(title)
+            and _PROJECT_COST.search(title)
+            and (
+                entity := _issuer(title, hinted_entity, "major_news", allowed_entities=allowed_entities)
+                or _infer_entity_from_text(title, hinted_entity, allowed_entities=allowed_entities)
+            )
+        ):
+            return entity, "MAJOR NEWS", "HIGH", "data-center-halt"
+
+        if (
+            DEAL_MA.search(title)
+            and not _COMPENSATION_NOT_A_DEAL.search(title)
+            and (entity := _issuer(title, hinted_entity, "deal", allowed_entities=allowed_entities))
         ):
             return entity, "DEAL / M&A", "HIGH", _deal_identity(title, entity)
 
