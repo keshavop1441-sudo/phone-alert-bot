@@ -1302,6 +1302,18 @@ class NotifierTests(unittest.TestCase):
         self.assertIn("$189 million", pay)
         self.assertIn("$15 million retention bonus", pay)
         self.assertNotIn("10-Q", pay)
+        self.assertTrue(phone_line_is_cheap(pay))
+        halt = _ntfy_body(replace(
+            ALERT,
+            entity="Anthropic",
+            category="MAJOR NEWS",
+            title="Nscale halts construction of $45bn Anthropic data centre",
+            summary="Pause comes as UK start-up races to secure financing for flagship project",
+        ))
+        self.assertEqual(
+            halt,
+            "Nscale halted construction of Anthropic's $45 billion data center. Nscale is still raising the money for it.",
+        )
         self.assertEqual(
             _plain_english("NVDA board approves a $5 billion stock buyback"),
             "Nvidia board approves a $5 billion stock buyback",

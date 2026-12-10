@@ -1592,6 +1592,7 @@ _CHEAP_PHONE_LINE = re.compile(
     r"\bsaid to (?:target|seek|plan|be worth|be valued)\b|"
     r"\b(?:preparing a public stock listing|plans ipo at)\b|"
     r"\b(?:how its answers would change|post-training does little)\b|"
+    r"\b(?:salary to \$|retention bonus|unvested equity)\b|"
     r"\bleadership or board change\b",
     re.I,
 )
@@ -1759,6 +1760,21 @@ def _speakable_line(text: str) -> str:
         sentence = "Nvidia cut CEO Jensen Huang’s salary to $1, and he gave up $189 million in unvested equity."
         if re.search(r"\$\s*15\s*million\s+retention bonus", cleaned, re.I):
             sentence += " The CFO received a $15 million retention bonus."
+        return sentence
+    halt = re.search(
+        r"^(?P<builder>[A-Z][\w.&'’-]+)\s+halts construction of "
+        r"\$(?P<num>[\d.]+)\s*(?P<scale>bn|billion)\s+(?P<owner>[A-Z][\w.&'’-]+)\s+"
+        r"data cent(?:er|re)\b",
+        cleaned,
+        re.I,
+    )
+    if halt:
+        sentence = (
+            f"{halt.group('builder')} halted construction of {halt.group('owner')}'s "
+            f"${halt.group('num')} billion data center."
+        )
+        if re.search(r"\bsecur(?:e|ing)\s+financing\b", cleaned, re.I):
+            sentence += f" {halt.group('builder')} is still raising the money for it."
         return sentence
     return cleaned
 
