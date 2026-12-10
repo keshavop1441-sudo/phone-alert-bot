@@ -1197,6 +1197,42 @@ class NotifierTests(unittest.TestCase):
             "Nvidia said its quarterly report is late because its own checks on the books failed.",
         )
         self.assertNotIn("material weakness", late_checks.lower())
+
+        subpoena = _ntfy_body(replace(
+            ALERT,
+            entity="Nvidia",
+            category="REGULATORY",
+            title="Nvidia says it was subpoenaed over Megaspeed in delayed financial filing",
+            summary=(
+                "The delayed 10-Q cites a material weakness in internal controls over financial reporting. "
+                "SEC, DOJ and Commerce are investigating matters related to Megaspeed."
+            ),
+        ))
+        self.assertIn("Megaspeed", subpoena)
+        self.assertIn("subpoena", subpoena.lower())
+        self.assertNotEqual(
+            subpoena,
+            "Nvidia told regulators its quarterly report is late because its own checks on the books failed.",
+        )
+
+        fed = _ntfy_body(replace(
+            ALERT,
+            entity="Fed Rate",
+            category="FED RATE",
+            title="Fed raises 25 bp to 4.00%–4.25%",
+            summary="Fed Raises Benchmark Rate 25 Basis Points, Predicts Another 50 in 2027",
+        ))
+        self.assertIn("4.00%", fed)
+        self.assertIn("2027", fed)
+        self.assertNotIn("Benchmark Rate", fed)
+        restated = _ntfy_body(replace(
+            ALERT,
+            entity="Fed Rate",
+            category="FED RATE",
+            title="Fed raises 25 bp to 4.00%–4.25%",
+            summary="US Federal Reserve Raises Benchmark Rate 25 Basis Points",
+        ))
+        self.assertEqual(restated, "Fed raises 25 bp to 4.00%–4.25%")
         self.assertEqual(
             _plain_english("NVDA board approves a $5 billion stock buyback"),
             "Nvidia board approves a $5 billion stock buyback",

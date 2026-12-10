@@ -235,7 +235,9 @@ _NTFY_FLUFF_RE = re.compile(
     r"\b(?:this allows us to simplify the options|new innovations build on|left many spooked)\b|"
     r"\benhance\b.{0,80}\bcompliance programs\b.{0,90}\benabling deep integration\b|"
     r"\bwhen\b.{0,50}\b(?:launched|founded|started)\s+in\s+(?:19|20)\d{2}\b|"
-    r"(?:^|\s)\bplus\s*:|"
+    r"(?:^|\s)\bplus\s*[:,]|"
+    r"\binvestors?\s+await\b|"
+    r"\b(?:stocks?|shares?|markets?)\s+(?:have|had)\s+a\s+mixed\b|"
     r"\b(?:pwc|mckinsey|gartner|idc|deloitte)\b.{0,60}\b(?:predict(?:s|ing|ed)?|forecast(?:s|ing|ed)?|estimat\w*)|"
     r"\bunlike an annual report\b.{0,80}\baudited\b"
     r")",
@@ -1027,6 +1029,39 @@ def _ntfy_content_words(text: str) -> set[str]:
     return words
 
 
+def _restated_decision_clause(headline: str, sentence: str) -> str:
+    """A second headline of the same rate move is not an explanation. Keep the new number."""
+    if not re.search(r"\b(?:raises?|raised|hikes?|hiked|cuts?|cut)\b", headline or "", re.I):
+        return ""
+    if not re.search(r"\b(?:raises?|raised|hikes?|hiked|cuts?|cut)\b", sentence or "", re.I):
+        return ""
+    parts = re.split(r"[,;]\s+", sentence or "", maxsplit=1)
+    if len(parts) < 2:
+        return ""
+    clause = parts[1].strip(" ,;:-–—")
+    if len(clause) < 12:
+        return ""
+    headline_nums = set(re.findall(r"\d+(?:\.\d+)?", headline or ""))
+    clause_nums = set(re.findall(r"\d+(?:\.\d+)?", clause))
+    if not clause_nums - headline_nums:
+        return ""
+    if clause[0].isalpha() and clause[0].islower():
+        clause = f"{clause[0].upper()}{clause[1:]}"
+    if clause[-1] not in ".!?":
+        clause = f"{clause}."
+    return clause
+
+
+def _plain_rewrite_hides_the_event(title: str, plain: str) -> bool:
+    """A plain filing sentence must not erase a named subpoena, probe, or fine."""
+    specific = re.compile(
+        r"\b(?:subpoena(?:ed)?|grand jury|megaspeed|investigat\w+|penalt\w+|"
+        r"department of justice|department of commerce|\$\s?\d)\b",
+        re.I,
+    )
+    return bool(specific.search(title or "")) and not bool(specific.search(plain or ""))
+
+
 def _novel_clause(headline: str, sentence: str) -> str:
     """Keep the part of a lede that adds a fact the headline does not already state."""
     headline_words = _ntfy_content_words(headline)
@@ -1445,6 +1480,17 @@ def _select_best_detail(
         if _has_broken_quotes(raw_sentence):
             continue
         sentence = _rewrite_first_person_detail(_plain_english(raw_sentence))
+        if re.search(r"\b(?:raises?|raised|hikes?|hiked|cuts?|cut)\b", headline, re.I) and re.search(
+            r"\b(?:raises?|raised|hikes?|hiked|cuts?|cut)\b", sentence, re.I,
+        ):
+            restated = _restated_decision_clause(headline, sentence)
+            if restated:
+                sentence = restated
+            else:
+                headline_nums = set(re.findall(r"\d+(?:\.\d+)?", headline))
+                sentence_nums = set(re.findall(r"\d+(?:\.\d+)?", sentence))
+                if not sentence_nums - headline_nums:
+                    continue
         if len(sentence) < 20:
             continue
         if sentence.rstrip(' "\'”’').endswith(":"):
@@ -1540,7 +1586,9 @@ _CHEAP_PHONE_LINE = re.compile(
     r"\bpackaging push\b|"
     r"\baccelerat(?:e|es|ing) development\b|"
     r"\bEMIB\b|\bFoveros\b|"
-    r"\breportedly\b.{0,80}\b(?:consider|considering)\b",
+    r"\breportedly\b.{0,80}\b(?:consider|considering)\b|"
+    r"\bsaid to (?:target|seek|plan|be worth|be valued)\b|"
+    r"\bleadership or board change\b",
     re.I,
 )
 
@@ -1552,13 +1600,15 @@ def phone_line_is_cheap(text: str) -> bool:
         return True
     if re.search(r"\b(?:to|of|for|with|into|about|against|over)\s+\w+(?:\.\.\.|…)\s*$", cleaned):
         return True
+    if re.search(r"\bsoaring\b", cleaned, re.I) and not re.search(r"\d", cleaned):
+        return True
     return _CHEAP_PHONE_LINE.search(cleaned) is not None
 
 
 def _synthesize_elaborate_heading(alert: Alert) -> str:
     """Build ONE single cohesive, elaborate, plain-English heading (<= 320 chars, zero newlines)."""
     plain = plain_event_text(getattr(alert, "entity", ""), f"{alert.title} {getattr(alert, 'summary', '') or ''}")
-    if plain:
+    if plain and not _plain_rewrite_hides_the_event(alert.title or "", plain):
         return _trim_at_boundary(plain, NTFY_BODY_MAX_CHARS)
     headline = _clean_ntfy_headline(alert.title) or f"{alert.entity} {alert.category} update"
     if re.search(r"\bmajor corporate event\b", headline, re.I):

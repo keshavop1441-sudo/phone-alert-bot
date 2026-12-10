@@ -1264,8 +1264,16 @@ def _hourly_delivery_key(alert: Alert, now: datetime) -> tuple:
     elif published is None:
         fresh = 0
     # A rate decision that states the size beats "Fed hikes rates" with no number.
+    # A probe that names the agencies beats "was subpoenaed" with no names.
     names_the_figure = 0
-    if alert.category in {"FED RATE", "US INFLATION"} and not re.search(r"\d", alert.title or ""):
+    title = alert.title or ""
+    if alert.category in {"FED RATE", "US INFLATION"} and not re.search(r"\d", title):
+        names_the_figure = 1
+    elif alert.category == "REGULATORY" and not re.search(
+        r"\b(?:sec\b|doj|justice department|commerce department|department of commerce|grand jury|\$\s?\d)\b",
+        title,
+        re.I,
+    ):
         names_the_figure = 1
     return (fresh, *_alert_priority_key(alert), names_the_figure)
 
