@@ -1314,6 +1314,14 @@ class NotifierTests(unittest.TestCase):
             halt,
             "Nscale halted construction of Anthropic's $45 billion data center. Nscale is still raising the money for it.",
         )
+        court = _ntfy_body(replace(
+            ALERT,
+            entity="Meta",
+            category="REGULATORY",
+            title="Meta loses court fight against EU ban on targeted advertising",
+            summary="",
+        ))
+        self.assertEqual(court, "Meta lost a court fight against the EU ban on targeted advertising.")
         self.assertEqual(
             _plain_english("NVDA board approves a $5 billion stock buyback"),
             "Nvidia board approves a $5 billion stock buyback",

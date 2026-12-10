@@ -498,11 +498,32 @@ def _stored_repeat(state: AlertState, channel: str, alert: Alert, now: datetime)
 
 def _phone_alert_is_pointless(alert: Alert, line: str) -> bool:
     """A mis-tagged company, a follow-on, or a cheap line does not get the hour."""
+    if alert.category in {"FED RATE", "US INFLATION"} and not re.search(r"\d", alert.title or ""):
+        return True
+    blob = f"{alert.title} {getattr(alert, 'summary', '')} {line}"
+    if re.search(r"\bhalts?\s+construction\b", blob, re.I) and re.search(
+        r"\bfinancing\b|\braising the money\b", blob, re.I,
+    ):
+        return True
     return (
         alert_actor_is_wrong(alert)
         or _pointless_follow_on(alert.title)
         or phone_line_is_cheap(line)
     )
+
+
+def _stale_repeat(alert: Alert, now: datetime) -> bool:
+    """A rate decision or chip probe from this morning does not fill a later hour."""
+    published = alert.published_at
+    if published is None or published.utcoffset() is None:
+        return False
+    if now - published.astimezone(timezone.utc) <= timedelta(minutes=360):
+        return False
+    if alert.category in {"FED RATE", "US INFLATION"}:
+        return True
+    return alert.category == "REGULATORY" and bool(re.search(
+        r"\b(?:subpoena|megaspeed|investigat)\b", alert.title or "", re.I,
+    ))
 
 
 def _uses_story_dedup(alert: Alert) -> bool:
@@ -1650,6 +1671,9 @@ def deliver(
             if limited and alert.category in _COMMENTARY_CATEGORIES:
                 counts.importance_filtered += 1
                 continue
+            if _stale_repeat(alert, now):
+                counts.importance_filtered += 1
+                continue
             if limited and news_count >= poll_allowance:
                 counts.capped += 1
                 continue
@@ -1744,6 +1768,9 @@ def deliver(
                 counts.capped += 1
                 continue
             if _daily_news_limit(alert) is not None and alert.category in _COMMENTARY_CATEGORIES:
+                counts.importance_filtered += 1
+                continue
+            if _daily_news_limit(alert) is not None and _stale_repeat(alert, now):
                 counts.importance_filtered += 1
                 continue
             daily_limit = _daily_news_limit(alert)

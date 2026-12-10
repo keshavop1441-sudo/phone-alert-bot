@@ -1776,6 +1776,16 @@ def _speakable_line(text: str) -> str:
         if re.search(r"\bsecur(?:e|ing)\s+financing\b", cleaned, re.I):
             sentence += f" {halt.group('builder')} is still raising the money for it."
         return sentence
+    court = re.search(
+        r"^(?P<who>[A-Z][\w.&'’/ -]+?)\s+loses court fight against (?P<what>.+?)\.?$",
+        cleaned,
+        re.I,
+    )
+    if court:
+        what = court.group("what").strip()
+        if what.lower().startswith("eu "):
+            what = "the EU " + what[3:]
+        return f"{court.group('who').strip()} lost a court fight against {what}."
     return cleaned
 
 
