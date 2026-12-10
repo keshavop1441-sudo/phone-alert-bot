@@ -118,6 +118,40 @@ _CONCRETE_PRODUCT_ANCHOR = re.compile(
     r"priced?|delays?|delayed|shortage|sold\s+out)\b",
     re.I,
 )
+# A lab post about its own safeguards, with no measured result, is not news.
+_COMPANY_SAFETY_STATEMENT = re.compile(
+    r"\b(?:losing\s+control\s+of\s+ai|"
+    r"(?:safety|alignment)\s+(?:eval(?:uation)?s?|report|framework|findings|principles|policy|commitments|team)|"
+    r"system\s+card|model\s+card|responsible\s+scaling|"
+    r"interventions?\s+to\s+(?:help\s+)?(?:prevent|limit|reduce)|"
+    r"prevent(?:ing)?\s+(?:[\w-]+\s+){0,3}harm|"
+    r"limit(?:ing)?\s+potentially\s+harmful|"
+    r"violence-related\s+harm|"
+    r"safety\s+evals?)\b",
+    re.I,
+)
+_MEASURED_FINDING = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:%|percent|points?|hours?|minutes?)\b|"
+    r"\$\s?\d|"
+    r"\b(?:swe[- ]bench|gpqa|aime|mmlu|arc[- ]agi|livecodebench|lmarena)\b|"
+    r"\b(?:replicated|replication|exfiltrated|jailbroke|bypassed|autonomously)\b|"
+    r"\b(?:fine[ds]?|banned|ordered|subpoena(?:ed)?|sued|verdict)\b",
+    re.I,
+)
+# "Dollar firms after the Fed hike" and "dot plot explained" restate a decision.
+_MARKET_REACTION = re.compile(
+    r"^(?:(?:the|u\.s\.)\s+)?(?:dollar|yen|euro|pound|yuan|stocks?|shares?|yields?|"
+    r"treasur(?:y|ies)|equities|s&p(?:\s*500)?|nasdaq|dow|wall street|markets?|"
+    r"investors?|major indices)\b|"
+    r"\b(?:explained|explainer|charting)\b|"
+    r"\bwhat (?:it|this|the \w+(?: \w+){0,3}) signals\b",
+    re.I,
+)
+_MARKET_SCENE = re.compile(
+    r"^(?:major\s+)?(?:indices|stocks?|shares?|markets?|investors?)\b|"
+    r"\b(?:indices|stocks?|shares?|markets?|investors?)\b.{0,100}\b(?:await|waiting for|ahead of)\b",
+    re.I,
+)
 _OFFERING_RE = re.compile(
     r"(?P<company>[A-Z][A-Za-z0-9.&'’-]+(?:,\s+Inc\.?)?)\s+"
     r"(?:completed|closed|priced)\s+its\s+"
@@ -2061,6 +2095,11 @@ def _money_fact(text: str) -> str:
 
 def _fact_keys(category: str, family: str, text: str) -> tuple[str, ...]:
     """A later headline can send when it adds a number or a court step the first alert lacked."""
+    if category == "REGULATORY" and "chip-probe" in (family or ""):
+        money = _money_fact(text)
+        if not money:
+            return ()
+        return (f"fact:{_digest(family + '|' + money)}",)
     if category not in {"DEAL / M&A", "MAJOR NEWS", "FUNDING"} or not family:
         return ()
     found = []
@@ -2123,6 +2162,8 @@ def _macro_or_voice_match(title: str, hinted_entity: str, verified: bool, source
         re.search(r"\b(?:issues? )?fomc statement\b", title, re.I)
         or (FED_CONFIRMED_DECISION.search(title) and not FED_SPECULATION.search(title))
     ):
+        if _MARKET_REACTION.search(title):
+            return None
         return "Fed Rate", "FED RATE", "CRITICAL", "fomc-decision"
     if verified and hinted_entity == "US Inflation" and re.search(
         r"\b(?:consumer price index|cpi|inflation)\b", title, re.I
@@ -2208,6 +2249,8 @@ def _macro_or_voice_match(title: str, hinted_entity: str, verified: bool, source
         and not MACRO_FORECAST_HEADLINE.search(decision_text)
         and not MACRO_PREVIEW_NOISE.search(decision_text)
     ):
+        if _MARKET_REACTION.search(title):
+            return None
         family = "fomc-decision" if decision else "fed-policy"
         return "Fed Rate", "FED RATE", "CRITICAL", family
     return None
@@ -2362,6 +2405,36 @@ _COMMENTARY_FRAME = re.compile(
 )
 
 
+def _blocked_safety_statement(text: str) -> bool:
+    """A company's own safety post, with no measured result, teaches nothing."""
+    head = re.split(r"(?<=[.!?])\s+", " ".join((text or "").split()).strip(), maxsplit=1)[0]
+    if not head or not _COMPANY_SAFETY_STATEMENT.search(head):
+        return False
+    if _MEASURED_FINDING.search(head):
+        return False
+    if _model_identity(head) and re.search(
+        r"\b(?:available|rolling out|shipping|now live|priced|launch(?:es|ed)?|releas(?:e|es|ed))\b",
+        head,
+        re.I,
+    ):
+        return False
+    return True
+
+
+def _orphan_fragment(title: str, entity: str) -> bool:
+    """A mid-article sentence that never names who acted is not a headline."""
+    if entity in {
+        "Fed Rate", "US Inflation", "AI Policy", "Memory Prices",
+        "Donald Trump", "Jim Cramer", "Michael Burry",
+    }:
+        return False
+    if entity in ENTITY_PATTERNS and ENTITY_PATTERNS[entity].search(title or ""):
+        return False
+    if re.search(r"\$\s?\d|\b\d+(?:\.\d+)?\s*(?:%|percent|billion|million)\b", title or "", re.I):
+        return False
+    return bool(re.match(r"^(?:the|a|an|its|their|these|those)\b", title or "", re.I))
+
+
 def _cheap_explainer(text: str) -> bool:
     """A why-piece, vibe, or guess is not the one thing that happened."""
     cleaned = " ".join((text or "").split()).strip()
@@ -2509,13 +2582,19 @@ def _news_match(
     if regulatory == "controls-review" and SPECULATIVE_EVENT.search(main_clause):
         # "May delay a filing" is not a disclosed review or a missed report.
         regulatory = ""
-    if regulatory == "congress-testimony" and re.match(r"^(?:as|while|amid|during)\b", main_clause, re.I):
+    if regulatory == "congress-testimony" and re.match(
+        r"^(?:as|while|amid|during|testifying|speaking|appearing)\b", main_clause, re.I,
+    ):
         # Testimony used as a scene setter is not itself a new hearing or subpoena.
         _, _, remainder = main_clause.partition(",")
         regulatory = _match(REGULATORY, remainder) if remainder else ""
+    if regulatory and _MARKET_SCENE.search(main_clause):
+        regulatory = ""
     if regulatory and _COMMENTARY_FRAME.search(main_clause):
         # An interview about a filing is not a new filing.
         regulatory = ""
+    if regulatory and re.search(r"\bmegaspeed\b", main_clause, re.I):
+        regulatory = "chip-probe"
     if regulatory and (entity := _issuer(main_clause, hinted_entity, "regulatory", allowed_entities=allowed_entities)):
         return entity, "REGULATORY", "CRITICAL", f"reg:{regulatory}"
 
@@ -2557,6 +2636,8 @@ def _news_match(
     ):
         return entity, "FUNDING", "HIGH", "ipo"
 
+    if _blocked_safety_statement(title):
+        return None
     entity = _issuer(title, hinted_entity, "releases", allowed_entities=allowed_entities)
     if entity and (ai_result := _ai_match(entity, title, verified=verified)):
         return ai_result
@@ -2657,6 +2738,8 @@ def _news_ai_research_match(
         return None
     if not NEWS_AI_RESEARCH.search(title):
         return None
+    if _blocked_safety_statement(title):
+        return None
     entity = _issuer(title, hinted_entity, "releases", allowed_entities=allowed_entities)
     if not entity:
         comparison = RESEARCH_COMPARISON_VERB.search(title)
@@ -2734,6 +2817,11 @@ def _ai_match(entity: str, story: str, *, verified: bool = False) -> tuple[str, 
         and not _vague_unnamed_benefit(story)
         and AI_RELEASE.search(story)
     ):
+        if (
+            re.search(r"\bapproach\b", story, re.I)
+            and not (named_model or TRACKED_AI_PRODUCT.search(story) or _CONCRETE_PRODUCT_ANCHOR.search(story))
+        ):
+            return None
         if named_model or AI_MODEL_TERMS.search(story):
             return entity, "AI RELEASE", "HIGH", f"model:{named_model}" if named_model else ""
         if entity in AI_ENTITIES and not (
@@ -2765,6 +2853,8 @@ def _social_ai_match(entity: str, story: str) -> tuple[str, str, str, str] | Non
         return entity, "AI PRICING", "HIGH", "ai-pricing"
     if SOCIAL_OUTAGE.search(story):
         return entity, "AI OUTAGE", "HIGH", ""
+    if _blocked_safety_statement(story):
+        return None
     named_model = _model_identity(story)
     if _named_model_retirement(entity, story, named_model) and not SOCIAL_RETROSPECTIVE.search(story):
         return entity, "AI RELEASE", "HIGH", f"model:{named_model}"
@@ -3571,6 +3661,8 @@ def classify(
         display_title = f"{issuer} introduced {display_title.removeprefix('Introducing ')}"
     if shipment and not candidate.verified and not re.search(r"\b(?:reports?|reported|reportedly)\b", title, re.I):
         display_title = _format_oneliner(f"{display_title}, {candidate.source} reports")
+    if _orphan_fragment(display_title, entity):
+        return None
     # Changelog bullets link to a shared page. Its root URL cannot identify a release.
     keys = [] if changelog_entry else [f"url:{_digest(url)}"]
     if candidate.kind not in {"filing", "status"}:

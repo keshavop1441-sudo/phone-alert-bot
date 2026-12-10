@@ -1500,11 +1500,14 @@ class RuleTests(unittest.TestCase):
             summary="A third-party safety evaluation of DeepSeek's flagship V4 Pro model highlighted new control risks. The post DeepSeek appeared first on SCMP",
             url="https://example.org/r5",
         ))
-        self.assertIsNotNone(ds_scmp)
-        self.assertEqual((ds_scmp.entity, ds_scmp.category), ("DeepSeek", "AI RESEARCH"))
-        self.assertTrue(event_keys(ds_scmp))
-        self.assertIn("V4 Pro", ds_scmp.summary)
-        self.assertNotIn("appeared first on", ds_scmp.summary)
+        self.assertIsNone(ds_scmp)
+        measured = classify(candidate(
+            "DeepSeek V4 Pro beats GPT-5 on SWE-bench",
+            source="South China Morning Post",
+            url="https://example.org/r5b",
+        ))
+        self.assertIsNotNone(measured)
+        self.assertEqual((measured.entity, measured.category), ("DeepSeek", "AI RESEARCH"))
 
         for research_noise, src in (
             ("How to implement Google's DeepCrossAttention in PyTorch", "Hacker News"),
@@ -1623,6 +1626,51 @@ class RuleTests(unittest.TestCase):
         ):
             with self.subTest(blocked_fallback=blocked_fallback_title):
                 self.assertIsNone(classify(candidate(blocked_fallback_title, summary=fb_summary, source=src)))
+
+    def test_safety_statements_and_recaps_do_not_take_a_phone_slot(self):
+        for title in (
+            "OpenAI and Moonshot partner to introduce earlier interventions to help prevent violence-related harm",
+            "OpenAI announces ChatGPT interventions to limit potentially harmful situations",
+            "Dollar Firms as Fed Hikes Rates, Signals Further Tightening",
+            "Fed Dot Plot Explained: What It Signals for Interest Rates in 2027",
+            "Charting the Fed's New Dot Plot After Interest Rate Hike",
+            "S&P 500 finishes near flat after Fed raises rates, flags more hikes",
+            "Major indices bounce between small gains and losses as investors await deadline for Nvidia’s delayed quarterly report",
+            "Meta brings the foundation model approach behind modern AI to brain research",
+            "Testifying before Congress, Nvidia general counsel Tim Teter says its new GINS team will move faster than reporters",
+        ):
+            with self.subTest(title=title):
+                self.assertIsNone(classify(candidate(title, source="Reuters")))
+        fragment = classify(candidate(
+            "The two processes are connected through selected records from real-world operation and updated model weights.",
+            source="Reuters",
+            entity="SK Hynix",
+            verified=True,
+        ))
+        self.assertIsNone(fragment)
+        decision = classify(candidate("Fed raises rates by 25 basis points to 4.00%"))
+        self.assertIsNotNone(decision)
+        self.assertEqual(decision.category, "FED RATE")
+        subpoena = classify(candidate(
+            "Nvidia says it was subpoenaed over Megaspeed in delayed financial filing",
+            source="Reuters",
+        ))
+        filing = classify(candidate(
+            "Nvidia says in delayed 10-Q that SEC, DOJ and Commerce are investigating matters related to Megaspeed",
+            source="Bloomberg",
+        ))
+        self.assertIsNotNone(subpoena)
+        self.assertIsNotNone(filing)
+        self.assertEqual(
+            {key for key in subpoena.keys if key.startswith("event:")},
+            {key for key in filing.keys if key.startswith("event:")},
+        )
+        hearing = classify(candidate(
+            "Jensen Huang scheduled to testify before Congress this week",
+            source="The Verge",
+        ))
+        self.assertIsNotNone(hearing)
+        self.assertEqual(hearing.category, "REGULATORY")
 
     def test_social_recall_upgrades_and_weekly_digest_suppression(self):
         # @btibor91 weekly roundup MUST be suppressed

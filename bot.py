@@ -1263,7 +1263,11 @@ def _hourly_delivery_key(alert: Alert, now: datetime) -> tuple:
             fresh = 0
     elif published is None:
         fresh = 0
-    return (fresh, *_alert_priority_key(alert))
+    # A rate decision that states the size beats "Fed hikes rates" with no number.
+    names_the_figure = 0
+    if alert.category in {"FED RATE", "US INFLATION"} and not re.search(r"\d", alert.title or ""):
+        names_the_figure = 1
+    return (fresh, *_alert_priority_key(alert), names_the_figure)
 
 
 def _fuse_sibling_summaries(alerts: list[Alert]) -> list[Alert]:
