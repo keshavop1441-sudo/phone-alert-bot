@@ -12,6 +12,7 @@ from time import sleep, time
 from typing import TYPE_CHECKING
 from unicodedata import category
 from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
 
 import requests
 
@@ -1706,6 +1707,27 @@ def _whatsapp_source_url(value: str) -> str:
     return ""
 
 
+NTFY_SEQUENCE_ID = re.compile(r"^[-_A-Za-z0-9]{1,64}$")
+NTFY_DELETE_TIMEOUT_SECONDS = 5.0
+
+
+def _new_ntfy_sequence_id() -> str:
+    """A fresh ID per alert; reusing a deleted ID would bring that alert back on the phone."""
+    return "a" + uuid4().hex[:20]
+
+
+def _ntfy_message_url(topic_url: str, seq_id: str) -> str:
+    return topic_url.rstrip("/") + "/" + seq_id
+
+
+def _ntfy_actions(delete_url: str, token: str = "") -> str:
+    """One "Done" button: the phone itself sends DELETE for this alert, removing it from the drawer and the app."""
+    action = f"http, Done, {delete_url}, method=DELETE, clear=true"
+    if token and not re.search(r'[,;"\'\s]', token):
+        action += f", headers.Authorization=Bearer {token}"
+    return action
+
+
 class Notifier:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -1869,6 +1891,11 @@ class Notifier:
             if url:
                 url.encode("ascii")
                 headers["X-Click"] = url
+            seq_id = _new_ntfy_sequence_id()
+            delete_url = _ntfy_message_url(self.settings.ntfy_url, seq_id)
+            delete_url.encode("ascii")
+            headers["X-Sequence-ID"] = seq_id
+            headers["X-Actions"] = _ntfy_actions(delete_url, self.settings.ntfy_token)
             body = _ntfy_body(alert).encode("utf-8")
         except (UnicodeEncodeError, ValueError):
             raise DeliveryError("ntfy alert could not be formatted.", uncertain=False, per_alert=True) from None
@@ -1883,6 +1910,7 @@ class Notifier:
                     attempt = self._reserve_ntfy_attempt(state, self.settings.ntfy_url)
                 except NtfyLimitError as error:
                     raise DeliveryDeferred(str(error), uncertain=False) from None
+                state.record_ntfy_sent(seq_id, self.settings.ntfy_url, time())
                 try:
                     post_attempted = True
                     response = self._post(
@@ -1895,12 +1923,79 @@ class Notifier:
                 except DeliveryError as error:
                     if not error.uncertain:
                         state.reject_ntfy_attempt(attempt)
+                        state.forget_ntfy_sent(seq_id)
                     raise
         except (sqlite3.Error, OSError):
             raise DeliveryError("ntfy safety state is unavailable.", uncertain=post_attempted) from None
 
         if response.get("event") != "message" or not response.get("id"):
             raise DeliveryError("ntfy returned an unconfirmed response.", uncertain=True)
+
+    def cleanup_ntfy(self, *, dry_run: bool = False, now: float | None = None) -> tuple[int, int, int]:
+        """Delete this bot's ntfy alerts older than NTFY_DELETE_AFTER_HOURS from the phone.
+
+        Returns (deleted, failed, due). Never raises; a dry run only counts what is due.
+        """
+        settings = self.settings
+        hours = getattr(settings, "ntfy_delete_after_hours", 0)
+        cap = getattr(settings, "ntfy_delete_max_per_run", 0)
+        if "ntfy" not in settings.notification_channels or not settings.ntfy_url or hours <= 0 or cap <= 0:
+            return 0, 0, 0
+        if dry_run and not settings.state_path.exists():
+            return 0, 0, 0
+        clock = time() if now is None else now
+        deleted = failed = 0
+        due: list[str] = []
+        headers = {"Authorization": f"Bearer {settings.ntfy_token}"} if settings.ntfy_token else {}
+        timeout = min(float(settings.http_timeout), NTFY_DELETE_TIMEOUT_SECONDS)
+        try:
+            with AlertState(settings.state_path) as state:
+                due = state.ntfy_due_for_delete(settings.ntfy_url, clock - hours * 3600, cap)
+                if dry_run:
+                    if due:
+                        LOG.info("Dry run: %d old ntfy alert(s) would be removed from the phone.", len(due))
+                    return 0, 0, len(due)
+                for seq_id in due:
+                    if not NTFY_SEQUENCE_ID.match(seq_id):
+                        state.mark_ntfy_deleted(seq_id, clock)
+                        continue
+                    try:
+                        attempt = self._reserve_ntfy_attempt(state, settings.ntfy_url)
+                    except NtfyLimitError:
+                        LOG.info("ntfy rate budget reached; remaining old alerts will be removed next run.")
+                        break
+                    try:
+                        response = requests.delete(
+                            _ntfy_message_url(settings.ntfy_url, seq_id),
+                            headers=headers,
+                            timeout=timeout,
+                            allow_redirects=False,
+                        )
+                    except requests.exceptions.ConnectTimeout:
+                        state.reject_ntfy_attempt(attempt)
+                        failed += 1
+                        continue
+                    except requests.exceptions.RequestException:
+                        failed += 1
+                        continue
+                    status = response.status_code
+                    if 200 <= status < 300 or status in {404, 410}:
+                        state.mark_ntfy_deleted(seq_id, clock)
+                        deleted += 1
+                        continue
+                    failed += 1
+                    if status == 429:
+                        break
+                    if 400 <= status < 500:
+                        state.reject_ntfy_attempt(attempt)
+        except Exception as error:  # cleanup must never break a poll
+            LOG.warning("ntfy cleanup stopped early (%s).", type(error).__name__)
+        if due:
+            LOG.info(
+                "ntfy cleanup: removed %d old alert(s) from the phone, %d failed, %d due (older than %dh).",
+                deleted, failed, len(due), hours,
+            )
+        return deleted, failed, len(due)
 
     def check_whatsapp_sender(self) -> None:
         try:

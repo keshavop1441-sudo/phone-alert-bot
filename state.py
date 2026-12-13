@@ -379,6 +379,52 @@ class AlertState:
         with self.db:
             self.db.execute("UPDATE ntfy_attempts SET possibly_sent = 0 WHERE id = ?", (attempt,))
 
+    def _ntfy_sent_table(self) -> None:
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS ntfy_sent (
+                seq_id TEXT PRIMARY KEY,
+                topic_hash TEXT NOT NULL,
+                sent_at REAL NOT NULL,
+                deleted_at REAL
+            )"""
+        )
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS ntfy_sent_pending ON ntfy_sent(topic_hash, deleted_at, sent_at)"
+        )
+
+    def record_ntfy_sent(self, seq_id: str, topic_url: str, sent_at: float) -> None:
+        """Remember a published ntfy sequence ID so the alert can be deleted from the phone later."""
+        with self._lock, self.db:
+            self._ntfy_sent_table()
+            self.db.execute(
+                "INSERT OR REPLACE INTO ntfy_sent VALUES (?, ?, ?, NULL)", (seq_id, _hash(topic_url), sent_at)
+            )
+
+    def forget_ntfy_sent(self, seq_id: str) -> None:
+        with self._lock, self.db:
+            self._ntfy_sent_table()
+            self.db.execute("DELETE FROM ntfy_sent WHERE seq_id = ?", (seq_id,))
+
+    def ntfy_due_for_delete(self, topic_url: str, cutoff: float, limit: int) -> list[str]:
+        """Sequence IDs on this topic sent at or before cutoff and not yet deleted, oldest first."""
+        with self._lock, self.db:
+            self._ntfy_sent_table()
+            rows = self.db.execute(
+                "SELECT seq_id FROM ntfy_sent WHERE topic_hash = ? AND deleted_at IS NULL AND sent_at <= ? "
+                "ORDER BY sent_at LIMIT ?",
+                (_hash(topic_url), cutoff, max(0, limit)),
+            ).fetchall()
+        return [row[0] for row in rows]
+
+    def mark_ntfy_deleted(self, seq_id: str, deleted_at: float) -> None:
+        with self._lock, self.db:
+            self._ntfy_sent_table()
+            self.db.execute("UPDATE ntfy_sent SET deleted_at = ? WHERE seq_id = ?", (deleted_at, seq_id))
+            # Keep deleted rows for a week (a reused ID would revive a deleted alert), then drop them.
+            self.db.execute(
+                "DELETE FROM ntfy_sent WHERE deleted_at IS NOT NULL AND deleted_at <= ?", (deleted_at - 7 * 86400,)
+            )
+
     def telegram_baseline(self) -> datetime | None:
         self.db.execute("CREATE TABLE IF NOT EXISTS bot_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         row = self.db.execute("SELECT value FROM bot_settings WHERE key = 'telegram_baseline'").fetchone()

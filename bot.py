@@ -1980,6 +1980,8 @@ def run_once(
     settings: Settings, *, dry_run: bool = False, now: datetime | None = None, with_llm: bool = False,
 ) -> int:
     clock = now or utc_now()
+    # Remove alerts older than NTFY_DELETE_AFTER_HOURS from the phone (never sends in a dry run, never raises).
+    Notifier(settings).cleanup_ntfy(dry_run=dry_run)
     records, successes, total = collect(settings, clock, dry_run=dry_run)
     counts = DeliveryCounts()
     if not successes:
