@@ -344,6 +344,86 @@ class AlertState:
     def reject_telegram_cap_notice(self, claim: str) -> None:
         self.reject_telegram_attempt(claim)
 
+    def _telegram_messages_table(self) -> None:
+        # The chat is stored only as a hash; deletes use the configured chat ID.
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS telegram_messages (
+                chat_hash TEXT NOT NULL,
+                message_id INTEGER NOT NULL,
+                group_key TEXT NOT NULL,
+                sent_at REAL NOT NULL,
+                deleted_at REAL,
+                PRIMARY KEY (chat_hash, message_id)
+            )"""
+        )
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS telegram_messages_group ON telegram_messages(chat_hash, group_key)"
+        )
+
+    def record_telegram_message(self, chat_id: str, message_id: int, group_key: str, now: float) -> None:
+        with self._lock, self.db:
+            self._telegram_messages_table()
+            self.db.execute(
+                "INSERT OR IGNORE INTO telegram_messages VALUES (?, ?, ?, ?, NULL)",
+                (_hash(chat_id), int(message_id), group_key, now),
+            )
+
+    def telegram_group_messages(self, chat_id: str, message_id: int) -> list[int]:
+        """Undeleted messages sent with the same alert, or just this one when it is unknown."""
+        with self._lock, self.db:
+            self._telegram_messages_table()
+            chat_hash = _hash(chat_id)
+            row = self.db.execute(
+                "SELECT group_key FROM telegram_messages WHERE chat_hash = ? AND message_id = ?",
+                (chat_hash, int(message_id)),
+            ).fetchone()
+            if row is None:
+                return [int(message_id)]
+            ids = [mid for (mid,) in self.db.execute(
+                """SELECT message_id FROM telegram_messages
+                   WHERE chat_hash = ? AND group_key = ? AND deleted_at IS NULL ORDER BY message_id""",
+                (chat_hash, row[0]),
+            )]
+            return ids or [int(message_id)]
+
+    def telegram_messages_due(self, chat_id: str, sent_before: float, limit: int) -> list[tuple[int, float]]:
+        with self._lock, self.db:
+            self._telegram_messages_table()
+            return [(int(mid), float(sent)) for mid, sent in self.db.execute(
+                """SELECT message_id, sent_at FROM telegram_messages
+                   WHERE chat_hash = ? AND deleted_at IS NULL AND sent_at <= ?
+                   ORDER BY sent_at LIMIT ?""",
+                (_hash(chat_id), sent_before, max(0, int(limit))),
+            )]
+
+    def mark_telegram_deleted(self, chat_id: str, message_ids, now: float) -> None:
+        with self._lock, self.db:
+            self._telegram_messages_table()
+            chat_hash = _hash(chat_id)
+            self.db.executemany(
+                "UPDATE telegram_messages SET deleted_at = ? WHERE chat_hash = ? AND message_id = ? AND deleted_at IS NULL",
+                ((now, chat_hash, int(mid)) for mid in message_ids),
+            )
+            # Telegram cannot delete bot messages after 48 hours, so old rows have no further use.
+            self.db.execute("DELETE FROM telegram_messages WHERE sent_at <= ?", (now - 7 * 86400,))
+
+    def telegram_update_offset(self) -> int:
+        with self._lock, self.db:
+            self.db.execute("CREATE TABLE IF NOT EXISTS bot_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            row = self.db.execute("SELECT value FROM bot_settings WHERE key = 'telegram_update_offset'").fetchone()
+        try:
+            return int(row[0]) if row else 0
+        except ValueError:
+            return 0
+
+    def set_telegram_update_offset(self, offset: int) -> None:
+        with self._lock, self.db:
+            self.db.execute("CREATE TABLE IF NOT EXISTS bot_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            self.db.execute(
+                "INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('telegram_update_offset', ?)",
+                (str(int(offset)),),
+            )
+
     def _ntfy_tables(self) -> None:
         self.db.execute(
             """CREATE TABLE IF NOT EXISTS ntfy_attempts (

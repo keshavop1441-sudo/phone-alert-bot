@@ -81,6 +81,8 @@ WhatsApp delivery uses a Meta Cloud API test sender. A Facebook or managed Meta 
    .\.venv\Scripts\python.exe bot.py --test
    ```
 
+**Alerts don't pile up.** Every Telegram alert has a **✓ Done** button. Tap it once you have read the alert; the next run deletes it (and any other parts of the same alert). Alerts you never tap are deleted after `TELEGRAM_DELETE_AFTER_HOURS` (default 24; `0` keeps them; at most 47, because Telegram only lets bots delete their own messages for 48 hours). Cleanup uses `getUpdates`, so don't set a webhook on this bot.
+
 ### Verify the feeds and start a poll
 
 Check the feeds and then run a live poll when ready. A dry run showing zero matches means there was no eligible fresh headline in that run. It sends zero notifications and creates no state database.
