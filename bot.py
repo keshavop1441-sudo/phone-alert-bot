@@ -1940,6 +1940,8 @@ def run_editor(
         delivered = 0
         failed_keys: set[str] = set()
         for alert, candidate, headline in alerts:
+            if not notifier.channels(alert):
+                continue
             if dry_run:
                 print(f"SEND {alert.entity} · {alert.category} | {alert.title}\n    {alert.url}")
                 continue

@@ -1782,6 +1782,7 @@ class Notifier:
         sender_id = self.settings.telegram_chat_id
         # Every chunk of one alert shares a group so a single "Done" tap removes all of them.
         group_key = "alert:" + sha256(repr(alert.keys).encode("utf-8")).hexdigest()[:32]
+        post_attempted = False
         try:
             with AlertState(self.settings.state_path) as state:
                 for index, chunk in enumerate(chunks):
@@ -1807,6 +1808,7 @@ class Notifier:
                                     self._record_telegram_message(state, notice_id, "notice:" + claim)
                         raise DeliveryDeferred(str(error), uncertain=False) from None
                     try:
+                        post_attempted = True
                         message_id = self._telegram_post(chunk)
                     except DeliveryError as error:
                         if not error.uncertain:
@@ -1818,7 +1820,7 @@ class Notifier:
                         if part_claim:
                             state.complete(part_claim)
         except (sqlite3.Error, OSError):
-            raise DeliveryError("Telegram safety state is unavailable.", uncertain=True) from None
+            raise DeliveryError("Telegram safety state is unavailable.", uncertain=post_attempted) from None
 
     def _reserve_telegram_attempt(self, state: AlertState, sender_id: str) -> str:
         spacing = self.settings.send_spacing_seconds
@@ -1860,10 +1862,9 @@ class Notifier:
                     retry_after = response.json()["parameters"]["retry_after"]
                 except (ValueError, TypeError, KeyError):
                     retry_after = None
-                if type(retry_after) is int and retry_after >= 0:
+                if attempt < 2 and type(retry_after) is int and 0 <= retry_after <= 120:
                     sleep(retry_after)
-                    if attempt < 2:
-                        continue
+                    continue
                 raise DeliveryError("Telegram rate limit was reached; retry next poll.", uncertain=False)
             if not 200 <= response.status_code < 300:
                 uncertain = not (400 <= response.status_code < 500 and response.status_code != 408)

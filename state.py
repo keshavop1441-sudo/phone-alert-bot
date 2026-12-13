@@ -315,8 +315,8 @@ class AlertState:
             ).fetchone()
             if latest is not None and now - latest < spacing:
                 raise TelegramLimitError("Telegram send spacing is active.", wait_seconds=latest + spacing - now)
-            # Keep one slot for the cap notice until it has been sent.
-            if (used or 0) >= limit - int(not notice_sent):
+            # Keep one slot for the cap notice until it has been sent (when limit > 1).
+            if (used or 0) >= limit - int(limit > 1 and not notice_sent):
                 raise TelegramLimitError("Telegram daily cap reached.", cap_reached=True)
             self.db.execute("INSERT INTO telegram_attempts VALUES (?, ?, ?, 1, 0)", (attempt, sender_hash, now))
         return attempt
@@ -685,7 +685,13 @@ class AlertState:
 
 
 def _iso_day(value: str) -> bool:
-    return bool(re.fullmatch(r"20\d{2}-\d{2}-\d{2}", value))
+    if not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", value):
+        return False
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _hash(key: str) -> str:

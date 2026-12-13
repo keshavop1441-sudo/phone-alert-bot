@@ -63,13 +63,13 @@ jobs:
 
   poll:
     if: >-
-      (github.event_name == 'schedule' && vars.ALERTS_SCHEDULE_ENABLED == 'true' && vars.EXTERNAL_POLL_ENABLED != 'true') ||
+      (github.event_name == 'schedule' && vars.ALERTS_SCHEDULE_ENABLED == 'true' && vars.HOSTED_POLL_ENABLED != 'true' && vars.EXTERNAL_POLL_ENABLED != 'true') ||
       (github.event_name == 'workflow_dispatch' &&
       !inputs.external_timer &&
       github.event.repository.private &&
       github.ref_name == github.event.repository.default_branch &&
       ((inputs.dry_run && vars.HOSTED_POLL_ENABLED != 'true') ||
-      (!inputs.dry_run && vars.ALERTS_SCHEDULE_ENABLED == 'true')))
+      (!inputs.dry_run && vars.ALERTS_SCHEDULE_ENABLED == 'true' && vars.HOSTED_POLL_ENABLED != 'true')))
     runs-on: [self-hosted, linux, phone-alerts]
     timeout-minutes: 8
     steps:
@@ -235,6 +235,7 @@ jobs:
 
       - name: Poll sources and send matching notifications
         id: poll_sources
+        timeout-minutes: ${{ inputs.external_timer && 4 || 6 }}
         env:
           ALERT_STATE_PATH: .alert-state/seen_alerts.sqlite3
           POLL_TRIGGER: ${{ inputs.external_timer && 'external timer' || github.event_name }}

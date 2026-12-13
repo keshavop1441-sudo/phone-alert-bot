@@ -83,7 +83,7 @@ NOISE = re.compile(
     r"(?:upgrade[ds]?|downgrade[ds]?)\s+(?:to\s+)?(?:buy|sell|hold|overweight|underweight|outperform|neutral)|"
     r"(?:raises?|cuts?|lowers?|boosts?|maintains?|reiterates?|initiates?)\s+(?:price target|coverage)|"
     r"morning call sheet|daily recap|week ahead|what to watch|lightning round|mad money recap|"
-    r"hands[- ]on|review:|benchmarks? leaked|"
+    r"hands[- ]on|review\b:|benchmarks? leaked|"
     r"black friday|cyber monday|prime day|newegg|best buy|micro center|"
     r"below (?:its )?(?:launch|msrp|list) price|drops? to \$\d+|all[- ]time low|\d+%\s+off|on sale|"
     r"deal alert|lowest price(?: ever)?|\$\d+\s+off|"
@@ -639,8 +639,8 @@ DEAL_MA_ACQUISITION = re.compile(
     r"\b(?:acquires?|acquired|acquiring|to\s+acquire|agrees?\s+to\s+(?:buy|acquire|purchase)|"
     r"to\s+buy(?!\s+back\b)|to\s+purchase|purchases\b|purchased\b|"
     r"merges?\s+with|merger\s+with|(?:completes?|closes?)\b.{0,45}\bacquisition\b|takeover\s+of)\b|"
-    r"(?<!best\s)\b(?:buys?|bought)\s+(?:[A-Z][\w&.-]+(?:\s+[A-Z][\w&.-]+){0,3})\s+"
-    rf"(?:for\s+{_CURRENCY}\s*\d|in\s+(?:a\s+)?{_CURRENCY}?\s*\d|startup|chipmaker|ai\s+firm)\b",
+    r"(?<!best\s)\b(?:buys?|bought)\s+(?:(?-i:[A-Z])[\w&.-]+(?:\s+(?-i:[A-Z])[\w&.-]+){0,3})\s+"
+    rf"(?:for\s+{_CURRENCY}\s*\d+(?:\.\d+)?|in\s+(?:a\s+)?{_CURRENCY}?\s*\d+(?:\.\d+)?|(?:startup|chipmaker|ai\s+firm)\b)",
     re.I,
 )
 DEAL_MA = re.compile(
@@ -921,7 +921,7 @@ LEAK_BREACH_NOISE = re.compile(
     r"\b(?:leak(?:s|ed|ing)?|exposed|breach|stolen|dumped)\b|"
     r"\b(?:data|password|credential|privacy|security)\s+leak(?:s|ed|ing)?\b|"
     r"\brumou?red\s+to\s+(?:release|unveil|launch|announce|ship)\b|"
-    r"^(?:opinion|editorial|review:|hands[- ]on)\b|"
+    r"^(?:(?:opinion|editorial|hands[- ]on)\b|review:)|"
     r"\b(?:should you buy|stocks?\s+to\s+buy|black friday|cyber monday|on sale|\d+%\s+off)\b",
     re.I,
 )
@@ -930,7 +930,7 @@ LEAK_SUBMODEL_SLUG = re.compile(
     re.I,
 )
 CONTROVERSY_NOISE = re.compile(
-    r"^(?:opinion|editorial|commentary|analysis|explainer|timeline|watch:|video:|podcast:|videocast)\b|"
+    r"^(?:(?:opinion|editorial|commentary|analysis|explainer|timeline|videocast)\b|(?:watch|video|podcast):)|"
     r"\b(?:explainer|timeline|videocast|podcast|opinion\s+piece|op[- ]ed|editorial|"
     r"what\s+you\s+need\s+to\s+know|here['’]?s\s+what|"
     r"preliminary\s+benchmark(?:s|ing)?|benchmarking\b|research\s+paper|arxiv)\b",
@@ -1058,7 +1058,7 @@ AI_LAB_FEATURE_TERMS = re.compile(
 AI_RESEARCH_NOISE = re.compile(
     r"^(?:how to|tutorial|guide|walkthrough|explainer|opinion|editorial|commentary|podcast|video|watch)\b|"
     r"\b(?:how to\b|tutorial|cheat\s*sheet|tips\s+(?:and|for)|step[- ]by[- ]step|beginner'?s?\s+guide|"
-    r"preliminary\s+benchmark(?:s|ing)?|hands[- ]on|review:|explainer|opinion\s+piece|op[- ]ed|"
+    r"preliminary\s+benchmark(?:s|ing)?|hands[- ]on|review\b:|explainer|opinion\s+piece|op[- ]ed|"
     r"podcast|videocast)\b",
     re.I,
 )
@@ -2252,7 +2252,9 @@ _MEMORY_FLAT = re.compile(r"\b(?:unchanged|flat|steady|holds|held|little changed
 
 def _memory_magnitude(raw: str) -> str:
     value = Decimal(raw)
-    text = format(value, "f").rstrip("0").rstrip(".")
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
     return text or "0"
 
 
@@ -2314,9 +2316,15 @@ def _memory_price_match(
         re.search(r"\b[1-4]q\d{2}\b", title, re.I)
     )
     week = bool(re.search(r"\b(?:weeks?|wow|w/w)\b", title, re.I))
-    dates = _MEMORY_DATE.findall(title)
+    parsed_dates: list[date] = []
+    for raw_date in _MEMORY_DATE.findall(title):
+        try:
+            parsed_dates.append(date.fromisoformat(raw_date))
+        except ValueError:
+            continue
+    dates = parsed_dates
     if len(dates) >= 2:
-        gap = abs((date.fromisoformat(dates[-1]) - date.fromisoformat(dates[0])).days)
+        gap = abs((dates[-1] - dates[0]).days)
         week = week or gap >= 6
     if month:
         bar = _MEMORY_MONTH_MOVE

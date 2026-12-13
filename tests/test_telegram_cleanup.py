@@ -1,3 +1,4 @@
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 import sqlite3
@@ -80,7 +81,7 @@ class TelegramCleanupTests(unittest.TestCase):
         self.assertIn("Done", button["text"])
         self.assertEqual(button["callback_data"], TELEGRAM_DONE_CALLBACK)
         self.assertEqual(self.pending(), [41])
-        with sqlite3.connect(self.settings.state_path) as db:
+        with closing(sqlite3.connect(self.settings.state_path)) as _conn, _conn as db:
             self.assertIsNotNone(db.execute("SELECT 1 FROM deliveries LIMIT 0").description)
             stored = db.execute("SELECT chat_hash FROM telegram_messages").fetchone()[0]
         self.assertNotIn("123", stored)

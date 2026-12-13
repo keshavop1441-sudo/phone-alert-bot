@@ -1,3 +1,4 @@
+from contextlib import closing
 from dataclasses import replace
 import os
 from pathlib import Path
@@ -44,7 +45,7 @@ class NtfyAutoDeleteTests(unittest.TestCase):
             state.record_ntfy_sent(seq_id, topic, sent_at)
 
     def _deleted_at(self, seq_id: str):
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as _conn, _conn as db:
             return db.execute("SELECT deleted_at FROM ntfy_sent WHERE seq_id = ?", (seq_id,)).fetchone()[0]
 
     @patch("notifier.requests.post")
@@ -63,7 +64,7 @@ class NtfyAutoDeleteTests(unittest.TestCase):
         )
         self.assertLessEqual(len(first["X-Actions"].split(";")), 3)
         first["X-Actions"].encode("ascii")
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as _conn, _conn as db:
             rows = db.execute("SELECT seq_id, deleted_at FROM ntfy_sent ORDER BY sent_at").fetchall()
         self.assertEqual({row[0] for row in rows}, {first["X-Sequence-ID"], second["X-Sequence-ID"]})
         self.assertTrue(all(row[1] is None for row in rows))
@@ -81,7 +82,7 @@ class NtfyAutoDeleteTests(unittest.TestCase):
         post.return_value = Mock(status_code=400, json=lambda: {})
         with self.assertRaises(Exception):
             Notifier(self.settings).send("ntfy", ALERT)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as _conn, _conn as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM ntfy_sent").fetchone()[0], 0)
 
     @patch("notifier.requests.delete")
@@ -168,14 +169,14 @@ class NtfyAutoDeleteTests(unittest.TestCase):
             self.assertEqual(Notifier(self.settings).cleanup_ntfy(now=1.0), (0, 0, 0))
 
     def test_new_table_migrates_into_existing_database(self):
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as _conn, _conn as db:
             db.execute(
                 "CREATE TABLE deliveries (channel TEXT NOT NULL, key_hash TEXT NOT NULL, claim_id TEXT NOT NULL,"
                 " status TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (channel, key_hash))"
             )
             db.execute("INSERT INTO deliveries VALUES ('ntfy', 'h', 'c', 'sent', 9999999999)")
         self._seed("amigr", 10.0)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as _conn, _conn as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM ntfy_sent").fetchone()[0], 1)
 

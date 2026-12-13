@@ -377,8 +377,7 @@ GOOGLE_NEWS_MAX_RETRIES = 3
 GOOGLE_NEWS_429_COOLDOWN_SECONDS = 3.0
 _gnews_lock = threading.Lock()
 _gnews_next = 0.0
-_session_lock = threading.Lock()
-_http_session: requests.Session | None = None
+_thread_local_session = threading.local()
 _http_cache_lock = threading.Lock()
 RUNTIME_CACHE_MAX_ENTRIES = 256
 _CACHE_MISS = object()
@@ -397,16 +396,14 @@ RELEASE_NOTE_DATE_ONLY = re.compile(
 
 
 def _session() -> requests.Session:
-    global _http_session
-    if _http_session is None:
-        with _session_lock:
-            if _http_session is None:
-                session = requests.Session()
-                adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
-                session.mount("https://", adapter)
-                session.mount("http://", adapter)
-                _http_session = session
-    return _http_session
+    session = getattr(_thread_local_session, "session", None)
+    if session is None:
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        _thread_local_session.session = session
+    return session
 
 
 def _cache_get(cache: OrderedDict, key: str):
@@ -428,13 +425,14 @@ def _cache_set(cache: OrderedDict, key: str, value) -> None:
 
 
 def clear_runtime_caches() -> None:
-    """Clear thread-safe per-process decode, X enrichment, article summary, and entity gloss caches."""
+    """Clear thread-safe per-process decode, X enrichment, article summary, entity gloss, and usage tracker caches."""
     with _runtime_cache_lock:
         _decoded_url_cache.clear()
         _enriched_x_cache.clear()
         _article_summary_cache.clear()
         _entity_gloss_cache.clear()
         _sec_brief_cache.clear()
+        _usage_tracker_cache.clear()
 
 
 def _read_http_cache(http_cache: object | None, cache_key: str) -> tuple[str, str]:
@@ -1737,8 +1735,7 @@ def fetch_article_summary(url: str, timeout: float = 4.0) -> str:
 
 
 _SEC_ITEM_HEAD_RE = re.compile(
-    r"ITEM\s+(\d+\.\d+)\.?\s+(?:[A-Z][A-Z &'’,\-]{2,70})?\.?\s*",
-    re.I,
+    r"(?i:ITEM)\s+(\d+\.\d+)\.?\s+(?:[A-Z][A-Z &'’,\-]{2,70})?\.?\s*",
 )
 _SEC_NEXT_ITEM_RE = re.compile(r"\bITEM\s+\d+\.\d+\b|\bSIGNATURES\b", re.I)
 _SEC_DEFINED_TERM_RE = re.compile(r"\s*\((?:the|such)\s+[“\"'][^)”\"]{1,60}[”\"']\)")
@@ -2335,16 +2332,16 @@ def fetch_google_news_social(
     accounts: tuple[str, ...],
     timeout: float,
 ) -> list[Candidate]:
+    if platform not in {"truth", "x"}:
+        raise ValueError("Invalid social platform")
+    if not accounts:
+        return []
     if platform == "truth":
         clauses = [f"site:truthsocial.com/@{handle}/posts" for handle in accounts]
         source_name = f"Truth Social @{accounts[0]}"
-    elif platform == "x":
+    else:
         clauses = [f"site:x.com/{handle}/status" for handle in accounts]
         source_name = f"X: {group}"
-    else:
-        raise ValueError("Invalid social platform")
-    if not clauses:
-        return []
     site_query = f"({' OR '.join(clauses)})" if len(clauses) > 1 else clauses[0]
     params = {
         "q": f"{site_query} when:1d",
@@ -2543,7 +2540,7 @@ def _original_post(link: str, platform: str, account: str, bridge_url: str) -> t
         trusted_hosts = X_HOSTS | {urlsplit(bridge_url).hostname}
         match = X_POST.fullmatch(parsed.path) if parsed.hostname in trusted_hosts else None
         canonical = "https://x.com/{}/status/{}"
-    if match is None or match.group(1).lower() != account:
+    if match is None or match.group(1).lower() != account.lower():
         return None
     return canonical.format(*match.groups()), match.group(2)
 
@@ -2579,14 +2576,16 @@ def _recent_usage_posts(
 
 
 def _usage_tracker_events(url: str, timeout: float) -> list:
-    cached = _usage_tracker_cache.get(url)
-    if cached is not None and time.monotonic() < cached[0]:
-        return cached[1]
+    with _runtime_cache_lock:
+        cached = _usage_tracker_cache.get(url)
+        if cached is not None and time.monotonic() < cached[0]:
+            return cached[1]
     payload = _get(url, timeout).json()
     events = payload.get("events") if isinstance(payload, dict) else None
     if not isinstance(events, list):
         raise ValueError("Usage tracker did not return an events list")
-    _usage_tracker_cache[url] = (time.monotonic() + USAGE_TRACKER_CACHE_SECONDS, events)
+    with _runtime_cache_lock:
+        _usage_tracker_cache[url] = (time.monotonic() + USAGE_TRACKER_CACHE_SECONDS, events)
     return events
 
 
@@ -2610,12 +2609,14 @@ def fetch_usage_announcements(
             author = post.get("author")
             link = post.get("url")
             body = post.get("text")
+            orig = _original_post(link, "x", account, "https://x.com") if isinstance(link, str) else None
             if (
                 str(post.get("id")) != post_id
                 or not isinstance(author, dict)
-                or str(author.get("screen_name", "")).lower() != account
-                or not isinstance(link, str)
-                or _original_post(link, "x", account, "https://x.com") != (post_url, post_id)
+                or str(author.get("screen_name", "")).lower() != account.lower()
+                or orig is None
+                or orig[0].lower() != post_url.lower()
+                or orig[1] != post_id
                 or not isinstance(body, str)
                 or not body.strip()
             ):
@@ -2692,7 +2693,7 @@ def fetch_x_api(now: datetime, *, token: str, accounts: tuple[str, ...],
     accounts = tuple(handle for handle in accounts if handle in SOCIAL_ACCOUNTS)
     if not accounts:
         return []
-    start_time = (now - timedelta(minutes=window_minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    start_time = (now.astimezone(UTC) - timedelta(minutes=window_minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
     items = []
     for batch in _chunk_x_accounts(accounts):
         query = " OR ".join(f"from:{handle}" for handle in batch)

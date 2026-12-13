@@ -1519,6 +1519,7 @@ class NtfyMessageUrlTests(unittest.TestCase):
 
 class NtfyLegacyTableTests(unittest.TestCase):
     def test_alerts_tracked_by_the_older_table_are_still_deleted(self):
+        from contextlib import closing
         import sqlite3
         from state import AlertState, _hash
         with TemporaryDirectory() as folder:
@@ -1536,7 +1537,7 @@ class NtfyLegacyTableTests(unittest.TestCase):
             with AlertState(path) as state:
                 due = state.ntfy_due_for_delete("https://ntfy.sh/topic", 5000.0, 10)
             self.assertEqual(due, ["alert-0123456789abcdef"])
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db:
                 self.assertIsNone(db.execute(
                     "SELECT 1 FROM sqlite_master WHERE name = 'ntfy_sent_messages'"
                 ).fetchone())

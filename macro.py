@@ -22,7 +22,7 @@ _CPI_RELEASE_PERIOD = re.compile(rf"\bconsumer price index\s*[-–—]\s*({_MONT
 _PCE_RELEASE = re.compile(rf"personal income and outlays,\s+({_MONTH_PATTERN})\s+(\d{{4}})", re.I)
 
 # Fed statements use both decimal ranges and mixed fractions such as 3-3/4.
-_RATE_NUMBER = r"(?:\d+\s*(?:[-–]\s*|\s+)\d+/\d+|\d+/\d+|\d+(?:\.\d+)?)"
+_RATE_NUMBER = r"(?:\d+\s*(?:[-–]\s*|\s+)\d+/[1-9]\d*|\d+/[1-9]\d*|\d+(?:\.\d+)?)"
 _PERCENT_UNIT = r"(?:percent|%)"
 _FED_DECISION = re.compile(
     rf"\bcommittee\s+(?:has\s+)?(?:decided|voted(?:\s+unanimously)?)\s+to\s+"
@@ -43,8 +43,8 @@ _CHANGE = (
 _CPI_HEAD = r"(?:consumer price index for all urban consumers(?:\s*\(cpi-u\))?|cpi for all items)"
 _CPI_CORE = r"(?:the index for all items less food and energy|the all items less food and energy index)"
 _CPI_ANNUAL = r"\s+(?:over|for|from)\s+(?:the\s+)?(?:(?:last|past)\s+)?(?:12\s+months|(?:one\s+)?year)\b"
-_CPI_HEAD_MOM = re.compile(rf"\b{_CPI_HEAD}\s+{_CHANGE}", re.I)
-_CPI_CORE_MOM = re.compile(rf"\b{_CPI_CORE}\s+{_CHANGE}", re.I)
+_CPI_HEAD_MOM = re.compile(rf"\b{_CPI_HEAD}\s+{_CHANGE}(?!{_CPI_ANNUAL})", re.I)
+_CPI_CORE_MOM = re.compile(rf"\b{_CPI_CORE}\s+{_CHANGE}(?!{_CPI_ANNUAL})", re.I)
 _CPI_HEAD_YOY = re.compile(
     rf"\bover the (?:last|past) 12 months,\s+the all items index\s+{_CHANGE}", re.I,
 )

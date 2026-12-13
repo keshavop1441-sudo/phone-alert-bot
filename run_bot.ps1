@@ -35,14 +35,20 @@ $secretPattern = '^\s*(?:export\s+)?(' + ($secretVarNames -join '|') + ')\s*=\s*
 if (Test-Path -LiteralPath $dotenvPath) {
     foreach ($setting in (Get-Content -LiteralPath $dotenvPath)) {
         if ($setting -match $secretPattern) {
-            $configuredToken = $Matches[2].Trim().Trim([char[]]@('"', "'"))
+            $rawVal = $Matches[2].Trim()
+            if (($rawVal.StartsWith('"') -and $rawVal.EndsWith('"') -and $rawVal.Length -ge 2) -or
+                ($rawVal.StartsWith("'") -and $rawVal.EndsWith("'") -and $rawVal.Length -ge 2)) {
+                $configuredToken = $rawVal.Substring(1, $rawVal.Length - 2)
+            } else {
+                $configuredToken = ($rawVal -replace '\s+#.*$', '').Trim()
+            }
             if ($configuredToken) {
                 $tokensToRedact += $configuredToken
             }
         }
     }
 }
-$tokensToRedact = @($tokensToRedact | Sort-Object -Unique -Descending { $_.Length })
+$tokensToRedact = @($tokensToRedact | Select-Object -Unique | Sort-Object -Descending { $_.Length })
 $ErrorActionPreference = 'Continue'
 $previousLauncherId = $env:PHONE_ALERT_LAUNCHER_PID
 $env:PHONE_ALERT_LAUNCHER_PID = [string]$PID

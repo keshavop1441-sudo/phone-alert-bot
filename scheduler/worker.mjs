@@ -33,9 +33,10 @@ export async function dispatchPoll(env, now = Date.now(), send = fetch) {
     return body.workflow_runs;
   };
 
+  const clockSkewMs = 60 * 1000;
   const isRecent = (run) => {
     const created = Date.parse(run.created_at);
-    return created >= now - recentWindowMs && created <= now;
+    return Number.isFinite(created) && created >= now - recentWindowMs && created <= now + clockSkewMs;
   };
   const blocksDispatch = (run) => (
     run.event === "workflow_dispatch"

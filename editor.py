@@ -26,6 +26,7 @@ import re
 import sqlite3
 import time
 from typing import Callable, Iterable
+from urllib.parse import urlsplit
 
 import requests
 
@@ -90,12 +91,30 @@ class EditorConfig:
 
         raw_models = os.getenv("EDITOR_MODELS", "") or os.getenv("LLM_MODEL", "")
         models = tuple(m.strip() for m in raw_models.split(",") if m.strip())
-        api_url = (os.getenv("LLM_API_URL") or "").strip() or DEFAULT_API_URL
-        if not api_url.startswith("https://"):
+        raw_api_url = (os.getenv("LLM_API_URL") or "").strip()
+        token = (os.getenv("LLM_API_KEY") or "").strip()
+        if not raw_api_url:
             api_url = DEFAULT_API_URL
+        else:
+            parsed_url = urlsplit(raw_api_url)
+            safe_url = bool(
+                parsed_url.hostname
+                and not parsed_url.username
+                and not parsed_url.password
+                and (
+                    parsed_url.scheme == "https"
+                    or (parsed_url.scheme == "http" and parsed_url.hostname in {"127.0.0.1", "::1", "localhost"})
+                )
+            )
+            if safe_url:
+                api_url = raw_api_url
+            else:
+                LOG.warning("Ignoring unsafe LLM_API_URL; disabling editor API token.")
+                api_url = DEFAULT_API_URL
+                token = ""
         return cls(
             enabled=os.getenv("EDITOR_ENABLED", "true").strip().lower() not in {"0", "false", "no", "off"},
-            token=(os.getenv("LLM_API_KEY") or "").strip(),
+            token=token,
             api_url=api_url,
             models=models or DEFAULT_MODELS,
             auto_models=not models,
@@ -180,7 +199,11 @@ def url_key(url: str) -> str:
 
 
 def title_key(title: str) -> str:
-    return _hash("t:" + " ".join(sorted(title_tokens(title))))
+    tokens = sorted(title_tokens(title))
+    if tokens:
+        return _hash("t:" + " ".join(tokens))
+    cleaned = clean_title(title).casefold()
+    return _hash("t:" + cleaned) if cleaned else ""
 
 
 # ---------------------------------------------------------------------------
@@ -384,8 +407,9 @@ def fresh_candidates(
     since = now - timedelta(hours=window_hours)
     sent = memory.recent(now, PROMPT_SENT_HOURS)
     picked: list[tuple[Candidate, frozenset[str]]] = []
-    for candidate in sorted(news, key=lambda c: c.published_at or since, reverse=True):
-        if candidate.published_at is None or not (since <= candidate.published_at <= now + timedelta(minutes=10)):
+    aware_news = [c for c in news if c.published_at is not None and c.published_at.utcoffset() is not None]
+    for candidate in sorted(aware_news, key=lambda c: c.published_at, reverse=True):
+        if not (since <= candidate.published_at <= now + timedelta(minutes=10)):
             continue
         title = clean_title(candidate.title)
         if len(title) < 20:
@@ -779,15 +803,23 @@ def choose(
 def numbers_grounded(written: str, source: str) -> bool:
     """True when every number the model wrote appears in the source, allowing plain rounding (11.44 -> 11.4)."""
     available = _numbers(source)
+    available_floats: list[float] = []
+    for item in available:
+        try:
+            parsed = float(item)
+        except ValueError:
+            continue
+        if parsed != 0:
+            available_floats.append(parsed)
     for number in _numbers(written):
         if number in available:
             continue
-        decimals = len(number.split(".")[1]) if "." in number else 0
+        decimals = len(number.split(".")[1]) if number.count(".") == 1 else 0
         try:
             value = float(number)
-            if not any(round(float(s), decimals) == value and float(s) != 0 for s in available):
-                return False
         except ValueError:
+            return False
+        if not any(round(s_val, decimals) == value for s_val in available_floats):
             return False
     return True
 

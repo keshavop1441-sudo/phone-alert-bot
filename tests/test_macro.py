@@ -100,3 +100,14 @@ class MacroTests(unittest.TestCase):
         load = Mock()
         self.assertEqual(self.enrich([old, wrong_host], now, load), [])
         load.assert_not_called()
+
+    def test_cpi_yoy_not_misread_as_mom_and_zero_denominator_rate_is_ignored(self):
+        from macro import _cpi_print, _fed_decision
+        cpi = _cpi_print(
+            "The index for all items less food and energy rose 3.1 percent over the last 12 months."
+        )
+        self.assertIsNone(cpi.core_mom)
+        self.assertEqual(str(cpi.core_yoy), "3.1")
+        self.assertIsNone(_fed_decision(
+            "The Committee decided to maintain the target range for the federal funds rate at 3-1/0 to 4 percent."
+        ))

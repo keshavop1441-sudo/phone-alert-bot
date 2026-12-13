@@ -402,6 +402,47 @@ class RunEditorTests(unittest.TestCase):
         with NewsMemory(self.settings.state_path) as memory:
             self.assertFalse(memory.knows(*editor.candidate_keys(item)))
 
+    def test_failed_send_is_not_screened_and_channel_filtered_is_not_an_error(self):
+        from notifier import DeliveryError
+        item = news("Nvidia files delayed 10-Q, reports $80B quarterly revenue")
+        reply = {"picks": [{"id": "N1", "score": 9, "entity": "Nvidia", "category": "Earnings",
+                            "headline": "Nvidia files delayed 10-Q with $80B revenue"}]}
+        # Channel-filtered alert (e.g. NTFY_MIN_URGENCY=critical) returns exit 0 and sends nothing.
+        filtered_notifier = Mock()
+        filtered_notifier.channels.return_value = ()
+        with patch.object(self.bot, "Notifier", return_value=filtered_notifier), \
+                patch.object(editor, "ask_model", return_value=("m", reply)):
+            code = self.bot.run_editor(self.settings, [item], 1, 1, NOW, dry_run=False)
+        self.assertEqual(code, 0)
+        filtered_notifier.send.assert_not_called()
+
+        # Transient delivery failure returns exit 1 and keeps the item eligible for retry.
+        self.settings.state_path = Path(self.tmp.name) / "retry-state.sqlite3"
+        failing_notifier = Mock()
+        failing_notifier.channels.return_value = ("ntfy",)
+        failing_notifier.send.side_effect = DeliveryError("temporary 503", uncertain=False)
+        with patch.object(self.bot, "Notifier", return_value=failing_notifier), \
+                patch.object(editor, "ask_model", return_value=("m", reply)):
+            code = self.bot.run_editor(self.settings, [item], 1, 1, NOW, dry_run=False)
+        self.assertEqual(code, 1)
+        # Next poll still sees the item as fresh because it was not marked screened.
+        code2, sent2, _ = self.run_with([item], reply, NOW + timedelta(minutes=10))
+        self.assertEqual((code2, len(sent2)), (0, 1))
+
+    def test_numbers_grounded_rejects_zero_stripped_hallucinations_and_survives_versions(self):
+        self.assertFalse(editor.numbers_grounded("Nvidia raises $10B", "Nvidia raises $1B"))
+        self.assertFalse(editor.numbers_grounded("Nvidia raises $100B", "Nvidia raises $1B"))
+        self.assertTrue(editor.numbers_grounded("Revenue rose 11.4%", "iOS 18.4.1 release; revenue rose 11.44%"))
+
+    def test_fresh_candidates_skips_naive_datetimes_and_non_ascii_titles_do_not_collide(self):
+        from dataclasses import replace
+        naive = replace(news("Nvidia launches Rubin Ultra rack"), published_at=datetime(2026, 12, 11, 10, 0))
+        aware = news("Nvidia launches Blackwell Ultra rack")
+        with editor.NewsMemory(self.settings.state_path) as memory:
+            picked = editor.fresh_candidates([naive, aware], memory, NOW, 12.0)
+        self.assertEqual([c.title for c in picked], [aware.title])
+        self.assertNotEqual(editor.title_key("英伟达发布新款芯片"), editor.title_key("阿里巴巴发布新款模型"))
+
 
 
 class EditorQualityTests(MemoryCase):
