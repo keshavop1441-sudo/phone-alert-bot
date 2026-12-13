@@ -471,6 +471,16 @@ class AlertState:
         self.db.execute(
             "CREATE INDEX IF NOT EXISTS ntfy_sent_pending ON ntfy_sent(topic_hash, deleted_at, sent_at)"
         )
+        # An earlier version kept sent alerts in ntfy_sent_messages; fold them in so they still get deleted.
+        legacy = self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ntfy_sent_messages'"
+        ).fetchone()
+        if legacy:
+            self.db.execute(
+                "INSERT OR IGNORE INTO ntfy_sent (seq_id, topic_hash, sent_at, deleted_at) "
+                "SELECT sequence_id, sender_hash, sent_at, NULL FROM ntfy_sent_messages"
+            )
+            self.db.execute("DROP TABLE ntfy_sent_messages")
 
     def record_ntfy_sent(self, seq_id: str, topic_url: str, sent_at: float) -> None:
         """Remember a published ntfy sequence ID so the alert can be deleted from the phone later."""

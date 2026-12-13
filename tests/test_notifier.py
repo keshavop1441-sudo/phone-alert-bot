@@ -1515,3 +1515,28 @@ class NtfyMessageUrlTests(unittest.TestCase):
         self.assertEqual(
             _ntfy_message_url("https://ntfy.sh/topic?auth=abc", "a1"), "https://ntfy.sh/topic/a1?auth=abc",
         )
+
+
+class NtfyLegacyTableTests(unittest.TestCase):
+    def test_alerts_tracked_by_the_older_table_are_still_deleted(self):
+        import sqlite3
+        from state import AlertState, _hash
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "state.sqlite3"
+            with AlertState(path) as state:
+                state.db.execute(
+                    "CREATE TABLE ntfy_sent_messages (sequence_id TEXT PRIMARY KEY, sender_hash TEXT NOT NULL, "
+                    "sent_at REAL NOT NULL)"
+                )
+                state.db.execute(
+                    "INSERT INTO ntfy_sent_messages VALUES (?, ?, ?)",
+                    ("alert-0123456789abcdef", _hash("https://ntfy.sh/topic"), 1000.0),
+                )
+                state.db.commit()
+            with AlertState(path) as state:
+                due = state.ntfy_due_for_delete("https://ntfy.sh/topic", 5000.0, 10)
+            self.assertEqual(due, ["alert-0123456789abcdef"])
+            with sqlite3.connect(path) as db:
+                self.assertIsNone(db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name = 'ntfy_sent_messages'"
+                ).fetchone())
