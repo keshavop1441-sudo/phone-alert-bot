@@ -2281,5 +2281,82 @@ class CeoTestimonyAndCommercializationTests(unittest.TestCase):
         self.assertIsNone(classify(candidate(primary), allowed_entities={"Nvidia"}))
 
 
+
+class EditorJunkPrefilterTests(unittest.TestCase):
+    """Obvious non-news is dropped before the news editor's language model sees it."""
+
+    @staticmethod
+    def reason(title, source="Reuters", kind="news"):
+        from filters import editor_junk_reason
+        return editor_junk_reason(Candidate(title=title, url="https://example.com/a", source=source, kind=kind))
+
+    def test_market_moving_headlines_pass(self):
+        for title in (
+            "Fed cuts rates by 25 basis points, signals fewer cuts in 2027",
+            "Micron beats estimates, forecasts record revenue on AI memory demand",
+            "Amazon to invest $50 billion in AI infrastructure for US government",
+            "SanDisk shares jump 15% after raising quarterly guidance",
+            "US CPI rises 0.3% in November; core inflation at 3.0%",
+            "RBI cuts repo rate by 25 bps to 5.25%",
+            "Marksans Pharma gets USFDA approval for generic ibuprofen tablets",
+            "Marksans Pharma Q2 results: net profit rises 12% to Rs 98 crore",
+            "Nvidia to buy Groq assets for $20 billion",
+            "Samsung raises DRAM contract prices by up to 60% - Reuters",
+            "SEC charges former FTX executives with fraud",
+            "Moody's downgrades US credit rating to Aa1",
+            "OpenAI launches GPT-6 with 2 million token context window",
+            "Broadcom stock falls 11% despite earnings beat",
+            "US imposes new export controls on HBM chips to China",
+            "Exclusive: Anthropic in talks to raise $10 billion at $350 billion valuation",
+            "Live-streaming startup raises $2 billion",
+            "Oil falls to lowest price since 2021 as OPEC+ boosts output",
+            "Micron posts better-than-expected results, stock jumps 10%",
+            "Treasury boosts coupon auction sizes for first time since 2024",
+            "Amazon Web Services outage disrupts thousands of sites",
+        ):
+            self.assertEqual(self.reason(title), "", title)
+
+    def test_obvious_junk_is_rejected(self):
+        for title in (
+            "Is Micron Stock a Buy Now?",
+            "3 AI Stocks to Buy Before They Soar in 2027",
+            "Why Micron Stock Soared Today",
+            "Micron Earnings Preview: What to Expect",
+            "Stock futures rise ahead of Fed decision",
+            "Goldman Sachs raises Nvidia price target to $250",
+            "Wedbush upgrades SanDisk to Outperform",
+            "Opinion: The AI bubble is about to burst",
+            "ANALYSIS-Memory chip shortage may last until 2028",
+            "Why the Fed's rate cut matters for your mortgage",
+            "Top 10 AI tools you should try this week",
+            "Best Black Friday deals on MacBooks",
+            "Bitcoin price prediction: BTC could explode to $200K",
+            "This new meme coin presale could be the next Shiba Inu",
+            "Jensen Huang's net worth tops $150 billion",
+            "Stocks making the biggest moves midday: Oracle, Adobe, Micron",
+            "Stock market today: Dow, S&P 500, Nasdaq slip as investors weigh jobs data",
+            "Live updates: Fed decision day",
+            "Nvidia vs AMD: Which Is the Better AI Stock?",
+            "Here's why Amazon shares are rising",
+            "Weekly roundup: AI news you missed",
+            "Hands-on with the Pixel 11 Pro",
+            "Here's what the Fed decision means for your money",
+            "Dividend stocks to buy and hold forever",
+            "The AI trade is crowded - Opinion",
+        ):
+            self.assertNotEqual(self.reason(title), "", title)
+
+    def test_low_quality_publishers_are_rejected_by_source_or_title_suffix(self):
+        self.assertEqual(self.reason("Amazon stock rises after AWS deal", source="The Motley Fool"),
+                         "low-quality publisher")
+        self.assertEqual(self.reason("Amazon (AMZN) stock rises after AWS deal - Zacks", source="Google News"),
+                         "low-quality publisher")
+
+    def test_filings_and_social_posts_are_judged_by_the_editor(self):
+        self.assertEqual(self.reason("Micron files Form 8-K", source="SEC EDGAR", kind="filing"), "")
+        # A lab's own post may end with a question; that alone is no reason to drop it.
+        self.assertEqual(self.reason("GPT-6 is here. What will you build?", source="X @OpenAI", kind="social"), "")
+
+
 if __name__ == "__main__":
     unittest.main()

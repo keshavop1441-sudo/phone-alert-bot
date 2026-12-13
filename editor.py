@@ -29,6 +29,7 @@ from typing import Callable, Iterable
 
 import requests
 
+from filters import editor_junk_reason
 from models import Alert, Candidate
 
 
@@ -65,7 +66,9 @@ class EditorConfig:
     auto_models: bool = True
     min_score: int = 8
     max_per_run: int = 3
-    max_per_day: int = 12
+    max_per_day: int = 10
+    # When the model is down (or no key is set) the keyword scorer may send at most this many a day.
+    fallback_max_per_day: int = 3
     window_hours: float = 3.0
     max_window_hours: float = 12.0
     timeout: float = 40.0
@@ -98,9 +101,10 @@ class EditorConfig:
             auto_models=not models,
             min_score=number("EDITOR_MIN_SCORE", 8, 5, 10),
             max_per_run=number("EDITOR_MAX_PER_RUN", 3, 1, 10),
-            max_per_day=number("EDITOR_MAX_PER_DAY", 12, 1, 50),
+            max_per_day=number("EDITOR_MAX_PER_DAY", 10, 1, 50),
             entity_cooldown_hours=number("EDITOR_ENTITY_COOLDOWN_HOURS", 24.0, 0.0, 72.0, float),
             entity_repeat_score=number("EDITOR_ENTITY_REPEAT_SCORE", 9, 8, 10),
+            fallback_max_per_day=number("EDITOR_FALLBACK_MAX_PER_DAY", 3, 0, 20),
         )
 
 
@@ -334,11 +338,13 @@ def fresh_candidates(
     *,
     already_sent: Callable[[Candidate], bool] | None = None,
     collapsed: list[Candidate] | None = None,
+    rejected: list[Candidate] | None = None,
 ) -> list[Candidate]:
     """New headlines inside the window, minus ones judged or sent before, one per near-identical title.
 
-    Near-identical titles dropped in favour of a newer one are added to ``collapsed`` so the
-    caller can mark them as judged too.
+    Near-identical titles dropped in favour of a newer one are added to ``collapsed``, and obvious
+    non-news (opinion, listicles, previews, price targets, promos; see filters.editor_junk_reason) is
+    added to ``rejected``, so the caller can mark both as judged too.
     """
     since = now - timedelta(hours=window_hours)
     sent = memory.recent(now, PROMPT_SENT_HOURS)
@@ -352,6 +358,10 @@ def fresh_candidates(
         if memory.knows(*candidate_keys(candidate)):
             continue
         if already_sent and already_sent(candidate):
+            continue
+        if editor_junk_reason(candidate):
+            if rejected is not None:
+                rejected.append(candidate)
             continue
         tokens = title_tokens(title)
         if any(similar(tokens, story.tokens) for story in sent):
@@ -376,49 +386,75 @@ class ModelUnavailable(RuntimeError):
 
 
 SYSTEM_PROMPT = f"""You are the news editor for one reader's phone alerts. The reader is a finance student and
-investor who follows global technology and financial markets. He wants ONLY important, concrete tech or
+investor in India who follows global technology and financial markets. He wants ONLY important, concrete tech or
 finance news: a handful of alerts on a busy day, none on a quiet one. Missing a minor story is fine.
-Sending a weak, vague or repeated story is a failure.
+Sending a weak, vague, stale or repeated story is a failure. When in doubt, leave it out.
 
 What he follows most:
+- His watchlist: Amazon (AMZN), SanDisk (SNDK), Micron (MU), Marksans Pharma (India). Hard news about these
+  (results, guidance, filings, deals, regulator action, big price moves with a stated cause) scores 8+.
 - AI labs and models: OpenAI, Anthropic, Google DeepMind/Gemini, xAI, Meta AI, DeepSeek, Alibaba/Qwen,
   Moonshot, Zhipu, Thinking Machines Lab, Microsoft AI.
 - Chips and memory: Nvidia, AMD, Intel, TSMC, Broadcom, Micron, SK Hynix, Samsung, SanDisk, Western Digital,
-  ASML; DRAM / NAND / HBM price moves; export controls on chips.
+  ASML; DRAM / NAND / HBM contract or spot price moves; export controls on chips.
 - Big Tech: Microsoft, Alphabet/Google, Amazon, Meta, Apple, Alibaba, Tesla.
-- Macro and markets: Fed / ECB / RBI rate decisions, US CPI / PCE / jobs prints, large market moves,
-  major IPOs, large M&A, big bank or fund events.
+- Macro and markets: Fed / ECB / RBI / BoJ rate decisions, US CPI / PCE / jobs prints, India CPI / GDP,
+  extreme index moves, major IPOs, large M&A, big bank or fund failures, SEBI / SEC action that matters.
 - Regulation, antitrust, court rulings and government action that hit tech or finance; major cyberattacks.
 
+Every alert needs a CONCRETE NEW FACT stated in the item itself: a number (rate, price, revenue, deal value,
+% move, job cuts), a decision (ruling, approval, ban, rate decision), a filing (8-K, 10-Q, S-1, 13D), a
+completed launch or release, or a signed deal. No concrete new fact means a score of 5 or less.
+
+ACCEPT (examples of 9-10): "Fed cuts rates by 25 bps to 3.75%", "US CPI rises 0.3% in November",
+"RBI holds repo rate at 5.5%", "Micron forecasts Q2 revenue of $18.7B, above estimates", "Amazon to invest
+$50B in AI data centers", "Samsung raises DRAM contract prices 60%", "US adds HBM to China export controls",
+"OpenAI releases GPT-6", "SEC sues ... for fraud", "Marksans Pharma gets USFDA approval for ...",
+"SanDisk falls 15% after cutting guidance", "Nvidia agrees to buy ... for $20B".
+
+REJECT (score 1-5), however big the name in it:
+- Opinion, columns, analysis, explainers, "why X matters", "what it means", "here's why", deep dives,
+  Breakingviews, interviews and executives talking without a new decision or number.
+- Previews and waiting: "ahead of", "awaits", "what to expect", "eyes", "set to", "could", "may", "plans to",
+  "in talks", "considering", rumours, leaks, reports of unannounced products, forecasts and predictions.
+- Market chatter: daily wraps, "stocks rise/fall", "biggest movers", "stocks to buy/watch", "is X a buy",
+  analyst notes, upgrades/downgrades and price targets, valuation pieces, fund-holding changes.
+- Listicles, roundups, newsletters, podcasts, videos, live blogs, how-tos, reviews, hands-on pieces, deals and
+  discounts, sponsored or promotional content, crypto token shilling and price predictions, celebrity, net
+  worth, lifestyle, sport, local politics, and companies outside tech and finance.
+- Minor product updates: app features, UI changes, small model variants or "now available in X more
+  countries", updates to existing tools, beta programs, small partnerships, awards, hires below CEO level.
+- Stale news: anything that happened more than a day before the current time, or an anniversary or recap.
+
 Score each item 1-10:
-- 10: market-moving or industry-defining and already happened. Fed decision, CPI print, flagship model launch
-  from a top lab, $20B+ deal, sweeping ban or export control, megacap earnings shock.
-- 8-9: important and concrete news about the companies and topics above. A real product or model launch, a $1B+
-  deal or funding round, earnings, a court ruling or regulator action, layoffs of thousands of people or 10%+
-  of staff, a major breach or outage, official memory-price moves.
+- 10: market-moving or industry-defining and already happened. Fed / RBI decision, CPI print, flagship
+  model launch from a top lab, $20B+ deal, sweeping ban or export control, megacap or watchlist earnings shock.
+- 8-9: important and concrete news about the companies and topics above. A flagship product or model launch,
+  a $1B+ deal or funding round, earnings and guidance, a court ruling or regulator action, layoffs of thousands
+  of people or 10%+ of staff, a major breach or outage, official memory-price moves, a material SEC filing.
 - Companies outside the list above score 8+ only for market-moving events: a $10B+ deal, a large IPO, a
   collapse or bankruptcy. Their routine layoffs, product news and smaller deals score 6 or less.
 - 6-7: real but minor or niche news.
-- 1-5: everything else, including previews ("ahead of", "awaits", "what to expect", "eyes"), daily market
-  wraps and "stocks rise/fall" pieces unless the move is extreme, opinion, analysis, interviews, podcasts,
-  videos, executives talking without news, rumours, leaks, forecasts and predictions (including AI-tracker
-  "forecast" posts), analyst notes and price targets, listicles, how-tos, lifestyle, sport, local politics,
-  and companies outside tech and finance.
+- 1-5: everything on the REJECT list.
 
 Rules:
 - Only score what the item itself says happened. Do not invent facts or numbers.
-- Several items about one event: pick only the most informative one.
+- Several items about one event: pick only one, preferring the primary source (company release, SEC
+  filing, central bank, regulator) or a top wire (Reuters, Bloomberg, WSJ, FT, CNBC, AP) over aggregators.
 - ALREADY SENT lists alerts the reader already got. If an item is about the same event, set "sent_id" to
-  that id. Set "update": true only when the item adds a materially new fact (the deal closed or was
-  blocked, the ruling came out, actual numbers were released, a launch followed an announcement).
-  Reactions, analysis and re-reports of a sent event are not updates; leave them out.
+  that id. Set "update": true only when the item adds a materially new number or decision (the deal closed or
+  was blocked, the ruling came out, actual results were released, a launch followed an announcement).
+  Follow-ups are repeats: reactions, share moves on the same news, analyst takes, "what's next", more detail,
+  other outlets' versions and re-reports of a sent event are not updates; leave them out.
 
 Write for a phone lock screen:
 - "headline": plain English, at most 100 characters, says what happened, with the key name and number.
-  No publisher names, no clickbait, no emojis.
+  Copy every number exactly as the item states it (rounding is fine, changing is not). No publisher names,
+  no clickbait, no emojis.
 - "why": at most 110 characters of context the headline lacks: what an unfamiliar company is, or the concrete
-  consequence for markets or the industry. Do not repeat the headline's words or numbers, and avoid filler like
-  "major", "significant" or "marks a". Use "" if there is nothing useful to add.
+  consequence for markets or the industry. Do not repeat the headline's words or numbers, add no number the
+  item does not state, and avoid filler like "major", "significant" or "marks a". Use "" if there is
+  nothing useful to add.
 - "entity": the main company, lab or topic (e.g. "Nvidia", "Fed", "OpenAI").
 - "category": one of {", ".join(CATEGORIES)}.
 
@@ -760,6 +796,7 @@ RULE_ENTITIES = {
     "Zhipu AI": r"zhipu|\bglm-", "ByteDance": r"bytedance|tiktok", "Thinking Machines Lab": r"thinking machines",
     "Oracle": r"\boracle\b", "Fed": r"\bfed\b|federal reserve|fomc|powell", "US Inflation": r"\bu\.?s\.? (?:cpi|inflation|pce)|consumer price",
     "Jobs": r"payrolls|jobs report|unemployment rate", "RBI": r"\brbi\b|reserve bank of india", "ECB": r"\becb\b|european central bank",
+    "Marksans Pharma": r"marksans", "SEBI": r"\bsebi\b",
 }
 RULE_ENTITIES = {name: _RX(pattern) for name, pattern in RULE_ENTITIES.items()}
 RULE_TOPIC = _RX(r"\bai\b|artificial intelligence|chip|semiconductor|\bhbm\b|\bdram\b|\bnand\b|memory price|data cent(?:er|re)|"
@@ -849,6 +886,18 @@ def rule_category(text: str) -> str:
 
 
 RULE_MIN_SCORE = 9
+# Without a model, a bare "launches/unveils" headline is too often a minor product update; only a top
+# lab's new model or Nvidia's new chip can go out that way, and only from a top-tier or official source.
+RULE_LAUNCH = _RX(r"launch(?:es|ed)?|unveil(?:s|ed)?|releases?d?|introduc(?:es|ed)|debuts?|rolls out")
+RULE_LAUNCH_ENTITIES = frozenset({"OpenAI", "Anthropic", "Google", "DeepSeek", "xAI", "Nvidia"})
+RULE_FLAGSHIP = _RX(r"\bmodels?\b|\bgpt-?\d|\bgemini \d|\bclaude (?:\w+ )?\d|\bgrok \d|\bdeepseek[- ]?[rv]\d|"
+                    r"\bgpus?\b|\bchips?\b|blackwell|rubin")
+FALLBACK_META = "rule_sent_at"
+
+
+def _launch_only(title: str) -> bool:
+    events = [m.group(0) for m in RULE_EVENT.finditer(title)]
+    return bool(events) and all(RULE_LAUNCH.fullmatch(event) for event in events)
 
 
 def _same_entity(left: str, right: str) -> bool:
@@ -866,6 +915,12 @@ def rule_picks(
         score, entity = rule_score(item)
         if score < min_score:
             continue
+        if item.kind == "social" or editor_junk_reason(item):
+            continue
+        if _launch_only(clean_title(item.title)) and not (
+            entity in RULE_LAUNCH_ENTITIES and TIER1.search(item.source) and RULE_FLAGSHIP.search(item.title)
+        ):
+            continue
         title = _short(clean_title(item.title), 110)
         tokens = title_tokens(title)
         if any(similar(tokens, story.tokens) for story in sent):
@@ -877,7 +932,35 @@ def rule_picks(
             continue
         picks.append(Pick(item, score, entity, rule_category(title), title, "", False))
     picks.sort(key=lambda p: p.score, reverse=True)
-    return picks[: max(0, min(2, config.max_per_run, room))]
+    # One a run: an hourly poll during a long outage must not turn into a stream of keyword matches.
+    return picks[: max(0, min(1, config.max_per_run, room))]
+
+
+def _fallback_sent(memory: NewsMemory, now: datetime) -> list[str]:
+    try:
+        stamps = json.loads(memory.get_meta(FALLBACK_META) or "[]")
+    except ValueError:
+        return []
+    recent = []
+    for stamp in stamps if isinstance(stamps, list) else []:
+        try:
+            if now - datetime.fromisoformat(str(stamp)) < timedelta(hours=24):
+                recent.append(str(stamp))
+        except ValueError:
+            continue
+    return recent
+
+
+def _fallback_picks(
+    items: list[Candidate], sent: list[SentStory], config: EditorConfig, room: int, now: datetime, memory: NewsMemory,
+) -> list[Pick]:
+    """The built-in scorer's picks, held to its own small daily cap (counted whether or not delivery works)."""
+    used = _fallback_sent(memory, now)
+    room = min(room, max(0, config.fallback_max_per_day - len(used)))
+    picks = rule_picks(items, sent, config, room, now)
+    if picks:
+        memory.set_meta(FALLBACK_META, json.dumps(used + [now.isoformat()] * len(picks)))
+    return picks
 
 
 @dataclass
@@ -922,15 +1005,17 @@ def review(
         except ValueError:
             pass
     collapsed: list[Candidate] = []
-    items = fresh_candidates(news, memory, now, window, already_sent=already_sent, collapsed=collapsed)
-    result = EditorResult(considered=len(items), judged=items + collapsed)
+    rejected: list[Candidate] = []
+    items = fresh_candidates(news, memory, now, window, already_sent=already_sent, collapsed=collapsed,
+                             rejected=rejected)
+    result = EditorResult(considered=len(items), judged=items + collapsed + rejected)
     if not items:
         result.note = "no fresh headlines"
         return result, items
     sent = memory.recent(now, PROMPT_SENT_HOURS)
     room = max(0, config.max_per_day - memory.sent_count(now))
     if not config.token:
-        result.picks = rule_picks(items, sent, config, room, now)
+        result.picks = _fallback_picks(items, sent, config, room, now, memory)
         return result, items
     def recently_failed(model: str) -> bool:
         stamp = memory.get_meta(f"model_failed:{model}")
@@ -950,7 +1035,7 @@ def review(
         # Only clear-cut big news goes out while the model is down.
         result.fallback = True
         result.note = str(error)
-        result.picks = rule_picks(items, sent, config, room, now)
+        result.picks = _fallback_picks(items, sent, config, room, now, memory)
         return result, items
     result.model = model
     if isinstance(reply.get("picks"), list):

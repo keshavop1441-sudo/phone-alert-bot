@@ -3765,3 +3765,111 @@ class ImportanceFilter:
 
     def allows(self, alert: Alert) -> bool:
         return self.evaluate(alert)[0]
+
+
+# ---------------------------------------------------------------------------
+# Cheap pre-filter for the news editor: obvious non-news never reaches the language model.
+
+_EDITOR_JUNK_PREFIX = re.compile(
+    r"^(?:opinion|editorial|column|commentary|analysis|explainer|breakingviews|perspective|viewpoint|"
+    r"guest (?:post|column)|sponsored|paid (?:post|content)|partner content|advertorial|podcast|video|"
+    r"watch|listen|quiz|live|live updates|live blog|recap|week ahead|morning (?:brief|bid|briefing)|"
+    r"evening (?:brief|briefing)|market (?:wrap|recap)|newsletter|chart of the day|sector update|factbox|insight)"
+    r"(?:\s*[:|]|\s+[–—-]\s+)",
+    re.I,
+)
+_EDITOR_WIRE_FEATURE = re.compile(r"^(?:ANALYSIS|BREAKINGVIEWS|COLUMN|EXPLAINER|INSIGHT|FACTBOX|PREVIEW|VIEW|OPINION)-")
+_EDITOR_JUNK_SUFFIX = re.compile(
+    r"[|–—-]\s*(?:opinion|analysis|commentary|column|editorial|podcast|video|sponsored)\s*$", re.I,
+)
+_EDITOR_JUNK_PATTERNS = (
+    ("stock-picking", re.compile(
+        r"\b(?:stocks?|shares|names|picks|plays|etfs?|coins?|tokens?|altcoins?|cryptos?|cryptocurrenc(?:y|ies))\s+"
+        r"(?:\w+\s+){0,2}to\s+(?:buy|watch|own|sell|avoid|consider|hold|add)\b|"
+        r"\bshould you (?:buy|sell|hold)\b|\bis it (?:time|too late) to (?:buy|sell)\b|\bbuy the dip\b|"
+        r"\b(?:no-brainer|screaming|strong) buy\b|\bmillionaire[- ]maker\b|\bmake you (?:rich|a millionaire)\b|"
+        r"\bretire (?:rich|early)\b|\bpassive income\b|\bdividend (?:stocks?|aristocrats?|kings?)\b|"
+        r"\b(?:undervalued|overvalued|cheap) (?:\w+\s+)?stocks?\b|\bstock (?:forecast|prediction)\b|"
+        r"^better\b|\bbetter (?:ai |tech |chip |dividend |growth |value )?(?:stock|buy)\b|\bbuy,? (?:sell|hold),? or (?:sell|hold)\b",
+        re.I,
+    )),
+    ("listicle", re.compile(
+        r"^(?:the\s+|top\s+|these\s+)?\d{1,2}\s+(?:\w+\s+){0,4}"
+        r"(?:stocks?|things|ways|reasons|lessons|signs|tips|charts|takeaways|questions|companies|startups|trends|"
+        r"predictions|tools|apps|picks|etfs?|moments|facts|mistakes)\b|"
+        r"^top\s+\d{1,2}\b|\b(?:top|best)\s+\d{1,2}\s+",
+        re.I,
+    )),
+    ("analyst chatter", re.compile(
+        r"\bprice targets?\b|"
+        r"\b(?:upgrades?|downgrades?|upgraded|downgraded|initiates?|initiated|reiterates?|reiterated|maintains?)\b"
+        r".{0,50}\b(?:to|at|with|as)\s+(?:an?\s+)?(?:buy|sell|hold|neutral|outperform|underperform|overweight|"
+        r"underweight|equal[- ]weight|market perform|sector perform|strong buy|peer perform|accumulate|reduce)\b|"
+        r"\b(?:initiates?|initiated|resumes?|starts?) coverage\b|"
+        r"\b(?:outperform|underperform|overweight|underweight|equal[- ]weight|neutral|buy|sell|hold) rating\b",
+        re.I,
+    )),
+    ("preview", re.compile(
+        r"\bwhat to (?:expect|watch|know)\b|\bwhat you need to know\b|\bthings to (?:know|watch)\b|"
+        r"\b(?:earnings|results|fomc|fed|cpi|jobs report|ipo) preview\b|^preview\b|\bweek ahead\b|\bday ahead\b|"
+        r"\bahead of (?:\w+\s+){0,4}(?:earnings|results|report|decision|meeting|print|data|ipo|launch|"
+        r"announcement|event|keynote|testimony|speech|minutes)\b|"
+        r"\bstocks? (?:making|moving) (?:the )?(?:biggest )?moves\b|\bstock market today\b|"
+        r"\b(?:biggest|top) (?:stock )?(?:gainers|losers|movers)\b|\bwinners and losers\b",
+        re.I,
+    )),
+    ("explainer", re.compile(
+        r"^why\b|\bwhy (?:\w+\s+){0,6}matters?\b|\bwhat (?:it|this|that) means\b|"
+        r"\bhere(?:['’]s|\s+is)\s+(?:why|what|how)\b|^how to\b|\bhow to (?:buy|invest|use|get|watch|set up|make money|trade)\b|"
+        r"\bexplained\b|\bexplainer\b|\bdeep dive\b|\bthe (?:real|bigger|untold) story\b|\bbig picture\b|"
+        r"\bround-?up\b|\bthis week in\b|\bweek in review\b|\byear in review\b|\btakeaways\b|"
+        r"\blive (?:updates|blog|coverage)\b|\bhands[- ]on\b|\breview:\s|\b(?:i|we) tried\b|\btips (?:and|&) tricks\b",
+        re.I,
+    )),
+    ("promotion", re.compile(
+        r"\b(?:sponsored|paid (?:post|content|partnership)|partner content|advertorial|brandvoice|press release distribution)\b|"
+        r"\b\d{1,2}%\s+off\b|\b(?:black friday|cyber monday|prime day|holiday) deals?\b|\bdeal of the day\b|"
+        r"\bgift guide\b|\bbest (?:\w+\s+){0,3}deals\b|\bpromo code\b|\bcoupon code\b",
+        re.I,
+    )),
+    ("crypto shilling", re.compile(
+        r"\bprice predictions?\b|\bpre-?sale\b|\bmeme ?coins?\b|\bnext (?:\d+x|bitcoin|shiba|dogecoin|solana)\b|"
+        r"\b\d{2,4}x (?:gains?|returns?|potential|rally)\b|\bto the moon\b|\bairdrop\b|\baltcoin season\b|"
+        r"\bcould (?:\w+\s+){0,3}(?:explode|skyrocket|soar|10x|100x)\b",
+        re.I,
+    )),
+    ("celebrity", re.compile(
+        r"\bnet worth\b|\bkardashian|\btaylor swift\b|\bcelebrit(?:y|ies)\b|\bhoroscope\b|\bred carpet\b|"
+        r"\broyal family\b|\bzodiac\b",
+        re.I,
+    )),
+)
+_EDITOR_CREDIT_RATING = re.compile(r"\b(?:moody['’]?s|fitch|s&p global ratings|credit rating|sovereign)\b", re.I)
+
+
+def editor_junk_reason(candidate: Candidate) -> str:
+    """Why a headline is obvious non-news for the phone (opinion, listicle, preview, promo...), or ""."""
+    if candidate.kind == "filing":
+        return ""  # SEC filings carry their own facts; the editor judges whether they matter
+    raw = " ".join(_clean(candidate.title or "").split())
+    if not raw:
+        return ""
+    if candidate.kind != "social":
+        if _is_low_quality_publisher(candidate.source):
+            return "low-quality publisher"
+        tail = re.split(r"\s+[-–—|]\s+", raw)
+        if len(tail) > 1 and _is_low_quality_publisher(tail[-1]):
+            return "low-quality publisher"
+    title = re.sub(r"\s+[-–—|]\s+[^-–—|]{2,60}$", "", raw) if candidate.kind != "social" else raw
+    if len(title) < 20:
+        title = raw
+    if _EDITOR_JUNK_PREFIX.search(title) or _EDITOR_WIRE_FEATURE.search(title) or _EDITOR_JUNK_SUFFIX.search(raw):
+        return "opinion or format piece"
+    if candidate.kind != "social" and title.rstrip(" .\"'’”").endswith("?"):
+        return "question headline"
+    for reason, pattern in _EDITOR_JUNK_PATTERNS:
+        if pattern.search(title):
+            if reason == "analyst chatter" and _EDITOR_CREDIT_RATING.search(title):
+                continue  # a sovereign or credit-rating action is real news
+            return reason
+    return ""
