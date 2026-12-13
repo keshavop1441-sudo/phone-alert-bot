@@ -134,6 +134,40 @@ def similar(left: frozenset[str], right: frozenset[str]) -> bool:
     return shared >= 4 and shared / min(len(left), len(right)) >= 0.75
 
 
+NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+YEAR = re.compile(r"(?:19|20)\d\d")
+# Words that turn an earlier story into a new event (the deal closed, the regulator ruled, guidance moved).
+DECISION = re.compile(
+    r"\b(?:(approv)(?:e|es|ed|al)|(clos)(?:es|ed)|(complet)(?:es|ed)|(confirm)(?:s|ed)?|(finali[sz])(?:es|ed)|"
+    r"(block)(?:s|ed)|(rul)(?:ed|es\s+(?:against|in\s+favou?r|that))|(rais)(?:es|ed|e)?\s+(?:\S+\s+){0,2}(?:guidance|outlook|forecast)|"
+    r"(cut|lower)(?:s|ed)?\s+(?:\S+\s+){0,2}(?:guidance|outlook|forecast))\b",
+    re.IGNORECASE,
+)
+
+
+def _numbers(text: str) -> set[str]:
+    found = set()
+    for raw in NUMBER.findall(text or ""):
+        number = raw.replace(",", "")
+        if "." in number:
+            number = number.rstrip("0").rstrip(".")
+        found.add(number.lstrip("0") or "0")
+    return found
+
+
+def _decisions(text: str) -> set[str]:
+    return {next(g for g in match.groups() if g).lower()[:5] for match in DECISION.finditer(text or "")}
+
+
+def new_hard_facts(title: str, story: "SentStory") -> list[str]:
+    """Numbers (not years) and decision words in a headline that the sent alert did not have."""
+    seen = f"{story.headline} {' '.join(sorted(story.tokens))}"
+    title = clean_title(title)
+    facts = sorted(n for n in _numbers(title) - _numbers(seen) if not YEAR.fullmatch(n))
+    facts += sorted(_decisions(title) - _decisions(seen))
+    return facts
+
+
 def _hash(value: str) -> str:
     return sha256(value.encode("utf-8")).hexdigest()
 
@@ -339,6 +373,7 @@ def fresh_candidates(
     already_sent: Callable[[Candidate], bool] | None = None,
     collapsed: list[Candidate] | None = None,
     rejected: list[Candidate] | None = None,
+    possible_updates: dict[Candidate, tuple[int, list[str]]] | None = None,
 ) -> list[Candidate]:
     """New headlines inside the window, minus ones judged or sent before, one per near-identical title.
 
@@ -364,9 +399,15 @@ def fresh_candidates(
                 rejected.append(candidate)
             continue
         tokens = title_tokens(title)
-        if any(similar(tokens, story.tokens) for story in sent):
-            # Same wording as a sent story; a real follow-up will carry new words.
-            continue
+        overlap = [story for story in sent if similar(tokens, story.tokens)]
+        if overlap:
+            # Same wording as a sent story. Keep it only when it carries a new hard fact (a number or a
+            # decision such as "closes" or "raises guidance"); the model then decides if it is an update.
+            story = overlap[0]
+            facts = new_hard_facts(candidate.title, story)
+            if not facts or possible_updates is None:
+                continue
+            possible_updates[candidate] = (story.row_id, facts)
         if any(similar(tokens, other) for _, other in picked):
             if collapsed is not None:
                 collapsed.append(candidate)
@@ -446,6 +487,9 @@ Rules:
   was blocked, the ruling came out, actual results were released, a launch followed an announcement).
   Follow-ups are repeats: reactions, share moves on the same news, analyst takes, "what's next", more detail,
   other outlets' versions and re-reports of a sent event are not updates; leave them out.
+- An item marked "(possible update of S12; new: ...)" overlaps that sent alert but has those new numbers or
+  decision words. If they are a material new fact by the rule above, set "sent_id": "S12" and "update": true;
+  if it is only a rewrite, a share move or a re-report of the same fact, leave it out.
 
 Write for a phone lock screen:
 - "headline": plain English, at most 100 characters, says what happened, with the key name and number.
@@ -464,7 +508,10 @@ Reply with JSON only:
 List only items scoring 7 or more, best first, at most 8. Use {{"picks": []}} when nothing qualifies."""
 
 
-def build_user_prompt(items: list[Candidate], sent: list[SentStory], now: datetime) -> str:
+def build_user_prompt(
+    items: list[Candidate], sent: list[SentStory], now: datetime,
+    possible_updates: dict[Candidate, tuple[int, list[str]]] | None = None,
+) -> str:
     lines = [f"Current time (UTC): {now:%Y-%m-%d %H:%M}", "", "ALREADY SENT (newest first):"]
     if sent:
         for story in sent[:MAX_PROMPT_SENT]:
@@ -479,6 +526,9 @@ def build_user_prompt(items: list[Candidate], sent: list[SentStory], now: dateti
         extra = ""
         if summary and not similar(title_tokens(summary[:200]), title_tokens(title)):
             extra = f" | {summary[:160]}"
+        hint = (possible_updates or {}).get(item)
+        if hint:
+            extra += f" (possible update of S{hint[0]}; new: {', '.join(hint[1])[:60]})"
         lines.append(f"N{index} [{item.source[:40]}] {title}{extra}")
     return "\n".join(lines)
 
@@ -682,7 +732,7 @@ def choose(
         candidate = by_id.get(str(entry.get("id", "")).strip().upper())
         try:
             score = int(float(entry.get("score", 0)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if candidate is None or score < config.min_score:
             continue
@@ -724,13 +774,6 @@ def choose(
     kept = picks[:limit]
     kept += [p for p in picks[limit:] if p.score >= 10][: max(0, config.max_per_run - len(kept))]
     return kept
-
-
-NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
-
-
-def _numbers(text: str) -> set[str]:
-    return {n.replace(",", "").rstrip(".0") or "0" for n in NUMBER.findall(text or "")}
 
 
 def numbers_grounded(written: str, source: str) -> bool:
@@ -909,7 +952,8 @@ def rule_picks(
     items: list[Candidate], sent: list[SentStory], config: EditorConfig, room: int, now: datetime,
 ) -> list[Pick]:
     min_score = max(config.min_score, RULE_MIN_SCORE)
-    recent_entities = {story.entity for story in sent if now - story.sent_at < timedelta(hours=20)}
+    cooldown = timedelta(hours=max(20.0, config.entity_cooldown_hours))
+    recent_entities = {story.entity for story in sent if now - story.sent_at < cooldown}
     picks = []
     for item in items:
         score, entity = rule_score(item)
@@ -1006,8 +1050,9 @@ def review(
             pass
     collapsed: list[Candidate] = []
     rejected: list[Candidate] = []
+    possible_updates: dict[Candidate, tuple[int, list[str]]] = {}
     items = fresh_candidates(news, memory, now, window, already_sent=already_sent, collapsed=collapsed,
-                             rejected=rejected)
+                             rejected=rejected, possible_updates=possible_updates)
     result = EditorResult(considered=len(items), judged=items + collapsed + rejected)
     if not items:
         result.note = "no fresh headlines"
@@ -1028,7 +1073,7 @@ def review(
     skip = frozenset(m for m in candidates_models | set(_known_failed(memory)) if recently_failed(m))
     try:
         model, reply = ask_model(
-            config, SYSTEM_PROMPT, build_user_prompt(items, sent, now), skip=skip,
+            config, SYSTEM_PROMPT, build_user_prompt(items, sent, now, possible_updates), skip=skip,
             on_failure=lambda name: memory.set_meta(f"model_failed:{name}", now.isoformat()),
         )
     except ModelUnavailable as error:

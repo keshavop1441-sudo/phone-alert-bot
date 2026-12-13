@@ -492,3 +492,75 @@ class FallbackTests(MemoryCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FollowUpTests(MemoryCase):
+    """Material follow-ups to a sent story reach the model flagged; pure rewrites still do not."""
+
+    config = EditorConfig(token="x", min_score=8, max_per_run=3, max_per_day=12)
+
+    def test_overlapping_headline_with_new_number_or_decision_is_flagged(self):
+        self.send("OpenAI raises $40 billion in funding round led by SoftBank", hours_ago=5)
+        self.send("SanDisk shares fall after company cuts full-year guidance", hours_ago=5)
+        sent = {s.headline: s.row_id for s in self.memory.recent(NOW, 72)}
+        closed = news("OpenAI closes $40 billion funding round led by SoftBank")
+        number = news("SanDisk shares fall 15% after company cuts full-year guidance")
+        flagged = {}
+        result = fresh_candidates([closed, number], self.memory, NOW, 3, possible_updates=flagged)
+        self.assertEqual(set(result), {closed, number})
+        self.assertEqual(flagged[closed], (sent["OpenAI raises $40 billion in funding round led by SoftBank"], ["clos"]))
+        self.assertEqual(flagged[number][1], ["15"])
+        prompt = editor.build_user_prompt(result, self.memory.recent(NOW, 72), NOW, flagged)
+        self.assertIn(f"(possible update of S{flagged[closed][0]}; new: clos)", prompt)
+
+    def test_pure_rewrites_years_and_old_numbers_stay_dropped(self):
+        self.send("Samsung to Buy Modexus for $14.5 Billion in AI Infrastructure Push")
+        flagged = {}
+        rewrites = [
+            news("Samsung agrees to buy Modexus for $14.5 billion in AI infrastructure push", source="CNBC"),
+            news("Samsung to buy Modexus for $14.5 billion in 2026 AI infrastructure push", source="FT"),
+        ]
+        self.assertEqual(fresh_candidates(rewrites, self.memory, NOW, 3, possible_updates=flagged), [])
+        self.assertEqual(flagged, {})
+        # Callers that do not ask for possible updates keep the old behaviour.
+        self.send("SanDisk shares fall after company cuts full-year guidance")
+        follow = news("SanDisk shares fall 15% after company cuts full-year guidance")
+        self.assertEqual(fresh_candidates([follow], self.memory, NOW, 3), [])
+
+    def test_new_hard_facts(self):
+        self.send("Micron forecasts Q2 revenue above estimates", headline="Micron forecasts Q2 revenue above estimates")
+        story = self.memory.recent(NOW, 72)[0]
+        self.assertEqual(editor.new_hard_facts("Micron forecasts Q2 revenue of $18.7 billion above estimates", story),
+                         ["18.7"])
+        self.assertEqual(editor.new_hard_facts("Micron raises full-year guidance after Q2 revenue beat", story),
+                         ["rais"])
+        self.assertEqual(editor.new_hard_facts("Micron forecasts Q2 revenue above estimates in 2026", story), [])
+
+    def test_numbers_are_not_confused_by_trailing_zeros(self):
+        self.assertEqual(editor._numbers("$50B, 10%, 100 jobs, 1,000, 2.50, 0.5"),
+                         {"50", "10", "100", "1000", "2.5", ".5"})
+        self.assertFalse(editor.numbers_grounded("Deal worth $50B", "Deal worth $5B"))
+        self.assertTrue(editor.numbers_grounded("Shares up 11.4%", "Shares up 11.44%"))
+
+    def test_model_confirms_flagged_follow_up_as_update_and_cooldown_lets_it_through(self):
+        self.send("OpenAI raises $40 billion in funding round led by SoftBank", hours_ago=3)
+        sent = self.memory.recent(NOW, 72)
+        items = [news("OpenAI closes $40 billion funding round led by SoftBank")]
+        sid = f"S{sent[0].row_id}"
+        base = {"id": "N1", "score": 8, "entity": "Co", "category": "Funding",
+                "headline": "OpenAI closes $40 billion funding round led by SoftBank"}
+        # Not confirmed by the model: still a repeat, dropped.
+        self.assertEqual(choose({"picks": [dict(base)]}, items, sent, self.config, 12, NOW), [])
+        self.assertEqual(choose({"picks": [dict(base, sent_id=sid, update=False)]}, items, sent, self.config, 12, NOW), [])
+        picks = choose({"picks": [dict(base, sent_id=sid, update=True)]}, items, sent, self.config, 12, NOW)
+        self.assertEqual(len(picks), 1)
+        self.assertTrue(picks[0].headline.startswith("Update: OpenAI closes"))
+
+    def test_fallback_scorer_never_sends_a_flagged_follow_up(self):
+        self.send("Nvidia agrees to buy Groq for $20 billion in cash deal", hours_ago=2)
+        sent = self.memory.recent(NOW, 72)
+        item = news("Nvidia completes $20 billion Groq cash deal after approval")
+        flagged = {}
+        items = fresh_candidates([item], self.memory, NOW, 3, possible_updates=flagged)
+        self.assertEqual(items, [item])
+        self.assertEqual(editor.rule_picks(items, sent, self.config, 3, NOW), [])

@@ -150,6 +150,9 @@ jobs:
           EDITOR_MIN_SCORE: ${{ vars.EDITOR_MIN_SCORE }}
           EDITOR_MAX_PER_RUN: ${{ vars.EDITOR_MAX_PER_RUN }}
           EDITOR_MAX_PER_DAY: ${{ vars.EDITOR_MAX_PER_DAY }}
+          EDITOR_ENTITY_COOLDOWN_HOURS: ${{ vars.EDITOR_ENTITY_COOLDOWN_HOURS }}
+          EDITOR_ENTITY_REPEAT_SCORE: ${{ vars.EDITOR_ENTITY_REPEAT_SCORE }}
+          EDITOR_FALLBACK_MAX_PER_DAY: ${{ vars.EDITOR_FALLBACK_MAX_PER_DAY }}
         shell: bash
         run: |
           umask 077
@@ -264,6 +267,9 @@ jobs:
           EDITOR_MIN_SCORE: ${{ vars.EDITOR_MIN_SCORE }}
           EDITOR_MAX_PER_RUN: ${{ vars.EDITOR_MAX_PER_RUN }}
           EDITOR_MAX_PER_DAY: ${{ vars.EDITOR_MAX_PER_DAY }}
+          EDITOR_ENTITY_COOLDOWN_HOURS: ${{ vars.EDITOR_ENTITY_COOLDOWN_HOURS }}
+          EDITOR_ENTITY_REPEAT_SCORE: ${{ vars.EDITOR_ENTITY_REPEAT_SCORE }}
+          EDITOR_FALLBACK_MAX_PER_DAY: ${{ vars.EDITOR_FALLBACK_MAX_PER_DAY }}
         shell: bash
         run: |
           set -euo pipefail

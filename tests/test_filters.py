@@ -2290,6 +2290,15 @@ class EditorJunkPrefilterTests(unittest.TestCase):
         from filters import editor_junk_reason
         return editor_junk_reason(Candidate(title=title, url="https://example.com/a", source=source, kind=kind))
 
+    def test_reported_moves_with_hard_numbers_pass(self):
+        for title in (
+            "Nvidia shares slide 8% ahead of earnings as China ban bites",
+            "Why Nvidia is cutting its forecast: China export ban costs $5.5 billion",
+            "Live: Fed raises rates by 75 basis points",
+        ):
+            with self.subTest(title=title):
+                self.assertFalse(self.reason(title))
+
     def test_market_moving_headlines_pass(self):
         for title in (
             "Fed cuts rates by 25 basis points, signals fewer cuts in 2027",

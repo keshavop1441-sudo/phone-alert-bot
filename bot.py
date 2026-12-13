@@ -1938,6 +1938,7 @@ def run_editor(
                     original = items[index].title if 0 <= index < len(items) else "?"
                     print(f"  {entry.get('score')} {item_id} {entry.get('headline')}  <=  {original[:100]}")
         delivered = 0
+        failed_keys: set[str] = set()
         for alert, candidate, headline in alerts:
             if dry_run:
                 print(f"SEND {alert.entity} · {alert.category} | {alert.title}\n    {alert.url}")
@@ -1947,12 +1948,14 @@ def run_editor(
             memory.finish_send(row, status)
             if status == "failed":
                 errors += 1
+                failed_keys.update(_editor.candidate_keys(candidate))
             else:
                 delivered += 1
 
         if not dry_run and not result.fallback:
             memory.mark_screened(
-                (key for item in result.judged for key in _editor.candidate_keys(item)), now,
+                (key for item in result.judged for key in _editor.candidate_keys(item) if key not in failed_keys),
+                now,
             )
             memory.set_meta("last_review_at", now.isoformat())
 
@@ -1981,8 +1984,17 @@ def run_once(
     settings: Settings, *, dry_run: bool = False, now: datetime | None = None, with_llm: bool = False,
 ) -> int:
     clock = now or utc_now()
-    # Remove alerts older than NTFY_DELETE_AFTER_HOURS from the phone (never sends in a dry run, never raises).
-    Notifier(settings).cleanup_ntfy(dry_run=dry_run)
+    try:
+        return _run_once(settings, clock, now, dry_run=dry_run, with_llm=with_llm)
+    finally:
+        # Remove alerts older than NTFY_DELETE_AFTER_HOURS from the phone after delivery, so deletes never
+        # delay or use up the budget of real alerts (never sends in a dry run, never raises).
+        Notifier(settings).cleanup_ntfy(dry_run=dry_run, now=clock.timestamp())
+
+
+def _run_once(
+    settings: Settings, clock: datetime, now: datetime | None, *, dry_run: bool, with_llm: bool,
+) -> int:
     records, successes, total = collect(settings, clock, dry_run=dry_run)
     counts = DeliveryCounts()
     if not successes:
@@ -2103,7 +2115,8 @@ def find_chat_ids(settings: Settings) -> int:
                 first_name = str(chat.get("first_name") or "").replace("\n", " ").replace("\r", " ")[:80]
                 private.append((update_id, chat["id"], first_name))
     if not private:
-        LOG.error("No private chat found. Open your bot in Telegram, tap Start and send it a message.")
+        LOG.error("No private chat found. Send your bot a new message now, then run this command again "
+                  "(alert cleanup hides chat messages sent before this check).")
         return 1
     _, chat_id, first_name = max(private, key=lambda row: row[0])
     print(f"TELEGRAM_CHAT_ID={chat_id}")

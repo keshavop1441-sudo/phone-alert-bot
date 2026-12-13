@@ -1506,3 +1506,12 @@ class ExpandedPlainEnglishAndQuietHoursTests(unittest.TestCase):
             quiet_notifier.send("ntfy", high_alert)
             self.assertEqual(post.call_args.kwargs["headers"]["X-Priority"], "4")
 
+
+
+class NtfyMessageUrlTests(unittest.TestCase):
+    def test_sequence_id_goes_in_the_path_not_after_a_query(self):
+        from notifier import _ntfy_message_url
+        self.assertEqual(_ntfy_message_url("https://ntfy.sh/topic/", "a1"), "https://ntfy.sh/topic/a1")
+        self.assertEqual(
+            _ntfy_message_url("https://ntfy.sh/topic?auth=abc", "a1"), "https://ntfy.sh/topic/a1?auth=abc",
+        )

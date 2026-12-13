@@ -8,7 +8,7 @@ import json
 import logging
 import re
 import sqlite3
-from time import sleep, time
+from time import monotonic, sleep, time
 from typing import TYPE_CHECKING
 from unicodedata import category
 from urllib.parse import urlsplit, urlunsplit
@@ -1722,8 +1722,13 @@ def _new_ntfy_sequence_id() -> str:
     return "a" + uuid4().hex[:20]
 
 
+# Old-alert deletes share the send spacing; cap their wall time so a run never nears the job timeout.
+NTFY_CLEANUP_BUDGET_SECONDS = 60
+
+
 def _ntfy_message_url(topic_url: str, seq_id: str) -> str:
-    return topic_url.rstrip("/") + "/" + seq_id
+    parts = urlsplit(topic_url)
+    return urlunsplit(parts._replace(path=parts.path.rstrip("/") + "/" + seq_id, fragment=""))
 
 
 def _ntfy_actions(delete_url: str, token: str = "") -> str:
@@ -2120,7 +2125,11 @@ class Notifier:
                     if due:
                         LOG.info("Dry run: %d old ntfy alert(s) would be removed from the phone.", len(due))
                     return 0, 0, len(due)
+                deadline = monotonic() + NTFY_CLEANUP_BUDGET_SECONDS
                 for seq_id in due:
+                    if monotonic() > deadline:
+                        LOG.info("ntfy cleanup time budget used; remaining old alerts will be removed next run.")
+                        break
                     if not NTFY_SEQUENCE_ID.match(seq_id):
                         state.mark_ntfy_deleted(seq_id, clock)
                         continue

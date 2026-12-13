@@ -3845,6 +3845,14 @@ _EDITOR_JUNK_PATTERNS = (
     )),
 )
 _EDITOR_CREDIT_RATING = re.compile(r"\b(?:moody['’]?s|fitch|s&p global ratings|credit rating|sovereign)\b", re.I)
+# A hard number (8%, 25 bps, $5.5 billion) means a reported fact, not a preview or explainer.
+_EDITOR_HARD_FACT = re.compile(
+    r"\d[\d.,]*\s*(?:%|(?:percent|bps|basis points|billion|million|trillion|crore)\b)|[$€£₹]\s?\d", re.I,
+)
+_EDITOR_SAID = re.compile(r"\b(?:says|said|warns|tells)\b", re.I)
+_EDITOR_REAL_PREVIEW = re.compile(
+    r"\bwhat to (?:expect|watch|know)\b|\bpreview\b|\b(?:week|day) ahead\b|\bstock market today\b|\bmovers\b|\bmoves\b", re.I,
+)
 
 
 def editor_junk_reason(candidate: Candidate) -> str:
@@ -3864,12 +3872,18 @@ def editor_junk_reason(candidate: Candidate) -> str:
     if len(title) < 20:
         title = raw
     if _EDITOR_JUNK_PREFIX.search(title) or _EDITOR_WIRE_FEATURE.search(title) or _EDITOR_JUNK_SUFFIX.search(raw):
-        return "opinion or format piece"
+        if not (re.match(r"(?:live|watch|video)\s*[:|]", title, re.I) and _EDITOR_HARD_FACT.search(title)):
+            return "opinion or format piece"
     if candidate.kind != "social" and title.rstrip(" .\"'’”").endswith("?"):
         return "question headline"
     for reason, pattern in _EDITOR_JUNK_PATTERNS:
         if pattern.search(title):
             if reason == "analyst chatter" and _EDITOR_CREDIT_RATING.search(title):
                 continue  # a sovereign or credit-rating action is real news
+            if reason == "preview" and (_EDITOR_HARD_FACT.search(title) or (
+                    _EDITOR_SAID.search(title) and not _EDITOR_REAL_PREVIEW.search(title))):
+                continue  # "shares slide 8% ahead of earnings", "Powell says ... ahead of meeting"
+            if reason == "explainer" and _EDITOR_HARD_FACT.search(re.split(r"[:;]", title, maxsplit=1)[-1]) and re.search(r"[:;]", title):
+                continue  # "Why Nvidia is cutting its forecast: export ban costs $5.5 billion"
             return reason
     return ""
