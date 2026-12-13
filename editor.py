@@ -69,6 +69,11 @@ class EditorConfig:
     window_hours: float = 3.0
     max_window_hours: float = 12.0
     timeout: float = 40.0
+    # A second alert about the same company or topic inside this many hours must be a real
+    # update of a sent story or score at least entity_repeat_score (cross-outlet rewrites of
+    # one event otherwise slip past the wording check).
+    entity_cooldown_hours: float = 24.0
+    entity_repeat_score: int = 9
 
     @classmethod
     def from_env(cls) -> "EditorConfig":
@@ -94,6 +99,8 @@ class EditorConfig:
             min_score=number("EDITOR_MIN_SCORE", 8, 5, 10),
             max_per_run=number("EDITOR_MAX_PER_RUN", 3, 1, 10),
             max_per_day=number("EDITOR_MAX_PER_DAY", 12, 1, 50),
+            entity_cooldown_hours=number("EDITOR_ENTITY_COOLDOWN_HOURS", 24.0, 0.0, 72.0, float),
+            entity_repeat_score=number("EDITOR_ENTITY_REPEAT_SCORE", 9, 8, 10),
         )
 
 
@@ -601,15 +608,36 @@ def _short(text: str, limit: int) -> str:
     return cut + "…"
 
 
+def _sent_ref(value) -> str:
+    """Normalise the model's sent_id ("S12", "s12", "12", 12) to "S12"; "" for none."""
+    if value is None or isinstance(value, bool):
+        return ""
+    text = str(value).strip().upper()
+    if text in {"", "NULL", "NONE", "N/A", "NA", "0", "FALSE"}:
+        return ""
+    return f"S{text}" if text.isdigit() else text
+
+
+def _entity_recently_alerted(entity: str, sent: list[SentStory], picks: list, cutoff: datetime | None) -> bool:
+    if any(_same_entity(entity, pick.entity) for pick in picks):
+        return True
+    if cutoff is None:
+        return False
+    return any(story.sent_at >= cutoff and _same_entity(entity, story.entity) for story in sent)
+
+
 def choose(
     reply: dict,
     items: list[Candidate],
     sent: list[SentStory],
     config: EditorConfig,
     room_today: int,
+    now: datetime | None = None,
 ) -> list[Pick]:
     by_id = {f"N{index}": item for index, item in enumerate(items, 1)}
     sent_ids = {f"S{story.row_id}" for story in sent}
+    now = now or datetime.now(timezone.utc)
+    cutoff = None if config.entity_cooldown_hours <= 0 else now - timedelta(hours=config.entity_cooldown_hours)
     picks: list[Pick] = []
     raw = reply.get("picks") if isinstance(reply, dict) else None
     for entry in raw if isinstance(raw, list) else []:
@@ -622,9 +650,11 @@ def choose(
             continue
         if candidate is None or score < config.min_score:
             continue
-        sent_id = str(entry.get("sent_id") or "").strip().upper()
+        sent_id = _sent_ref(entry.get("sent_id"))
         update = bool(entry.get("update")) and sent_id in sent_ids
-        if sent_id in sent_ids and not update:
+        if sent_id and not update:
+            # The model tied this item to an alert already sent (even with an id we cannot
+            # resolve, such as "12" or "S99"), and it adds nothing new: it is a repeat.
             continue
         headline = _short(entry.get("headline") or clean_title(candidate.title), 110)
         if len(headline) < 15:
@@ -636,10 +666,17 @@ def choose(
             continue
         category = str(entry.get("category") or "").strip()
         category = next((c for c in CATEGORIES if c.lower() == category.lower()), "News")
+        entity = _short(entry.get("entity") or candidate.entity or category, 40)
+        named = bool(str(entry.get("entity") or candidate.entity or "").strip())
+        if (
+            named and not update and score < config.entity_repeat_score
+            and _entity_recently_alerted(entity, sent, picks, cutoff)
+        ):
+            continue
         picks.append(Pick(
             candidate=candidate,
             score=min(score, 10),
-            entity=_short(entry.get("entity") or candidate.entity or category, 40),
+            entity=entity,
             category=category,
             headline=("Update: " + headline) if update and not headline.lower().startswith("update") else headline,
             why=_short(entry.get("why"), 120),
@@ -921,5 +958,5 @@ def review(
     if re.search(r"(?:^|[-/])(?:lite|mini|nano)(?:$|[-/])", model):
         # A smaller fallback model is looser with the rubric, so it must score one point higher.
         config = replace(config, min_score=min(10, config.min_score + 1))
-    result.picks = choose(reply, items, sent, config, room)
+    result.picks = choose(reply, items, sent, config, room, now)
     return result, items
