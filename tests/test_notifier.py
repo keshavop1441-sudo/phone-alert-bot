@@ -1558,10 +1558,26 @@ class ExpandedPlainEnglishAndQuietHoursTests(unittest.TestCase):
         delete.assert_not_called()
 
         # Once alert 2 passes its own 24h mark (t1 + 24h), it is deleted.
+        # Also verify query-string NTFY_URLs preserve query params cleanly.
         at_alert2_24h = datetime.fromtimestamp(t1 + 24 * 3600, tz=timezone.utc)
         self.assertEqual(notifier.cleanup_expired_ntfy(now=at_alert2_24h), 1)
         delete.assert_called_once_with(
             f"https://ntfy.example/private-topic/{seq2}",
+            headers={"Authorization": "Bearer tk_delete_test"},
+            timeout=settings.http_timeout,
+            allow_redirects=False,
+        )
+
+        # Query parameters on NTFY_URL stay in the query string, not before sequence_id.
+        delete.reset_mock()
+        q_settings = replace(settings, ntfy_url="https://ntfy.example/private-topic?auth=abc")
+        q_notifier = Notifier(q_settings)
+        with patch("notifier.time", return_value=t0):
+            q_notifier.send("ntfy", ALERT)
+        seq_q = post.call_args.kwargs["headers"]["X-Sequence-ID"]
+        self.assertEqual(q_notifier.cleanup_expired_ntfy(now=at_24h), 1)
+        delete.assert_called_once_with(
+            f"https://ntfy.example/private-topic/{seq_q}?auth=abc",
             headers={"Authorization": "Bearer tk_delete_test"},
             timeout=settings.http_timeout,
             allow_redirects=False,

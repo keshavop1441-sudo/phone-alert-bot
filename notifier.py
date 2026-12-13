@@ -161,6 +161,12 @@ def _ntfy_tags(alert: Alert) -> str:
     return _NTFY_CATEGORY_TAGS.get(alert.category.upper(), "zap")
 
 
+def _ntfy_delete_url(ntfy_url: str, sequence_id: str) -> str:
+    parts = urlsplit(ntfy_url)
+    path = parts.path.rstrip("/") + f"/{sequence_id}"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
+
+
 def _ntfy_title(alert: Alert) -> str:
     return _one_line(f"{alert.entity} · {alert.category}", 180)
 
@@ -1935,7 +1941,6 @@ class Notifier:
         if not due:
             return 0
 
-        base_url = self.settings.ntfy_url.rstrip("/")
         headers = {"Authorization": f"Bearer {self.settings.ntfy_token}"} if self.settings.ntfy_token else {}
         deleted = 0
         try:
@@ -1946,7 +1951,7 @@ class Notifier:
                         continue
                     try:
                         response = requests.delete(
-                            f"{base_url}/{sequence_id}",
+                            _ntfy_delete_url(self.settings.ntfy_url, sequence_id),
                             headers=headers,
                             timeout=self.settings.http_timeout,
                             allow_redirects=False,
