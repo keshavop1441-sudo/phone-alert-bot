@@ -146,6 +146,76 @@ class ChooseTests(MemoryCase):
         self.assertEqual(choose(reply, items, [], self.config, room_today=12), [])
 
 
+class RepeatGuardTests(MemoryCase):
+    """Repeats seen in live logs: one company alerted again within hours under new wording."""
+
+    config = EditorConfig(token="x", min_score=8, max_per_run=3, max_per_day=12)
+
+    def sent_story(self, title, entity, hours_ago=5):
+        candidate = news(title)
+        row = self.memory.begin_send(title, candidate, entity, candidate.url, NOW - timedelta(hours=hours_ago))
+        self.memory.finish_send(row, "sent")
+        return self.memory.recent(NOW, 72)
+
+    def pick(self, score=8, entity="OpenAI", **extra):
+        return {"id": "N1", "score": score, "entity": entity, "category": "AI",
+                "headline": "OpenAI opens its agent platform to all business customers", **extra}
+
+    def test_model_sent_id_without_s_prefix_still_blocks_a_repeat(self):
+        sent = self.sent_story("OpenAI launches agent platform for enterprises", "OpenAI", hours_ago=30)
+        items = [news("OpenAI opens its agent platform to all business customers")]
+        for ref in (str(sent[0].row_id), sent[0].row_id, f"s{sent[0].row_id}"):
+            reply = {"picks": [self.pick(sent_id=ref, update=False)]}
+            self.assertEqual(choose(reply, items, sent, self.config, room_today=12, now=NOW), [], ref)
+
+    def test_unresolvable_sent_id_is_treated_as_a_repeat(self):
+        items = [news("OpenAI opens its agent platform to all business customers")]
+        reply = {"picks": [self.pick(sent_id="S999", update=True)]}
+        self.assertEqual(choose(reply, items, [], self.config, room_today=12, now=NOW), [])
+        reply = {"picks": [self.pick(sent_id=None)]}
+        self.assertEqual(len(choose(reply, items, [], self.config, room_today=12, now=NOW)), 1)
+
+    def test_same_entity_inside_cooldown_needs_a_higher_score(self):
+        sent = self.sent_story("OpenAI launches agent platform for enterprises", "OpenAI", hours_ago=7)
+        items = [news("OpenAI opens its agent platform to all business customers")]
+        self.assertEqual(choose({"picks": [self.pick(score=8)]}, items, sent, self.config, 12, NOW), [])
+        self.assertEqual(len(choose({"picks": [self.pick(score=9)]}, items, sent, self.config, 12, NOW)), 1)
+
+    def test_entity_cooldown_ends_and_can_be_switched_off(self):
+        sent = self.sent_story("OpenAI launches agent platform for enterprises", "OpenAI", hours_ago=30)
+        items = [news("OpenAI opens its agent platform to all business customers")]
+        self.assertEqual(len(choose({"picks": [self.pick()]}, items, sent, self.config, 12, NOW)), 1)
+        recent = self.sent_story("OpenAI raises prices for API", "OpenAI", hours_ago=2)
+        off = editor.replace(self.config, entity_cooldown_hours=0)
+        self.assertEqual(len(choose({"picks": [self.pick()]}, items, recent, off, 12, NOW)), 1)
+
+    def test_real_update_of_the_same_entity_passes_the_cooldown(self):
+        sent = self.sent_story("Samsung to buy Modexus for $14.5 billion", "Samsung", hours_ago=3)
+        items = [news("Regulators clear Samsung's Modexus takeover")]
+        reply = {"picks": [{"id": "N1", "score": 8, "entity": "Samsung", "category": "Deal",
+                            "headline": "EU clears Samsung's Modexus takeover", "sent_id": f"S{sent[0].row_id}",
+                            "update": True}]}
+        picks = choose(reply, items, sent, self.config, 12, NOW)
+        self.assertEqual(len(picks), 1)
+        self.assertTrue(picks[0].headline.startswith("Update: "))
+
+    def test_one_alert_per_entity_per_run(self):
+        items = [news("Meta loses EU court fight over ad data"), news("Meta cuts 3,000 jobs in Reality Labs")]
+        reply = {"picks": [
+            {"id": "N1", "score": 8, "entity": "Meta", "headline": "Meta loses EU court fight over ad data"},
+            {"id": "N2", "score": 8, "entity": "Meta", "headline": "Meta cuts 3,000 jobs in Reality Labs"},
+        ]}
+        self.assertEqual(len(choose(reply, items, [], self.config, 12, NOW)), 1)
+
+    def test_cooldown_settings_come_from_the_environment(self):
+        with patch.dict(os.environ, {"EDITOR_ENTITY_COOLDOWN_HOURS": "12", "EDITOR_ENTITY_REPEAT_SCORE": "10"}):
+            config = EditorConfig.from_env()
+        self.assertEqual((config.entity_cooldown_hours, config.entity_repeat_score), (12.0, 10))
+        with patch.dict(os.environ, {"EDITOR_ENTITY_COOLDOWN_HOURS": "", "EDITOR_ENTITY_REPEAT_SCORE": ""}):
+            config = EditorConfig.from_env()
+        self.assertEqual((config.entity_cooldown_hours, config.entity_repeat_score), (24.0, 9))
+
+
 class RuleScoreTests(unittest.TestCase):
     def score(self, title, source="Reuters"):
         return editor.rule_score(news(title, source=source))[0]

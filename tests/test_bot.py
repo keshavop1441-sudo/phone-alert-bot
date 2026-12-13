@@ -2604,3 +2604,16 @@ class BotTests(unittest.TestCase):
 
         bare = _candidate_alerts([post], self.settings, NOW)
         self.assertEqual(bare, [])
+
+
+class EditorSendLogTests(unittest.TestCase):
+    def test_send_log_names_the_headline_so_repeats_can_be_audited(self):
+        import bot
+        alert = Alert(title="Huawei unveils Ascend 950 AI chip.  Rivals Nvidia H20 in China",
+                      url="https://example.com/a", entity="Huawei", category="CHIPS", urgency="HIGH",
+                      source="Reuters", keys=("url:a",))
+        notifier = Mock()
+        notifier.channels.return_value = ["ntfy"]
+        with self.assertLogs("phone-alerts", level="INFO") as logs:
+            self.assertEqual(bot._send_editor_alert(alert, notifier), "sent")
+        self.assertIn("ntfy accepted CHIPS for Huawei: Huawei unveils Ascend 950 AI chip. Rivals Nvidia", logs.output[0])

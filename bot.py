@@ -1851,7 +1851,8 @@ def _send_editor_alert(alert: Alert, notifier: Notifier) -> str:
         try:
             notifier.send(channel, alert)
             outcomes.append("sent")
-            LOG.info("%s accepted %s for %s.", channel, alert.category, alert.entity)
+            # The headline is public news text; logging it lets repeats be audited from run logs.
+            LOG.info("%s accepted %s for %s: %s", channel, alert.category, alert.entity, " ".join(alert.title.split())[:200])
         except DeliveryDeferred as error:
             LOG.warning("%s deferred an alert (%s).", channel, error)
             outcomes.append("failed")
