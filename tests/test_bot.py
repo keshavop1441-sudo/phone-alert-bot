@@ -21,6 +21,7 @@ from bot import (
     _candidate_alerts,
     _clean_detail_text,
     _fuse_sibling_summaries,
+    _hourly_delivery_key,
     _publisher_tier,
     _story_tokens,
     check_telegram,
@@ -175,9 +176,30 @@ class BotTests(unittest.TestCase):
         date_only = EarningsEvent("AMD", "AMD", starts_at.date(), "amc", url=STORY.url)
         self.assertEqual(reminder_alerts([event, date_only], NOW - timedelta(seconds=1)), [])
         self.assertTrue(reminder_alerts([event, date_only], NOW)[0].keys[0].endswith(":24h"))
-        self.assertEqual(reminder_alerts([event], NOW + timedelta(minutes=45)), [])
+        self.assertTrue(reminder_alerts([event], NOW + timedelta(minutes=45))[0].keys[0].endswith(":24h"))
+        self.assertEqual(reminder_alerts([event], NOW + timedelta(minutes=75)), [])
         self.assertTrue(reminder_alerts([event], starts_at - timedelta(hours=1))[0].keys[0].endswith(":1h"))
+        self.assertEqual(reminder_alerts([event], starts_at - timedelta(minutes=15)), [])
         self.assertEqual(reminder_alerts([event], starts_at), [])
+
+    def test_hourly_polls_reach_every_earnings_reminder_window(self):
+        # Live polls run near :11 each hour and can start several minutes late.
+        base = datetime(2026, 12, 14, 0, 0, tzinfo=timezone.utc)
+        for start_minute in range(0, 60, 5):
+            starts_at = base + timedelta(days=2, hours=21, minutes=start_minute)
+            event = EarningsEvent("NVDA", "Nvidia", starts_at.date(), "release", starts_at, STORY.url, "IR")
+            for lag in (0, 7, 14):
+                polls = [base + timedelta(hours=hour, minutes=11 + lag) for hour in range(80)]
+                keys = {alert.keys[0].rsplit(":", 1)[1] for poll in polls for alert in reminder_alerts([event], poll)}
+                self.assertEqual(keys, {"24h", "1h"}, (start_minute, lag))
+
+    def test_earnings_reminder_shows_india_time_and_real_lead(self):
+        starts_at = datetime(2026, 12, 16, 16, 30, tzinfo=timezone(timedelta(hours=-5)))
+        event = EarningsEvent("MU", "Micron", starts_at.date(), "release", starts_at, STORY.url, "IR")
+        [early] = reminder_alerts([event], starts_at - timedelta(hours=24))
+        self.assertIn("in about 24h · Thu 17 Dec 03:00 IST", early.title)
+        [late] = reminder_alerts([event], starts_at - timedelta(minutes=20))
+        self.assertIn("in 20 min · Thu 17 Dec 03:00 IST", late.title)
 
     def test_release_time_takes_priority_over_call(self):
         starts_at = NOW + timedelta(hours=24)
@@ -441,6 +463,13 @@ class BotTests(unittest.TestCase):
         self.assertEqual((delivered, errors), (3, 0))
         sent = [call.args[1] for call in self.notifier.send.call_args_list]
         self.assertEqual(sent, [nvda_2, nvda_1, msft])
+
+    def test_slightly_future_headline_still_counts_as_this_hours_news(self):
+        older = replace(ALERT, published_at=NOW - timedelta(hours=6))
+        skewed = replace(ALERT, published_at=NOW + timedelta(minutes=2))
+        self.assertEqual(_hourly_delivery_key(skewed, NOW)[0], 0)
+        self.assertLess(_hourly_delivery_key(skewed, NOW), _hourly_delivery_key(older, NOW))
+        self.assertEqual(_hourly_delivery_key(replace(ALERT, published_at=NOW + timedelta(minutes=10)), NOW)[0], 1)
 
     def test_one_send_per_hourly_slot_reaches_twelve_and_does_not_burst(self):
         news = [

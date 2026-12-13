@@ -198,6 +198,35 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(item.entity, "Donald Trump")
         self.assertEqual(item.external_id, "truth:126")
 
+    def test_x_bridge_uses_post_id_time_when_feed_time_is_wrong_or_missing(self):
+        # 1111111111111111111 was posted in 2019; a bridge that stamps fetch time must not make it new.
+        xml = rss(f"""<item><title>Old post resurfaced by the bridge</title>
+            <link>https://x.com/OpenAIDevs/status/1111111111111111111</link><pubDate>{PUBDATE}</pubDate></item>
+            <item><title>Post without a feed time</title>
+            <link>https://x.com/OpenAIDevs/status/2125784147889393806</link></item>""")
+        with patch("sources._get", return_value=response(xml)):
+            old, undated = fetch_rss_bridge(NOW, platform="x", account="openaidevs",
+                                            url="https://example.com/feed", timeout=2)
+        self.assertEqual(old.published_at.year, 2019)
+        self.assertEqual(undated.published_at, datetime(2026, 11, 26, 2, 50, 10, 673000, tzinfo=UTC))
+
+    def test_usage_tracker_does_not_make_an_old_post_look_new(self):
+        account = "thsottiaux"
+        event = {"lifecycle": "confirmed", "evidence": [{
+            "sourceUrl": f"https://x.com/{account}/status/1111111111111111111",
+            "publishedAt": (NOW - timedelta(minutes=5)).isoformat(),
+        }]}
+        with (
+            patch("sources._usage_tracker_cache", {}),
+            patch("sources._get", side_effect=[json_response({"events": [event]})]) as get,
+        ):
+            alerts = fetch_usage_announcements(
+                NOW, name="Codex usage notices", url="https://nextreset.org/api/v1/events.json",
+                account=account, timeout=10, window_minutes=360,
+            )
+        self.assertEqual(alerts, [])
+        self.assertEqual(get.call_count, 1)
+
     def test_x_api_uses_verified_author_and_long_post_text(self):
         payload = {"data": [
             {"author_id": "1", "id": "123", "created_at": "2026-11-24T11:30:00Z",
@@ -1260,6 +1289,40 @@ class SourceTests(unittest.TestCase):
         session_get.assert_called_once()
         self.assertFalse(session_get.call_args.kwargs["allow_redirects"])
         self.assertEqual(session_get.call_args.kwargs["timeout"], 5.0)
+
+    def test_get_streams_body_with_size_cap_and_total_deadline(self):
+        import io
+
+        import sources as src
+
+        def streamed(body: bytes, status: int = 200) -> Response:
+            result = Response()
+            result.status_code = status
+            result.url = "https://example.com/feed"
+            result.raw = io.BytesIO(body)
+            return result
+
+        session = src._session()
+        with patch.object(session, "get", return_value=streamed(b"<rss/>")) as session_get:
+            got = src._get("https://example.com/feed", 5.0)
+        self.assertTrue(session_get.call_args.kwargs["stream"])
+        self.assertEqual(got.content, b"<rss/>")
+
+        with patch.object(src, "HTTP_MAX_RESPONSE_BYTES", 100_000), \
+                patch.object(session, "get", return_value=streamed(b"x" * 200_000)):
+            with self.assertRaises(ValueError):
+                src._get("https://example.com/huge", 5.0)
+
+        clock = iter([0.0, 1000.0, 2000.0, 3000.0])
+        with patch.object(src.time, "monotonic", side_effect=lambda: next(clock)), \
+                patch.object(session, "get", return_value=streamed(b"y" * 10)):
+            with self.assertRaises(requests.Timeout):
+                src._get("https://example.com/slow", 5.0)
+
+        with patch.object(session, "get", return_value=streamed(b"gone", status=404)):
+            with self.assertRaises(requests.HTTPError) as caught:
+                src._get("https://example.com/missing", 5.0)
+        self.assertEqual(caught.exception.response.status_code, 404)
 
     def test_speaker_labels_and_brand_social_accounts_partition_social_accounts(self):
         self.assertEqual(set(SPEAKER_LABELS) & set(BRAND_SOCIAL_ACCOUNTS), set())

@@ -44,6 +44,9 @@ SCREENED_MEMORY_DAYS = 4
 PROMPT_SENT_HOURS = 72
 MAX_PROMPT_ITEMS = 90
 MAX_PROMPT_SENT = 40
+# Total seconds the model calls may take in one run (retries and fallback models included): the hourly job
+# is killed after 6 minutes, and fetching sources and delivering alerts need the rest.
+MODEL_TIME_BUDGET = 150.0
 CATEGORIES = (
     "AI", "Chips", "Memory", "Big Tech", "Deal", "Earnings", "Funding",
     "Macro", "Markets", "Regulation", "Security",
@@ -187,6 +190,12 @@ def new_hard_facts(title: str, story: "SentStory") -> list[str]:
     return facts
 
 
+def has_hard_facts(title: str) -> bool:
+    """True when a headline states a number (not a year) or a decision word."""
+    title = clean_title(title)
+    return any(not YEAR.fullmatch(n) for n in _numbers(title)) or bool(_decisions(title))
+
+
 def _hash(value: str) -> str:
     return sha256(value.encode("utf-8")).hexdigest()
 
@@ -290,6 +299,18 @@ class NewsMemory:
             f"SELECT 1 FROM editor_sent WHERE status != 'failed' AND (url_key IN ({slots}) OR title_key IN ({slots}))",
             keys + keys,
         ).fetchone() is not None
+
+    def sent_at_url(self, key: str) -> SentStory | None:
+        """The newest alert sent (or possibly sent) from this exact link, if any."""
+        row = self.db.execute(
+            "SELECT id, sent_at, headline, entity, tokens FROM editor_sent "
+            "WHERE url_key = ? AND status != 'failed' ORDER BY sent_at DESC LIMIT 1",
+            (key,),
+        ).fetchone()
+        if not row:
+            return None
+        row_id, at, headline, entity, tokens = row
+        return SentStory(row_id, datetime.fromtimestamp(at, timezone.utc), headline, entity, frozenset(json.loads(tokens)))
 
     def mark_screened(self, keys: Iterable[str], now: datetime) -> None:
         stamp = int(now.timestamp())
@@ -414,8 +435,19 @@ def fresh_candidates(
         title = clean_title(candidate.title)
         if len(title) < 20:
             continue
-        if memory.knows(*candidate_keys(candidate)):
+        link_key, wording_key = candidate_keys(candidate)
+        if memory.knows(wording_key):
             continue
+        url_story = None
+        if memory.knows(link_key):
+            # The same link with new wording: a live-updated article ("Fed meets" -> "Fed cuts rates 25 bp").
+            # Let it through only when it now states a hard fact the earlier version lacked.
+            url_story = memory.sent_at_url(link_key)
+            if url_story is not None:
+                if not new_hard_facts(candidate.title, url_story):
+                    continue
+            elif not has_hard_facts(candidate.title):
+                continue
         if already_sent and already_sent(candidate):
             continue
         if editor_junk_reason(candidate):
@@ -424,11 +456,17 @@ def fresh_candidates(
             continue
         tokens = title_tokens(title)
         overlap = [story for story in sent if similar(tokens, story.tokens)]
+        if url_story is not None and any(story.row_id == url_story.row_id for story in sent):
+            overlap = [url_story] + [story for story in overlap if story.row_id != url_story.row_id]
         if overlap:
-            # Same wording as a sent story. Keep it only when it carries a new hard fact (a number or a
-            # decision such as "closes" or "raises guidance"); the model then decides if it is an update.
+            # Same wording (or link) as a sent story. Keep it only when it carries a hard fact that none of
+            # those alerts had (a number or a decision such as "closes" or "raises guidance"); the model then
+            # decides if it is an update.
             story = overlap[0]
             facts = new_hard_facts(candidate.title, story)
+            for other in overlap[1:]:
+                other_facts = set(new_hard_facts(candidate.title, other))
+                facts = [fact for fact in facts if fact in other_facts]
             if not facts or possible_updates is None:
                 continue
             possible_updates[candidate] = (story.row_id, facts)
@@ -658,12 +696,23 @@ def ask_model(
         models = [m for m in models if m not in skip] + [m for m in models if m in skip]
     call = _call_gemini if _is_gemini(config) else _call_openai_compatible
     last_error = "no model tried"
+    deadline = time.monotonic() + MODEL_TIME_BUDGET
+
+    def bounded() -> EditorConfig:
+        # Half the time left per request, since one call may post twice (the thinkingLevel retry).
+        left = deadline - time.monotonic()
+        return replace(config, timeout=max(5.0, min(config.timeout, left / 2)))
+
     for model in models:
+        if deadline - time.monotonic() < 10:
+            last_error = f"{last_error}; out of time"
+            LOG.warning("Editor model calls ran out of time; skipping the remaining models.")
+            break
         try:
-            status, content = call(config, model, system, user)
-            if status in (429, 503):
+            status, content = call(bounded(), model, system, user)
+            if status in (429, 503) and deadline - time.monotonic() > 20:
                 time.sleep(5)  # Gemini is often briefly overloaded; one short retry usually succeeds
-                status, content = call(config, model, system, user)
+                status, content = call(bounded(), model, system, user)
         except requests.RequestException as error:
             last_error = f"{model}: {type(error).__name__}"
             LOG.warning("Editor model %s unreachable (%s).", model, type(error).__name__)
@@ -689,10 +738,37 @@ def ask_model(
 def parse_json(content: str) -> dict:
     content = (content or "").strip()
     fenced = re.search(r"\{.*\}", content, re.S)
-    data = json.loads(fenced.group(0) if fenced else content)
+    try:
+        data = json.loads(fenced.group(0) if fenced else content)
+    except ValueError:
+        data = _salvage_picks(content)
+        if data is None:
+            raise
     if not isinstance(data, dict):
         raise ValueError("reply is not an object")
     return data
+
+
+def _salvage_picks(content: str) -> dict | None:
+    """The complete pick objects of a reply cut off mid-way (e.g. at the output token limit), else None."""
+    match = re.search(r'"picks"\s*:\s*\[', content)
+    if not match:
+        return None
+    decoder = json.JSONDecoder()
+    picks, index = [], match.end()
+    while True:
+        while index < len(content) and content[index] in " \t\r\n,":
+            index += 1
+        if index >= len(content) or content[index] != "{":
+            break
+        try:
+            entry, index = decoder.raw_decode(content, index)
+        except ValueError:
+            break
+        picks.append(entry)
+    if not picks and not content[match.end():].lstrip().startswith("]"):
+        return None
+    return {"picks": picks}
 
 
 # ---------------------------------------------------------------------------
@@ -761,7 +837,10 @@ def choose(
         if candidate is None or score < config.min_score:
             continue
         sent_id = _sent_ref(entry.get("sent_id"))
-        update = bool(entry.get("update")) and sent_id in sent_ids
+        flag = entry.get("update")
+        if isinstance(flag, str):
+            flag = flag.strip().lower() in {"true", "yes", "1"}
+        update = bool(flag) and sent_id in sent_ids
         if sent_id and not update:
             # The model tied this item to an alert already sent (even with an id we cannot
             # resolve, such as "12" or "S99"), and it adds nothing new: it is a repeat.
@@ -822,6 +901,17 @@ def numbers_grounded(written: str, source: str) -> bool:
         if not any(round(s_val, decimals) == value for s_val in available_floats):
             return False
     return True
+
+
+def _floats(numbers: set[str]) -> list[float]:
+    """The numbers that parse as floats (version strings such as 26.1.2 do not)."""
+    values = []
+    for number in numbers:
+        try:
+            values.append(float(number))
+        except ValueError:
+            continue
+    return values
 
 
 def _grounded(pick: Pick) -> Pick:

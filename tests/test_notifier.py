@@ -371,6 +371,22 @@ class NotifierTests(unittest.TestCase):
                 "Michael Burry's 13F filing discloses new Nvidia short position",
             ),
             (
+                "Fed hikes by 1,000 bps as spreads widen 2.5 bps and 7.5bps",
+                "Fed hikes by 10.00% (1,000 bps) as spreads widen 0.025% (2.5 bps) and 0.075% (7.5 bps)",
+            ),
+            (
+                "Rates rise 25 bps (0.25%) after a 50-bps move",
+                "Rates rise 25 bps (0.25%) after a 0.50% (50 bps) move",
+            ),
+            (
+                "Scion's Form 13F-HR shows new stake",
+                "Scion's Form 13F-HR shows new stake",
+            ),
+            (
+                "$NVDA rises as Micron (MU) gains on MU-MIMO demand",
+                "Nvidia rises as Micron (MU) gains on MU-MIMO demand",
+            ),
+            (
                 "Gemini 4 is now GA for all API developers",
                 "Gemini 4 is now generally available for all API developers",
             ),
@@ -923,6 +939,22 @@ class NotifierTests(unittest.TestCase):
         pause.assert_called_once_with(2.0)
 
     @patch("notifier.requests.post")
+    def test_ntfy_unreachable_host_is_certain_but_dropped_connection_is_uncertain(self, post):
+        from urllib3.exceptions import MaxRetryError, NewConnectionError, ProtocolError
+        refused = requests.exceptions.ConnectionError(
+            MaxRetryError(None, "/topic", NewConnectionError(None, "refused"))
+        )
+        post.side_effect = refused
+        with self.assertRaises(DeliveryError) as exc:
+            self.notifier.send("ntfy", ALERT)
+        self.assertFalse(exc.exception.uncertain)
+
+        post.side_effect = requests.exceptions.ConnectionError(ProtocolError("Connection aborted."))
+        with self.assertRaises(DeliveryError) as exc:
+            self.notifier.send("ntfy", ALERT)
+        self.assertTrue(exc.exception.uncertain)
+
+    @patch("notifier.requests.post")
     def test_ntfy_502_503_504_are_not_uncertain(self, post):
         for status in (502, 503, 504):
             with self.subTest(status=status):
@@ -1079,6 +1111,23 @@ class NotifierTests(unittest.TestCase):
         self.notifier.send("telegram", ALERT)
         self.assertEqual(post.call_count, 2)
         pause.assert_called_once_with(75)
+
+    @patch("notifier.sleep")
+    @patch("notifier.requests.post")
+    def test_long_flood_wait_is_not_slept_and_last_429_does_not_sleep(self, post, pause):
+        post.return_value = Mock(status_code=429, json=lambda: {"parameters": {"retry_after": 3600}})
+        with self.assertRaises(DeliveryError) as exc:
+            self.notifier.send("telegram", ALERT)
+        self.assertFalse(exc.exception.uncertain)
+        self.assertEqual(post.call_count, 1)
+        pause.assert_not_called()
+
+        post.reset_mock()
+        post.return_value = Mock(status_code=429, json=lambda: {"parameters": {"retry_after": 5}})
+        with self.assertRaises(DeliveryError):
+            self.notifier.send("telegram", ALERT)
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(pause.call_count, 2)
 
     @patch("notifier.requests.post")
     def test_recipient_lock_blocks_all_sends(self, post):

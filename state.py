@@ -16,6 +16,8 @@ RECENT_STORY_TTL_HOURS = 36
 IDENTIFIED_STORY_TTL_HOURS = 72
 NEWS_LIMIT_WINDOW_HOURS = 24
 FEED_CACHE_TTL_DAYS = 7
+NTFY_SENT_KEEP_SECONDS = 14 * 24 * 60 * 60
+MEMORY_QUOTE_KEEP_DAYS = 120
 SIMILAR_MIN_SHARED = 3
 SIMILAR_JACCARD_THRESHOLD = 0.45
 SIMILAR_OVERLAP_THRESHOLD = 0.65
@@ -489,6 +491,8 @@ class AlertState:
             self.db.execute(
                 "INSERT OR REPLACE INTO ntfy_sent VALUES (?, ?, ?, NULL)", (seq_id, _hash(topic_url), sent_at)
             )
+            # ntfy keeps messages for hours, not weeks: drop rows whose delete never succeeded after a week.
+            self.db.execute("DELETE FROM ntfy_sent WHERE sent_at <= ?", (sent_at - NTFY_SENT_KEEP_SECONDS,))
 
     def forget_ntfy_sent(self, seq_id: str) -> None:
         with self._lock, self.db:
@@ -514,6 +518,7 @@ class AlertState:
             self.db.execute(
                 "DELETE FROM ntfy_sent WHERE deleted_at IS NOT NULL AND deleted_at <= ?", (deleted_at - 7 * 86400,)
             )
+            self.db.execute("DELETE FROM ntfy_sent WHERE sent_at <= ?", (deleted_at - NTFY_SENT_KEEP_SECONDS,))
 
     def telegram_baseline(self) -> datetime | None:
         self.db.execute("CREATE TABLE IF NOT EXISTS bot_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -665,6 +670,9 @@ class AlertState:
                     "INSERT OR IGNORE INTO memory_quotes (series, as_of, average) VALUES (?, ?, ?)",
                     (series[:180], as_of, average[:40]),
                 )
+                # Lookbacks reach 28 days; older quotes are never read again.
+                cutoff = (datetime.now(timezone.utc).date() - timedelta(days=MEMORY_QUOTE_KEEP_DAYS)).isoformat()
+                self.db.execute("DELETE FROM memory_quotes WHERE as_of < ?", (cutoff,))
 
     def memory_quote_before(self, series: str, as_of: str, min_days: int) -> tuple[str, str] | None:
         """Return the newest stored average at least min_days before as_of."""

@@ -525,6 +525,44 @@ def _cooldown_gnews(seconds: float = GOOGLE_NEWS_429_COOLDOWN_SECONDS) -> None:
         _gnews_next = max(_gnews_next, time.monotonic()) + seconds
 
 
+HTTP_MAX_RESPONSE_BYTES = 10_000_000
+HTTP_BODY_DEADLINE_FACTOR = 3.0
+
+
+def _read_bounded_body(response: requests.Response, timeout: float) -> None:
+    """Load a streamed body with a size cap and a total wall-clock deadline.
+
+    requests' timeout only bounds each socket read, so a server that drips bytes
+    (or sends an endless body) could otherwise hold a fetch worker for the whole run.
+    """
+    try:
+        budget = float(sum(timeout) if isinstance(timeout, tuple) else timeout)
+    except (TypeError, ValueError):
+        budget = 10.0
+    if getattr(response, "raw", None) is None:
+        # Already-buffered body (no live stream to bound); just enforce the size cap.
+        if len(response.content or b"") > HTTP_MAX_RESPONSE_BYTES:
+            raise ValueError("Response body exceeded the size cap")
+        return
+    deadline = time.monotonic() + max(budget, 1.0) * HTTP_BODY_DEADLINE_FACTOR
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        for chunk in response.iter_content(chunk_size=65536):
+            if chunk:
+                total += len(chunk)
+                if total > HTTP_MAX_RESPONSE_BYTES:
+                    raise ValueError("Response body exceeded the size cap")
+                chunks.append(chunk)
+            if time.monotonic() > deadline:
+                raise requests.Timeout("Response body exceeded the total read deadline")
+    except BaseException:
+        response.close()
+        raise
+    response._content = b"".join(chunks)
+    response._content_consumed = True
+
+
 def _get(
     url: str,
     timeout: float,
@@ -539,7 +577,9 @@ def _get(
     authenticated = bool(headers and {"Authorization", "X-Finnhub-Token"}.intersection(headers))
     response = _session().get(
         url, timeout=timeout, headers=request_headers, params=params, allow_redirects=not authenticated,
+        stream=True,
     )
+    _read_bounded_body(response, timeout)
     response.raise_for_status()
     if authenticated and response.is_redirect:
         raise ValueError("Authenticated feed redirected")
@@ -557,7 +597,9 @@ def _post(
     request_headers = {"User-Agent": "PhoneAlertBot/1.0", **(headers or {})}
     response = _session().post(
         url, timeout=timeout, headers=request_headers, data=data, params=params, allow_redirects=True,
+        stream=True,
     )
+    _read_bounded_body(response, timeout)
     response.raise_for_status()
     return response
 
@@ -2527,6 +2569,30 @@ def fetch_hugging_face(now: datetime, *, org: str, entity: str, timeout: float,
     return items
 
 
+_X_SNOWFLAKE_EPOCH_MS = 1288834974657
+# IDs below 2012 are not trusted as timestamps (pre-snowflake or synthetic IDs).
+_X_SNOWFLAKE_MIN_ID = (1325376000000 - _X_SNOWFLAKE_EPOCH_MS) << 22
+
+
+def _x_post_time(post_id: str) -> datetime | None:
+    if not isinstance(post_id, str) or not post_id.isdigit() or int(post_id) < _X_SNOWFLAKE_MIN_ID:
+        return None
+    try:
+        return datetime.fromtimestamp(((int(post_id) >> 22) + _X_SNOWFLAKE_EPOCH_MS) / 1000, UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _x_post_stamp(post_id: str, stamp: datetime | None) -> datetime | None:
+    """A feed or tracker time must not make an X post look newer than its ID proves."""
+    created = _x_post_time(post_id)
+    if created is None:
+        return stamp
+    if stamp is None or stamp - created > timedelta(hours=1):
+        return created
+    return stamp
+
+
 def _original_post(link: str, platform: str, account: str, bridge_url: str) -> tuple[str, str] | None:
     if not _http_url(link):
         return None
@@ -2564,7 +2630,7 @@ def _recent_usage_posts(
             original = _original_post(link, "x", account, "https://x.com")
             if original is None:
                 continue
-            stamp = _iso_datetime(item.get("publishedAt"))
+            stamp = _x_post_stamp(original[1], _iso_datetime(item.get("publishedAt")))
             if stamp is None:
                 continue
             if cutoff <= stamp <= latest:
@@ -2656,10 +2722,13 @@ def fetch_rss_bridge(now: datetime, *, platform: str, account: str, url: str,
         if REPOST_PREFIX.match(social_text) or REPOSTED_ANYWHERE.search(social_text) or not social_text:
             continue
         post_url, post_id = original
+        stamp = _entry_time(entry)
+        if platform == "x":
+            stamp = _x_post_stamp(post_id, stamp)
         items.append(Candidate(
             title=title or summary[:230], url=post_url,
             source=f"{'X' if platform == 'x' else 'Truth Social'} @{account}", kind="social",
-            published_at=_entry_time(entry), summary=summary[:3000], entity=SOCIAL_ACCOUNTS[account],
+            published_at=stamp, summary=summary[:3000], entity=SOCIAL_ACCOUNTS[account],
             external_id=f"{platform}:{post_id}", account=account, verified=True,
         ))
     if entries and not attributed:

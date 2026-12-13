@@ -3,6 +3,7 @@ from __future__ import annotations
 from email.header import Header
 from hashlib import sha256
 from datetime import datetime, timezone
+from decimal import Decimal
 from ipaddress import ip_address
 import json
 import logging
@@ -15,6 +16,7 @@ from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import requests
+from urllib3.exceptions import NewConnectionError
 
 from config import (
     AI_TRACKER_ACCOUNTS,
@@ -41,6 +43,7 @@ TELEGRAM_DONE_KEYBOARD = {"inline_keyboard": [[{"text": "\u2713 Done", "callback
 TELEGRAM_DELETE_WINDOW_SECONDS = 48 * 3600
 TELEGRAM_CLEANUP_MAX_DELETES = 60
 TELEGRAM_CLEANUP_TIMEOUT = 8
+TELEGRAM_MAX_RETRY_AFTER_SECONDS = 90
 _BIDIRECTIONAL_OVERLAP_THRESHOLD = 0.55
 
 
@@ -673,8 +676,12 @@ def _replace_bps(match: re.Match[str]) -> str:
     before = full[max(0, start - 10):start]
     if re.search(r"%\s*\(\s*$", before):
         return match.group(0)
-    n = int(match.group(1))
-    return f"{n / 100:.2f}% ({n} bps)"
+    if re.match(r"\s*\(\s*[\d.,]+\s*%", full[match.end():]):
+        return match.group(0)
+    raw = match.group(1)
+    value = Decimal(raw.replace(",", "")) / 100
+    percent = format(value.normalize(), "f") if "." in raw else f"{value:.2f}"
+    return f"{percent}% ({raw} bps)"
 
 
 def _replace_13f(match: re.Match[str]) -> str:
@@ -769,14 +776,14 @@ def _plain_english(text: str) -> str:
         body,
         flags=re.I,
     )
-    body = re.sub(r"\b(\d+)\s*bps\b", _replace_bps, body, flags=re.I)
+    body = re.sub(r"(?<![\d.,])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*-?\s*bps\b", _replace_bps, body, flags=re.I)
     body = re.sub(
         r"(?<!\d)(?<!\d\s)\bbps\b",
         lambda m: _capitalize_at_boundary("basis points", m.string, m.start()),
         body,
         flags=re.I,
     )
-    body = re.sub(r"\b(?:Form\s+)?13F\b", _replace_13f, body, flags=re.I)
+    body = re.sub(r"\b(?:Form\s+)?13F\b(?!-)", _replace_13f, body, flags=re.I)
     body = re.sub(r"\bgenerally\s+available\s*\(\s*GA\s*\)", "generally available", body)
     body = re.sub(
         r"(?<!,\s)\bGA\b(?!\s+\d{5})",
@@ -850,7 +857,15 @@ def _plain_english(text: str) -> str:
         ("TSM", "TSMC"),
         ("MU", "Micron"),
     ):
-        body = re.sub(rf"(?<![A-Za-z]){ticker}(?![A-Za-z])", spoken, body)
+        body = re.sub(
+            rf"(?<![A-Za-z$-])\$?{ticker}(?![A-Za-z-])",
+            lambda m, spoken=spoken: (
+                m.group(0)
+                if re.search(rf"\b{re.escape(spoken)}\s*\(\s*$", m.string[:m.start()], re.I)
+                else spoken
+            ),
+            body,
+        )
     body = re.sub(
         r"\bco-packaged optics(?:\s*\(\s*CPO\s*\))?",
         "optical links built into the chip package",
@@ -1862,7 +1877,8 @@ class Notifier:
                     retry_after = response.json()["parameters"]["retry_after"]
                 except (ValueError, TypeError, KeyError):
                     retry_after = None
-                if attempt < 2 and type(retry_after) is int and 0 <= retry_after <= 120:
+                # Long flood waits are left to the next poll instead of stalling the run.
+                if type(retry_after) is int and 0 <= retry_after <= TELEGRAM_MAX_RETRY_AFTER_SECONDS and attempt < 2:
                     sleep(retry_after)
                     continue
                 raise DeliveryError("Telegram rate limit was reached; retry next poll.", uncertain=False)
@@ -2287,6 +2303,12 @@ class Notifier:
                 UnicodeEncodeError,
             ):
                 raise DeliveryError(f"{service} request configuration is invalid.", uncertain=False) from None
+            except requests.exceptions.ConnectionError as error:
+                # DNS failure or refused connection: nothing reached the server, so retry next poll.
+                reason = getattr(error.args[0] if error.args else None, "reason", None)
+                if isinstance(reason, NewConnectionError):
+                    raise DeliveryError(f"{service} could not be reached.", uncertain=False) from None
+                raise DeliveryError(f"{service} request ended without confirmation.", uncertain=True) from None
             except requests.exceptions.RequestException:
                 raise DeliveryError(f"{service} request ended without confirmation.", uncertain=True) from None
 

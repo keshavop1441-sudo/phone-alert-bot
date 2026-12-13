@@ -192,5 +192,68 @@ class NtfyAutoDeleteTests(unittest.TestCase):
         self.assertEqual((settings.ntfy_delete_after_hours, settings.ntfy_delete_max_per_run), (24, 20))
 
 
+class RunOnceNtfyCleanupTests(unittest.TestCase):
+    """End to end: an alert delivered by run_once is removed from the phone by a later run_once."""
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "alerts.sqlite3"
+        self.settings = Settings(notification_channels=("ntfy",), send_spacing_seconds=0,
+                                 state_path=self.path, ntfy_url=TOPIC)
+        env = patch.dict(os.environ, {"EDITOR_ENABLED": "false"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def run_at(self, when, records, *, dry_run=False):
+        import bot
+        with patch("bot.get_sources", return_value=[("test", lambda _now: list(records))]), \
+                patch("bot._sources.fetch_article_summary", return_value=""), \
+                patch("notifier.time", return_value=when.timestamp()):
+            return bot.run_once(self.settings, now=when, dry_run=dry_run)
+
+    @patch("notifier.requests.delete")
+    @patch("notifier.requests.post")
+    def test_alert_sent_by_run_once_is_deleted_after_the_window_by_a_later_run(self, post, delete):
+        from datetime import datetime, timedelta, timezone
+        from models import Candidate
+        start = datetime(2026, 11, 24, 12, tzinfo=timezone.utc)
+        story = Candidate("SEC files antitrust lawsuit against Nvidia", "https://example.com/antitrust",
+                          "SEC", "regulator", start - timedelta(minutes=1), entity="Nvidia", verified=True)
+        post.return_value = Mock(status_code=200, json=lambda: {"event": "message", "id": "m1"})
+        delete.return_value = Mock(status_code=200)
+        self.assertEqual(self.run_at(start, [story]), 0)
+        self.assertEqual(post.call_count, 1)
+        seq_id = post.call_args.kwargs["headers"]["X-Sequence-ID"]
+        # Inside the 24 h window nothing is deleted, and nothing is sent twice.
+        self.assertEqual(self.run_at(start + timedelta(hours=23), [story]), 0)
+        delete.assert_not_called()
+        self.assertEqual(post.call_count, 1)
+        # A dry run past the window only counts.
+        self.assertEqual(self.run_at(start + timedelta(hours=25), [], dry_run=True), 0)
+        delete.assert_not_called()
+        # The next real run removes it from the phone, once, even with no new headlines.
+        self.assertEqual(self.run_at(start + timedelta(hours=25), []), 0)
+        self.assertEqual([c.args[0] for c in delete.call_args_list], [f"{TOPIC}/{seq_id}"])
+        self.assertEqual(self.run_at(start + timedelta(hours=26), []), 0)
+        self.assertEqual(delete.call_count, 1)
+        post.assert_called_once()
+
+    @patch("notifier.requests.delete")
+    @patch("notifier.requests.post")
+    def test_cleanup_still_runs_when_no_source_could_be_read(self, post, delete):
+        now = 5_000_000.0
+        with AlertState(self.path) as state:
+            state.record_ntfy_sent("aunread", TOPIC, now - 30 * HOUR)
+        delete.return_value = Mock(status_code=200)
+        import bot
+        from datetime import datetime, timezone
+        failing = [("broken", Mock(side_effect=RuntimeError("down")))]
+        with patch("bot.get_sources", return_value=failing), patch("notifier.time", return_value=now):
+            self.assertEqual(bot.run_once(self.settings, now=datetime.fromtimestamp(now, timezone.utc)), 1)
+        self.assertEqual([c.args[0] for c in delete.call_args_list], [f"{TOPIC}/aunread"])
+        post.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

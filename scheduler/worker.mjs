@@ -38,6 +38,13 @@ export async function dispatchPoll(env, now = Date.now(), send = fetch) {
     const created = Date.parse(run.created_at);
     return Number.isFinite(created) && created >= now - recentWindowMs && created <= now + clockSkewMs;
   };
+  // A run is only stuck once it has been waiting, or running, longer than the window. An in-progress
+  // run that queued behind the lock is judged by when it started, so a live poll is never cancelled
+  // mid-send; a missing or future timestamp is never treated as stuck.
+  const isStale = (run) => {
+    const since = Date.parse(run.status === "in_progress" && run.run_started_at ? run.run_started_at : run.created_at);
+    return Number.isFinite(since) && since < now - recentWindowMs;
+  };
   const blocksDispatch = (run) => (
     run.event === "workflow_dispatch"
     && run.display_title === dispatchTitle
@@ -59,7 +66,7 @@ export async function dispatchPoll(env, now = Date.now(), send = fetch) {
   const seen = new Set();
   const cancels = [];
   for (const run of unfinished) {
-    if (run.status === "completed" || isRecent(run) || !Number.isInteger(run.id) || seen.has(run.id)) {
+    if (run.status === "completed" || !isStale(run) || !Number.isInteger(run.id) || seen.has(run.id)) {
       continue;
     }
     seen.add(run.id);

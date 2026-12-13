@@ -6,7 +6,7 @@ import logging
 import re
 from datetime import date
 import unicodedata
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from html import unescape
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -32,9 +32,9 @@ def _ai_tracker_accounts() -> frozenset[str]:
 # Short ticker symbols must appear as uppercase symbols, never as words in prose.
 ENTITY_ALIASES = {
     "Nvidia": (r"NVIDIA", r"(?-i:NVDA)", r"Jensen Huang"),
-    "Amazon": (r"Amazon(?:\.com)?", r"Amazon Web Services", r"(?-i:AWS)", r"(?-i:AMZN)", r"Andy Jassy"),
+    "Amazon": (r"Amazon(?:\.com)?(?!\s+(?:rainforest|river|basin|jungle)\b)", r"Amazon Web Services", r"(?-i:AWS)", r"(?-i:AMZN)", r"Andy Jassy"),
     "Alphabet / Google": (
-        r"Alphabet",
+        r"(?-i:Alphabet|ALPHABET)",
         r"Google(?:\s+(?:DeepMind|AI Studio))?",
         r"DeepMind",
         r"(?-i:GOOGL?)",
@@ -49,11 +49,15 @@ ENTITY_ALIASES = {
         r"Dario Amodei",
     ),
     "Thinking Machines Lab": (r"Thinking Machines(?:\s+Lab)?", r"Mira Murati"),
-    "Meta": (r"Meta(?:\s+(?:AI|Platforms|Superintelligence Labs))?", r"(?-i:META)", r"Mark Zuckerberg"),
+    "Meta": (
+        r"Meta\s+(?:AI|Platforms|Superintelligence Labs)",
+        r"(?-i:Meta|META)(?![-\u2010](?:analys|data|learn|tag|descr))",
+        r"Mark Zuckerberg",
+    ),
     "xAI": (r"xAI",),
     "AMD": (r"Advanced Micro Devices", r"(?-i:AMD)", r"Lisa Su"),
-    "Intel": (r"Intel(?:\s+Corp\.?)?", r"(?-i:INTC)", r"Lip[- ]Bu Tan"),
-    "Micron": (r"Micron(?:\s+Technology)?", r"(?-i:MU)", r"Sanjay Mehrotra"),
+    "Intel": (r"(?-i:Intel|INTEL)(?:\s+Corp\.?)?", r"(?-i:INTC)", r"Lip[- ]Bu Tan"),
+    "Micron": (r"Micron\s+Technology", r"(?-i:Micron|MICRON)(?![-\u2010](?:scale|thin|sized?|level|thick))", r"(?-i:MU)(?![-\u2010]?MIMO)", r"Sanjay Mehrotra"),
     "SK Hynix": (r"SK[ -]?Hynix", r"Hynix", r"000660(?:\.KS)?"),
     "Samsung": (r"Samsung(?:\s+(?:Electronics|Semiconductor|Foundry))?", r"005930(?:\.KS)?"),
     "SanDisk": (r"SanDisk", r"(?-i:SNDK)"),
@@ -62,7 +66,7 @@ ENTITY_ALIASES = {
     "Broadcom": (r"Broadcom", r"(?-i:AVGO)"),
     "DeepSeek": (r"DeepSeek(?:[- ]?(?:[vVrR]\d+(?:\.\d+)*))?", r"Liang Wenfeng"),
     "Alibaba": (r"Alibaba(?:\s+Cloud)?", r"Qwen(?:\d+(?:\.\d+)*)?", r"(?-i:BABA)", r"Eddie Wu", r"Joe Tsai"),
-    "Moonshot AI": (r"Moonshot AI", r"Kimi(?:\d+(?:\.\d+)*)?", r"Yang Zhilin"),
+    "Moonshot AI": (r"Moonshot AI", r"Kimi(?:\d+(?:\.\d+)*)?(?!\s+R[aä]ikk)", r"Yang Zhilin"),
     "Zhipu AI": (r"Zhipu(?:\s+AI)?", r"Z\.ai", r"GLM[- ]?\d+(?:\.\d+)*"),
     "ByteDance": (r"ByteDance", r"Doubao", r"Seedance"),
 }
@@ -373,6 +377,7 @@ _AGGREGATOR_SIGNALS = (" via ", "yahoo", "msn", "aol", "flipboard", "newsbreak",
 LOW_QUALITY_PUBLISHERS = frozenset({
     "the motley fool",
     "motley fool",
+    "fool",
     "zacks",
     "zacks investment research",
     "insider monkey",
@@ -1483,7 +1488,7 @@ def _is_cramer_trusted_publisher(source: str) -> bool:
 
 
 def _is_low_quality_publisher(source: str) -> bool:
-    norm = " ".join(_clean(source).casefold().split()).strip(" .")
+    norm = " ".join(_clean(source).casefold().split()).strip(" .").removeprefix("www.")
     if not norm:
         return False
     base = norm.removesuffix(".com").strip(" .")
@@ -1803,6 +1808,10 @@ _DEAL_STOPWORDS = frozenset({
     "optimization", "driven", "next", "generation", "push", "video", "biotech", "chipmaker",
     "semiconductor", "foundry", "defense", "government", "sovereign", "enterprise", "global",
     "major", "massive", "exclusive", "breaking", "watch", "update", "settlement",
+    # A nationality before the name describes the target; it is not the target.
+    "u-s", "u-k", "american", "british", "canadian", "chinese", "dutch", "european", "finnish",
+    "french", "german", "indian", "irish", "israeli", "italian", "japanese", "korean", "south",
+    "spanish", "swedish", "swiss", "taiwanese", "australian", "singaporean", "danish", "norwegian",
 })
 _DEAL_AFTER_VERB = re.compile(
     r"\b(?i:acquires?|acquired|acquiring|to\s+acquire|to\s+buy|buys?|bought|to\s+purchase|"
@@ -1861,6 +1870,11 @@ def _deal_identity(title: str, entity: str) -> str:
             owner_slug = _slugify_deal_target(verb_match.group("owner"))
             if owner_slug:
                 return f"deal:{owner_slug}"
+        # "acquires Israeli startup Run:ai": the name comes after the descriptor.
+        for phrase_match in _PROPER_PHRASE.finditer(stripped, verb_match.start("target")):
+            slug = _slugify_deal_target(phrase_match.group(0))
+            if slug:
+                return f"deal:{slug}"
 
     noun_match = _DEAL_BEFORE_NOUN.search(stripped)
     if noun_match:
@@ -2052,6 +2066,12 @@ def _money_fact(text: str) -> str:
     if not match:
         return ""
     number = match.group(1) or match.group(3)
+    # Outlets round the same amount differently ($68.7 billion, $69B). Two significant
+    # digits keep one deal's figure stable while a real change ($65B to $69B) still differs.
+    amount = Decimal(number)
+    if amount:
+        amount = amount.quantize(Decimal(1).scaleb(amount.adjusted() - 1), rounding=ROUND_HALF_UP)
+    number = f"{amount:f}"
     if "." in number:
         number = number.rstrip("0").rstrip(".")
     scale = (match.group(2) or match.group(4) or "").casefold()
@@ -3788,12 +3808,12 @@ _EDITOR_JUNK_PREFIX = re.compile(
 )
 _EDITOR_WIRE_FEATURE = re.compile(r"^(?:ANALYSIS|BREAKINGVIEWS|COLUMN|EXPLAINER|INSIGHT|FACTBOX|PREVIEW|VIEW|OPINION)-")
 _EDITOR_JUNK_SUFFIX = re.compile(
-    r"[|–—-]\s*(?:opinion|analysis|commentary|column|editorial|podcast|video|sponsored)\s*$", re.I,
+    r"(?:[|–—]|\s-)\s*(?:opinion|analysis|commentary|column|editorial|podcast|video|sponsored)\s*$", re.I,
 )
 _EDITOR_JUNK_PATTERNS = (
     ("stock-picking", re.compile(
         r"\b(?:stocks?|shares|names|picks|plays|etfs?|coins?|tokens?|altcoins?|cryptos?|cryptocurrenc(?:y|ies))\s+"
-        r"(?:\w+\s+){0,2}to\s+(?:buy|watch|own|sell|avoid|consider|hold|add)\b|"
+        r"(?:(?!(?:set|poised|expected|likely|on)\b)\w+\s+){0,2}to\s+(?:buy|watch|own|sell|avoid|consider|hold|add)\b|"
         r"\bshould you (?:buy|sell|hold)\b|\bis it (?:time|too late) to (?:buy|sell)\b|\bbuy the dip\b|"
         r"\b(?:no-brainer|screaming|strong) buy\b|\bmillionaire[- ]maker\b|\bmake you (?:rich|a millionaire)\b|"
         r"\bretire (?:rich|early)\b|\bpassive income\b|\bdividend (?:stocks?|aristocrats?|kings?)\b|"
@@ -3812,7 +3832,8 @@ _EDITOR_JUNK_PATTERNS = (
         r"\bprice targets?\b|"
         r"\b(?:upgrades?|downgrades?|upgraded|downgraded|initiates?|initiated|reiterates?|reiterated|maintains?)\b"
         r".{0,50}\b(?:to|at|with|as)\s+(?:an?\s+)?(?:buy|sell|hold|neutral|outperform|underperform|overweight|"
-        r"underweight|equal[- ]weight|market perform|sector perform|strong buy|peer perform|accumulate|reduce)\b|"
+        r"underweight|equal[- ]weight|market perform|sector perform|strong buy|peer perform|accumulate|reduce)\b"
+        r"(?=\s*(?:$|[,;:.!)|–—-]|(?:rating|from|on|at|after|ahead|amid|as|by|in|following|with|citing|over|and|but|sees|says|despite)\b))|"
         r"\b(?:initiates?|initiated|resumes?|starts?) coverage\b|"
         r"\b(?:outperform|underperform|overweight|underweight|equal[- ]weight|neutral|buy|sell|hold) rating\b",
         re.I,
@@ -3836,13 +3857,13 @@ _EDITOR_JUNK_PATTERNS = (
     )),
     ("promotion", re.compile(
         r"\b(?:sponsored|paid (?:post|content|partnership)|partner content|advertorial|brandvoice|press release distribution)\b|"
-        r"\b\d{1,2}%\s+off\b|\b(?:black friday|cyber monday|prime day|holiday) deals?\b|\bdeal of the day\b|"
+        r"\b\d{1,2}%\s+off\b(?!\s+(?:its|their|record|all[- ]time|highs?|peaks?|lows?|from)\b)|\b(?:black friday|cyber monday|prime day|holiday) deals?\b|\bdeal of the day\b|"
         r"\bgift guide\b|\bbest (?:\w+\s+){0,3}deals\b|\bpromo code\b|\bcoupon code\b",
         re.I,
     )),
     ("crypto shilling", re.compile(
         r"\bprice predictions?\b|\bpre-?sale\b|\bmeme ?coins?\b|\bnext (?:\d+x|bitcoin|shiba|dogecoin|solana)\b|"
-        r"\b\d{2,4}x (?:gains?|returns?|potential|rally)\b|\bto the moon\b|\bairdrop\b|\baltcoin season\b|"
+        r"\b\d{2,4}x (?:gains?|returns?|potential|rally)\b|\bto the moon\b|\b(?-i:[Aa]irdrops?)\b|\baltcoin season\b|"
         r"\bcould (?:\w+\s+){0,3}(?:explode|skyrocket|soar|10x|100x)\b",
         re.I,
     )),
@@ -3857,6 +3878,7 @@ _EDITOR_CREDIT_RATING = re.compile(r"\b(?:moody['’]?s|fitch|s&p global ratings
 _EDITOR_HARD_FACT = re.compile(
     r"\d[\d.,]*\s*(?:%|(?:percent|bps|basis points|billion|million|trillion|crore)\b)|[$€£₹]\s?\d", re.I,
 )
+_EDITOR_SELLS_SHARES = re.compile(r"\b(?:sells?|sold|selling)\b.{0,40}\b(?:stocks?|shares|stake)\s+to\s+buy\b", re.I)
 _EDITOR_SAID = re.compile(r"\b(?:says|said|warns|tells)\b", re.I)
 _EDITOR_REAL_PREVIEW = re.compile(
     r"\bwhat to (?:expect|watch|know)\b|\bpreview\b|\b(?:week|day) ahead\b|\bstock market today\b|\bmovers\b|\bmoves\b", re.I,
@@ -3891,6 +3913,8 @@ def editor_junk_reason(candidate: Candidate) -> str:
             if reason == "preview" and (_EDITOR_HARD_FACT.search(title) or (
                     _EDITOR_SAID.search(title) and not _EDITOR_REAL_PREVIEW.search(title))):
                 continue  # "shares slide 8% ahead of earnings", "Powell says ... ahead of meeting"
+            if reason == "stock-picking" and _EDITOR_SELLS_SHARES.search(title):
+                continue  # "Musk sells Tesla shares to buy Twitter stake" is a reported deal, not a stock tip
             if reason == "explainer" and _EDITOR_HARD_FACT.search(re.split(r"[:;]", title, maxsplit=1)[-1]) and re.search(r"[:;]", title):
                 continue  # "Why Nvidia is cutting its forecast: export ban costs $5.5 billion"
             return reason

@@ -2325,6 +2325,37 @@ class EditorJunkPrefilterTests(unittest.TestCase):
         ):
             self.assertEqual(self.reason(title), "", title)
 
+    def test_real_news_using_rating_or_tip_words_passes(self):
+        for title in (
+            "Samsung maintains plan to buy back $7 billion of shares - Reuters",
+            "Intel reiterates plan to reduce workforce by 15,000",
+            "Bank of Japan maintains policy, signals intent to hold rates",
+            "Apple brings AirDrop to Android phones via Pixel 10 - The Verge",
+            "Nvidia shares set to add $300 billion in market value after earnings",
+            "Musk sells Tesla shares to buy Twitter stake",
+            "OpenAI launches Sora 2 text-to-video",
+            "Bitcoin trades 30% off its record high as ETF outflows mount",
+        ):
+            self.assertEqual(self.reason(title), "", title)
+
+    def test_low_quality_publisher_domains_are_rejected(self):
+        for source in ("fool.com", "www.fool.com", "www.benzinga.com", "Fool.co.uk"):
+            self.assertEqual(self.reason("Nvidia unveils new Rubin AI chip platform", source=source), "low-quality publisher", source)
+        self.assertEqual(self.reason("Nvidia unveils new Rubin AI chip platform", source="www.reuters.com"), "")
+
+    def test_rating_tips_and_deals_still_rejected(self):
+        for title, why in (
+            ("Morgan Stanley upgrades Nvidia to overweight - Reuters", "analyst chatter"),
+            ("Nvidia upgraded to Buy at Jefferies", "analyst chatter"),
+            ("Goldman downgrades Intel to sell from neutral", "analyst chatter"),
+            ("Citi upgrades Micron to buy ahead of earnings", "analyst chatter"),
+            ("Best stocks to watch this week", "stock-picking"),
+            ("Get 20% off the iPhone 17 case", "promotion"),
+            ("New memecoin airdrop promises huge returns", "crypto shilling"),
+            ("Nvidia beats estimates - Analysis", "opinion or format piece"),
+        ):
+            self.assertEqual(self.reason(title), why, title)
+
     def test_obvious_junk_is_rejected(self):
         for title in (
             "Is Micron Stock a Buy Now?",

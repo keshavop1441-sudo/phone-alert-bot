@@ -91,6 +91,20 @@ test("an older run holding the concurrency lock is cancelled even when it is off
   );
 });
 
+test("a live poll that started recently after queueing is never cancelled", async () => {
+  const live = {
+    ...run(-30),
+    status: "in_progress",
+    id: 99,
+    conclusion: null,
+    run_started_at: new Date(now - 3 * 60000).toISOString(),
+  };
+  const undated = { ...run(-30), status: "queued", id: 100, created_at: undefined };
+  const github = mockGitHub([live, undated], new Response(null, { status: 204 }), [live, undated]);
+  assert.deepEqual(await dispatchPoll(fakeSecret, now, github.send), { outcome: "dispatched" });
+  assert.equal(posted(github.requests, "/cancel"), undefined);
+});
+
 test("a failed poll stays eligible for the next tick", async () => {
   const github = mockGitHub(
     [{ ...run(-7), conclusion: "failure" }],

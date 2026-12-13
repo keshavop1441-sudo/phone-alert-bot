@@ -240,6 +240,7 @@ def _path(name: str, default: str) -> Path:
 def _safe_service_url(value: str) -> bool:
     try:
         parts = urlsplit(value)
+        parts.port  # raises ValueError for a malformed port
         return bool(
             parts.hostname
             and not parts.username
@@ -338,14 +339,14 @@ class Settings:
     whatsapp_allowed_to: str = field(default="", repr=False)
     whatsapp_graph_api_version: str = DEFAULT_WHATSAPP_GRAPH_API_VERSION
     enabled_entities: tuple[str, ...] = DEFAULT_ENABLED_ENTITIES
-    sec_user_agent: str = ""
+    sec_user_agent: str = field(default="", repr=False)
     finnhub_api_key: str = field(default="", repr=False)
     earnings_schedule_path: Path = ROOT / "earnings_schedule.json"
-    bridges: list[dict[str, str]] = field(default_factory=list)
+    bridges: list[dict[str, str]] = field(default_factory=list, repr=False)
     x_bearer_token: str = field(default="", repr=False)
     x_accounts: tuple[str, ...] = ()
     llm_filter_enabled: bool = False
-    llm_api_url: str = ""
+    llm_api_url: str = field(default="", repr=False)
     llm_api_key: str = field(default="", repr=False)
     llm_model: str = ""
     http_timeout: float = 10

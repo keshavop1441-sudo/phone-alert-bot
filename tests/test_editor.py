@@ -444,6 +444,51 @@ class RunEditorTests(unittest.TestCase):
         self.assertNotEqual(editor.title_key("英伟达发布新款芯片"), editor.title_key("阿里巴巴发布新款模型"))
 
 
+    def test_local_send_limit_defers_without_failing_the_job(self):
+        from notifier import DeliveryDeferred
+        item = news("Nvidia files delayed 10-Q, reports $80B quarterly revenue")
+        reply = {"picks": [{"id": "N1", "score": 9, "entity": "Nvidia", "category": "Earnings",
+                            "headline": "Nvidia files delayed 10-Q with $80B revenue", "why": "Clears a filing risk."}]}
+        notifier = Mock()
+        notifier.channels.return_value = ("ntfy",)
+        notifier.send.side_effect = DeliveryDeferred("ntfy spacing", uncertain=False)
+        with patch.object(self.bot, "Notifier", return_value=notifier), \
+                patch.object(editor, "ask_model", return_value=("m", reply)):
+            code = self.bot.run_editor(self.settings, [item], 1, 1, NOW, dry_run=False)
+        self.assertEqual(code, 0)
+        # The deferred story is neither remembered as sent nor as judged, so the next poll can send it.
+        with NewsMemory(self.settings.state_path) as memory:
+            self.assertFalse(memory.knows(*editor.candidate_keys(item)))
+        code, sent, _ = self.run_with([item], reply, NOW + timedelta(hours=1))
+        self.assertEqual((code, len(sent)), (0, 1))
+
+
+    def test_follow_up_with_new_decision_is_flagged_to_the_model_and_sent_as_update(self):
+        first = news("OpenAI raises $40 billion in funding round led by SoftBank")
+        reply = {"picks": [{"id": "N1", "score": 9, "entity": "OpenAI", "category": "Funding",
+                            "headline": "OpenAI raises $40 billion in funding round led by SoftBank"}]}
+        _code, sent, _ = self.run_with([first], reply)
+        self.assertEqual(len(sent), 1)
+        later = NOW + timedelta(hours=3)
+        with NewsMemory(self.settings.state_path) as memory:
+            sid = f"S{memory.recent(later, 72)[0].row_id}"
+        valued = news("OpenAI raises $40 billion at $300 billion value in round led by SoftBank", source="CNBC")
+        valued = editor.replace(valued, published_at=later - timedelta(minutes=10))
+        rewrite = {"id": "N1", "score": 8, "entity": "OpenAI", "category": "Funding", "sent_id": sid, "update": False,
+                   "headline": "OpenAI raises $40 billion at $300 billion value in round led by SoftBank"}
+        # The model calls the flagged follow-up a rewrite: nothing goes out.
+        _code, sent, ask = self.run_with([valued], {"picks": [rewrite]}, later)
+        self.assertIn(f"(possible update of {sid}; new: 300)", ask.call_args.args[2])
+        self.assertEqual(sent, [])
+        # A real new event (the round closed), confirmed as an update, passes the OpenAI cooldown.
+        closed = news("OpenAI closes $40 billion funding round led by SoftBank", source="Reuters")
+        closed = editor.replace(closed, published_at=later + timedelta(minutes=50))
+        update = dict(rewrite, update=True, headline="OpenAI closes $40 billion funding round led by SoftBank")
+        _code, sent, ask = self.run_with([closed], {"picks": [update]}, later + timedelta(hours=1))
+        self.assertIn(f"(possible update of {sid}; new: clos)", ask.call_args.args[2])
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0].title.startswith("Update: OpenAI closes"))
+
 
 class EditorQualityTests(MemoryCase):
     def test_obvious_junk_never_reaches_the_model_and_is_remembered_as_judged(self):
@@ -526,13 +571,26 @@ class FallbackTests(MemoryCase):
         picks = self.outage([item])
         self.assertEqual([p.entity for p in picks], ["OpenAI"])
 
+    def test_fallback_company_cooldown_follows_the_setting_with_a_20_hour_floor(self):
+        row = self.memory.begin_send("Nvidia agrees to buy Groq for $20 billion", news("Nvidia agrees to buy Groq"),
+                                     "Nvidia", "https://example.com/groq", NOW - timedelta(hours=22))
+        self.memory.finish_send(row, "sent")
+        sent = self.memory.recent(NOW, 72)
+        other = [news("US sues Nvidia over antitrust violations in AI chip market", source="Reuters")]
+        self.assertEqual(editor.rule_score(other[0]), (9, "Nvidia"))
+        default = EditorConfig(token="t")  # 24 h cooldown: a sale 22 h ago still blocks a second Nvidia alert
+        self.assertEqual(editor.rule_picks(other, sent, default, 3, NOW), [])
+        short = EditorConfig(token="t", entity_cooldown_hours=6)  # floored at 20 h, so 22 h ago no longer blocks
+        self.assertEqual([p.entity for p in editor.rule_picks(other, sent, short, 3, NOW)], ["Nvidia"])
+        self.assertEqual([p.entity for p in editor.rule_picks(other, sent, editor.replace(short, entity_cooldown_hours=0),
+                                                              3, NOW)], ["Nvidia"])
+        recent = self.memory.recent(NOW + timedelta(hours=-3), 72)  # seen from 19 h after the send
+        self.assertEqual(editor.rule_picks(other, recent, short, 3, NOW - timedelta(hours=3)), [])
+
     def test_zero_fallback_cap_sends_nothing(self):
         items = [news(t, source=s) for t, s in self.BIG]
         self.assertEqual(self.outage(items, config=EditorConfig(token="t", fallback_max_per_day=0)), [])
 
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class FollowUpTests(MemoryCase):
@@ -605,3 +663,70 @@ class FollowUpTests(MemoryCase):
         items = fresh_candidates([item], self.memory, NOW, 3, possible_updates=flagged)
         self.assertEqual(items, [item])
         self.assertEqual(editor.rule_picks(items, sent, self.config, 3, NOW), [])
+
+
+class RecheckEditorTests(MemoryCase):
+    """Same-link updates, bounded model time, cut-off replies, string flags and version numbers."""
+
+    def test_same_link_with_new_hard_fact_is_a_possible_update(self):
+        url = "https://example.com/fed-live"
+        first = news("Fed meets as markets watch for interest rate decision", url=url)
+        row = self.memory.begin_send(first.title, first, "Fed", url, NOW - timedelta(hours=2))
+        self.memory.finish_send(row, "sent")
+        self.memory.mark_screened(editor.candidate_keys(first), NOW - timedelta(hours=2))
+        updated = news("Federal Reserve cuts interest rates by 25 bps to 3.75%", url=url)
+        reworded = news("Markets watch as the Federal Reserve meeting gets under way", url=url)
+        flagged = {}
+        result = fresh_candidates([updated, reworded], self.memory, NOW, 3, possible_updates=flagged)
+        self.assertEqual(result, [updated])
+        self.assertEqual(flagged[updated][0], row)
+        self.assertIn("25", flagged[updated][1])
+
+    def test_judged_link_with_new_wording_needs_a_hard_fact(self):
+        url = "https://example.com/story"
+        self.memory.mark_screened(editor.candidate_keys(news("Chipmaker board meets to weigh options", url=url)), NOW)
+        plain = news("Chipmaker board meeting continues into the evening hours", url=url)
+        self.assertEqual(fresh_candidates([plain], self.memory, NOW, 3), [])
+        hard = news("Chipmaker agrees to $12 billion sale to private equity group", url=url)
+        self.assertEqual(fresh_candidates([hard], self.memory, NOW, 3), [hard])
+
+    def test_model_calls_stop_at_the_time_budget(self):
+        config = EditorConfig(token="k", models=("gemini-a", "gemini-b", "gemini-c"), auto_models=False)
+        clock = iter([0, 0, 0, 0, 0] + [200] * 5)
+        with patch.object(editor.time, "monotonic", side_effect=lambda: next(clock)), \
+                patch.object(editor.time, "sleep") as sleep, \
+                patch.object(editor.requests, "post", return_value=Mock(status_code=503)) as post:
+            with self.assertRaises(editor.ModelUnavailable) as caught:
+                editor.ask_model(config, "s", "u")
+        self.assertEqual(post.call_count, 2)  # first model and its one overload retry, then out of time
+        self.assertLessEqual(post.call_args_list[0].kwargs["timeout"], editor.MODEL_TIME_BUDGET / 2)
+        self.assertEqual(sleep.call_count, 1)
+        self.assertIn("out of time", str(caught.exception))
+
+    def test_cut_off_reply_keeps_complete_picks(self):
+        cut = '```json\n{"picks": [{"id": "N1", "score": 9, "headline": "A {b}"}, {"id": "N2", "sco'
+        self.assertEqual(editor.parse_json(cut), {"picks": [{"id": "N1", "score": 9, "headline": "A {b}"}]})
+        self.assertEqual(editor.parse_json('{"picks": []'), {"picks": []})
+        with self.assertRaises(ValueError):
+            editor.parse_json('{"picks": [{"id": "N1", "sc')
+        with self.assertRaises(ValueError):
+            editor.parse_json("no json here")
+
+    def test_string_false_update_flag_is_not_an_update(self):
+        self.send("OpenAI raises $40 billion in funding round led by SoftBank", hours_ago=3)
+        sent = self.memory.recent(NOW, 72)
+        items = [news("OpenAI closes $40 billion funding round led by SoftBank")]
+        entry = {"id": "N1", "score": 9, "entity": "OpenAI", "category": "Funding",
+                 "headline": "OpenAI closes $40 billion funding round", "sent_id": f"S{sent[0].row_id}"}
+        config = EditorConfig(token="x")
+        self.assertEqual(choose({"picks": [dict(entry, update="false")]}, items, sent, config, 10, NOW), [])
+        self.assertEqual(len(choose({"picks": [dict(entry, update="true")]}, items, sent, config, 10, NOW)), 1)
+
+    def test_version_number_in_source_does_not_break_rounding_check(self):
+        source = "Apple ships iOS 26.1.2 as revenue hits $5.3 billion"
+        self.assertTrue(editor.numbers_grounded("Apple revenue hits $5 billion", source))
+        self.assertFalse(editor.numbers_grounded("Apple revenue hits $7 billion", source))
+
+
+if __name__ == "__main__":
+    unittest.main()

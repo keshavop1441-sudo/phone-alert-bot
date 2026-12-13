@@ -58,7 +58,14 @@ from state import AlertState, SIMILAR_MIN_SHARED, keys_are_repeat, tokens_simila
 
 
 LOG = logging.getLogger("phone-alerts")
-REMINDER_WINDOWS = ((24, timedelta(minutes=45)), (1, timedelta(minutes=30)))
+# (label hours, window opens before start, window closes before start). Live polls run about
+# hourly, so each window is wider than an hour; reminder keys stop a second send in the same window.
+REMINDER_WINDOWS = (
+    (24, timedelta(hours=24), timedelta(hours=22, minutes=45)),
+    (1, timedelta(minutes=90), timedelta(minutes=15)),
+)
+# The owner reads alerts in India, which has no daylight saving time.
+REMINDER_DISPLAY_TZ = timezone(timedelta(hours=5, minutes=30))
 SOURCE_RANK = {"macro": -2, "status": -1, "regulator": 0, "filing": 1, "social": 2, "model": 3, "news": 4}
 COMMENTATOR_MACRO_ENTITIES = frozenset({
     "Jim Cramer",
@@ -615,14 +622,16 @@ def reminder_alerts(
     alerts = []
     for (ticker, day), event in schedule.items():
         starts = event.starts_at.astimezone(timezone.utc)
-        for hours, grace in REMINDER_WINDOWS:
-            due = starts - timedelta(hours=hours)
-            if due <= now < due + grace:
-                when = event.starts_at.isoformat(sep=" ", timespec="minutes")
+        for hours, opens, closes in REMINDER_WINDOWS:
+            due = starts - opens
+            if due <= now < starts - closes:
+                when = starts.astimezone(REMINDER_DISPLAY_TZ).strftime("%a %d %b %H:%M IST")
                 event_type = "call" if event.timing == "call" else "release"
                 period = f" ({event.period})" if event.period else ""
+                minutes_left = int((starts - now).total_seconds() // 60)
+                lead = f"about {hours}h" if hours > 1 or minutes_left >= 50 else f"{minutes_left} min"
                 alerts.append(Alert(
-                    title=f"Earnings {event_type}{period} in about {hours}h · {when}",
+                    title=f"Earnings {event_type}{period} in {lead} · {when}",
                     url=event.url,
                     entity=event.entity,
                     category="EARNINGS REMINDER",
@@ -1261,7 +1270,9 @@ def _hourly_delivery_key(alert: Alert, now: datetime) -> tuple:
     fresh = 1
     if published is not None and published.utcoffset() is not None:
         age = now - published.astimezone(timezone.utc)
-        if timedelta(0) <= age <= timedelta(hours=1):
+        # A feed clock a few minutes ahead still counts as this hour's headline,
+        # the same five-minute skew _candidate_alerts accepts.
+        if timedelta(minutes=-5) <= age <= timedelta(hours=1):
             fresh = 0
     elif published is None:
         fresh = 0
@@ -1845,7 +1856,7 @@ def _write_poll_summary(
 
 
 def _send_editor_alert(alert: Alert, notifier: Notifier) -> str:
-    """Send one alert to every enabled destination. Returns sent, uncertain or failed."""
+    """Send one alert to every enabled destination. Returns sent, uncertain, deferred or failed."""
     outcomes = []
     for channel in notifier.channels(alert):
         try:
@@ -1855,13 +1866,16 @@ def _send_editor_alert(alert: Alert, notifier: Notifier) -> str:
             LOG.info("%s accepted %s for %s: %s", channel, alert.category, alert.entity, " ".join(alert.title.split())[:200])
         except DeliveryDeferred as error:
             LOG.warning("%s deferred an alert (%s).", channel, error)
-            outcomes.append("failed")
+            outcomes.append("deferred")
         except DeliveryError as error:
             LOG.warning("%s delivery failed (%s).", channel, error)
             outcomes.append("uncertain" if error.uncertain else "failed")
     if "sent" in outcomes:
         return "sent"
-    return "uncertain" if "uncertain" in outcomes else "failed"
+    if "uncertain" in outcomes:
+        return "uncertain"
+    # A local send limit is not a delivery failure: retry next poll without failing the job.
+    return "deferred" if outcomes and all(outcome == "deferred" for outcome in outcomes) else "failed"
 
 
 def _editor_link(url: str) -> str:
@@ -1947,9 +1961,9 @@ def run_editor(
                 continue
             row = memory.begin_send(headline, candidate, alert.entity, alert.url, now)
             status = _send_editor_alert(alert, notifier)
-            memory.finish_send(row, status)
-            if status == "failed":
-                errors += 1
+            memory.finish_send(row, "failed" if status == "deferred" else status)
+            if status in {"failed", "deferred"}:
+                errors += int(status == "failed")
                 failed_keys.update(_editor.candidate_keys(candidate))
             else:
                 delivered += 1
