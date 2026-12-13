@@ -2058,10 +2058,22 @@ def test_notifications(settings: Settings) -> int:
     return int(failed)
 
 
+def _telegram_cleanup(settings: Settings) -> None:
+    """Remove Telegram alerts marked Done or older than TELEGRAM_DELETE_AFTER_HOURS. Never raises."""
+    try:
+        Notifier(settings).cleanup_telegram()
+    except Exception as error:
+        LOG.warning("Telegram cleanup failed (%s).", type(error).__name__)
+
+
 def find_chat_ids(settings: Settings) -> int:
     endpoint = f"https://api.telegram.org/bot{settings.telegram_bot_token}/getUpdates"
     try:
-        response = requests.get(endpoint, params={"limit": 100}, timeout=settings.http_timeout, allow_redirects=False)
+        # The Done-button cleanup narrows allowed_updates to taps; ask for messages again here.
+        response = requests.get(
+            endpoint, params={"limit": 100, "allowed_updates": '["message", "callback_query"]'},
+            timeout=settings.http_timeout, allow_redirects=False,
+        )
         response.raise_for_status()
         data = response.json()
     except (requests.RequestException, ValueError) as error:
@@ -2221,6 +2233,8 @@ def main() -> int:
     try:
         while True:
             started = monotonic()
+            if not args.dry_run and "telegram" in settings.notification_channels:
+                _telegram_cleanup(settings)
             try:
                 result = run_once(settings, dry_run=args.dry_run, with_llm=args.with_llm)
             except (OSError, sqlite3.Error) as error:

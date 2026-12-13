@@ -319,6 +319,9 @@ class Settings:
     telegram_bot_token: str = field(default="", repr=False)
     telegram_chat_id: str = field(default="", repr=False)
     telegram_allowed_chat_id: str = field(default="", repr=False)
+    # Auto-delete sent Telegram alerts after this many hours (0 disables). Telegram only lets bots
+    # delete their own messages for 48 hours, so the value is clamped to 47.
+    telegram_delete_after_hours: int = 24
     send_spacing_seconds: int = 3
     max_sends_per_24h: int = 300
     ntfy_url: str = field(default="", repr=False)
@@ -403,6 +406,7 @@ class Settings:
             "telegram_bot_token": bot_token,
             "telegram_chat_id": chat_id,
             "telegram_allowed_chat_id": _env("TELEGRAM_ALLOWED_CHAT_ID"),
+            "telegram_delete_after_hours": min(_integer("TELEGRAM_DELETE_AFTER_HOURS", 24, 0, 8760), 47),
             "send_spacing_seconds": _integer("SEND_SPACING_SECONDS", 3, 0, 3600),
             "max_sends_per_24h": _integer("MAX_SENDS_PER_24H", 300, 1, 10000),
             "ntfy_url": ntfy_url,

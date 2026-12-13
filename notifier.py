@@ -34,6 +34,12 @@ LOG = logging.getLogger("phone-alerts")
 NTFY_HEADLINE_MAX_CHARS = 180
 NTFY_BODY_MAX_CHARS = 320
 NTFY_SH_DAILY_LIMIT = 250
+TELEGRAM_DONE_CALLBACK = "done"
+TELEGRAM_DONE_KEYBOARD = {"inline_keyboard": [[{"text": "\u2713 Done", "callback_data": TELEGRAM_DONE_CALLBACK}]]}
+# Bots may delete their own messages only for 48 hours.
+TELEGRAM_DELETE_WINDOW_SECONDS = 48 * 3600
+TELEGRAM_CLEANUP_MAX_DELETES = 60
+TELEGRAM_CLEANUP_TIMEOUT = 8
 _BIDIRECTIONAL_OVERLAP_THRESHOLD = 0.55
 
 
@@ -1747,6 +1753,8 @@ class Notifier:
             text += f"\n{url}"
         chunks = _telegram_chunks(text)
         sender_id = self.settings.telegram_chat_id
+        # Every chunk of one alert shares a group so a single "Done" tap removes all of them.
+        group_key = "alert:" + sha256(repr(alert.keys).encode("utf-8")).hexdigest()[:32]
         try:
             with AlertState(self.settings.state_path) as state:
                 for index, chunk in enumerate(chunks):
@@ -1764,17 +1772,20 @@ class Notifier:
                             )
                             if claim:
                                 try:
-                                    self._telegram_post("Alert limit reached. Further alerts will be retried later.")
+                                    notice_id = self._telegram_post("Alert limit reached. Further alerts will be retried later.")
                                 except DeliveryError as notice_error:
                                     if not notice_error.uncertain:
                                         state.reject_telegram_cap_notice(claim)
+                                else:
+                                    self._record_telegram_message(state, notice_id, "notice:" + claim)
                         raise DeliveryDeferred(str(error), uncertain=False) from None
                     try:
-                        self._telegram_post(chunk)
+                        message_id = self._telegram_post(chunk)
                     except DeliveryError as error:
                         if not error.uncertain:
                             state.reject_telegram_attempt(attempt)
                         raise
+                    self._record_telegram_message(state, message_id, group_key)
                     if len(chunks) > 1:
                         part_claim = state.claim("telegram-part", part_key, now)
                         if part_claim:
@@ -1793,14 +1804,23 @@ class Notifier:
             sleep(error.wait_seconds + 0.05)
             return state.reserve_telegram_attempt(sender_id, time(), spacing, limit)
 
-    def _telegram_post(self, text: str) -> None:
+    def _record_telegram_message(self, state: AlertState, message_id: int, group_key: str) -> None:
+        try:
+            state.record_telegram_message(
+                self.settings.telegram_chat_id, message_id, group_key, datetime.now(timezone.utc).timestamp()
+            )
+        except sqlite3.Error:
+            LOG.warning("Telegram message ID could not be recorded for later cleanup.")
+
+    def _telegram_post(self, text: str) -> int:
         endpoint = f"https://api.telegram.org/bot{self.settings.telegram_bot_token}/sendMessage"
         for attempt in range(3):
             try:
                 response = requests.post(
                     endpoint,
                     json={"chat_id": self.settings.telegram_chat_id, "text": text,
-                          "link_preview_options": {"is_disabled": True}},
+                          "link_preview_options": {"is_disabled": True},
+                          "reply_markup": TELEGRAM_DONE_KEYBOARD},
                     timeout=self.settings.http_timeout,
                     allow_redirects=False,
                 )
@@ -1828,8 +1848,153 @@ class Notifier:
             result = body.get("result") if isinstance(body, dict) else None
             if isinstance(body, dict) and body.get("ok") is True and isinstance(result, dict) and isinstance(result.get("message_id"), int):
                 LOG.info("Telegram accepted message ID %d.", result["message_id"])
-                return
+                return result["message_id"]
             raise DeliveryError("Telegram returned an unconfirmed response.", uncertain=True)
+
+    def cleanup_telegram(self) -> dict[str, int] | None:
+        """Delete Telegram alerts the user marked Done, then alerts past TELEGRAM_DELETE_AFTER_HOURS.
+
+        Bots cannot see read receipts, so a tap on the inline "Done" button is the read signal.
+        Best effort: never raises, bounded by a per-run delete cap and short timeouts.
+        """
+        try:
+            self.settings.validate_telegram()
+        except ConfigurationError:
+            return None
+        summary = {"taps": 0, "deleted": 0, "expired": 0, "failed": 0, "ignored": 0}
+        try:
+            with AlertState(self.settings.state_path) as state:
+                budget = [TELEGRAM_CLEANUP_MAX_DELETES]
+                if self._telegram_process_taps(state, summary, budget):
+                    hours = min(max(int(self.settings.telegram_delete_after_hours), 0), 47)
+                    if hours:
+                        self._telegram_delete_old(state, summary, budget, hours)
+        except (sqlite3.Error, OSError):
+            LOG.warning("Telegram cleanup skipped: safety state is unavailable.")
+            return None
+        except Exception as error:  # Cleanup must never break the alert run.
+            LOG.warning("Telegram cleanup stopped (%s).", type(error).__name__)
+            return None
+        LOG.info(
+            "Telegram cleanup | done taps %d | deleted %d | past delete window %d | failed %d | ignored updates %d.",
+            summary["taps"], summary["deleted"], summary["expired"], summary["failed"], summary["ignored"],
+        )
+        return summary
+
+    def _telegram_call(self, method: str, payload: dict) -> tuple[int, dict] | None:
+        endpoint = f"https://api.telegram.org/bot{self.settings.telegram_bot_token}/{method}"
+        try:
+            response = requests.post(
+                endpoint, json=payload, allow_redirects=False,
+                timeout=min(float(self.settings.http_timeout), TELEGRAM_CLEANUP_TIMEOUT),
+            )
+        except requests.exceptions.RequestException:
+            return None
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
+        return response.status_code, body if isinstance(body, dict) else {}
+
+    def _telegram_delete(self, message_id: int) -> bool | None:
+        """True when the message is gone, False to retry on a later run, None to stop this run."""
+        reply = self._telegram_call(
+            "deleteMessage", {"chat_id": self.settings.telegram_chat_id, "message_id": int(message_id)}
+        )
+        if reply is None:
+            return None
+        status, body = reply
+        if 200 <= status < 300 and body.get("ok") is True:
+            return True
+        if status == 429:
+            return None
+        description = str(body.get("description") or "").lower()
+        # Already removed by hand, or past the 48-hour window: nothing left to do.
+        if status == 400 and ("not found" in description or "can't be deleted" in description):
+            return True
+        return False
+
+    def _telegram_delete_ids(self, state: AlertState, message_ids, summary, budget, now: float) -> bool:
+        removed = []
+        keep_going = True
+        for message_id in message_ids:
+            if budget[0] <= 0:
+                keep_going = False
+                break
+            budget[0] -= 1
+            result = self._telegram_delete(message_id)
+            if result is None:
+                summary["failed"] += 1
+                keep_going = False
+                break
+            if result:
+                removed.append(message_id)
+            else:
+                summary["failed"] += 1
+        if removed:
+            state.mark_telegram_deleted(self.settings.telegram_chat_id, removed, now)
+            summary["deleted"] += len(removed)
+        return keep_going
+
+    def _telegram_process_taps(self, state: AlertState, summary, budget) -> bool:
+        offset = state.telegram_update_offset()
+        payload = {"limit": 100, "timeout": 0, "allowed_updates": ["callback_query"]}
+        if offset > 0:
+            payload["offset"] = offset
+        reply = self._telegram_call("getUpdates", payload)
+        if reply is None:
+            LOG.warning("Telegram cleanup could not read button taps.")
+            return False
+        status, body = reply
+        if status == 409:
+            LOG.warning("Telegram button taps are unavailable while a webhook or another listener is active.")
+            return True
+        updates = body.get("result")
+        if not (200 <= status < 300 and body.get("ok") is True and isinstance(updates, list)):
+            LOG.warning("Telegram getUpdates failed (HTTP %d).", status)
+            return True
+        allowed = self.settings.telegram_allowed_chat_id
+        next_offset = offset
+        keep_going = True
+        for update in sorted((u for u in updates if isinstance(u, dict) and type(u.get("update_id")) is int),
+                             key=lambda u: u["update_id"]):
+            query = update.get("callback_query")
+            message = query.get("message") if isinstance(query, dict) else None
+            chat = message.get("chat") if isinstance(message, dict) else None
+            sender = query.get("from") if isinstance(query, dict) else None
+            if not (
+                isinstance(chat, dict) and isinstance(sender, dict)
+                and str(chat.get("id")) == allowed and str(sender.get("id")) == allowed
+                and query.get("data") == TELEGRAM_DONE_CALLBACK and type(message.get("message_id")) is int
+            ):
+                summary["ignored"] += 1
+                next_offset = max(next_offset, update["update_id"] + 1)
+                continue
+            summary["taps"] += 1
+            group = state.telegram_group_messages(self.settings.telegram_chat_id, message["message_id"])
+            if not self._telegram_delete_ids(state, group, summary, budget, time()):
+                # Leave this tap unconfirmed so the next run finishes it.
+                keep_going = False
+                break
+            next_offset = max(next_offset, update["update_id"] + 1)
+            if isinstance(query.get("id"), str):
+                self._telegram_call("answerCallbackQuery", {"callback_query_id": query["id"]})
+        if next_offset != offset:
+            state.set_telegram_update_offset(next_offset)
+        return keep_going
+
+    def _telegram_delete_old(self, state: AlertState, summary, budget, hours: int) -> None:
+        now = time()
+        rows = state.telegram_messages_due(
+            self.settings.telegram_chat_id, now - hours * 3600, budget[0] + 200
+        )
+        # Past the 48-hour window Telegram refuses the delete, so stop tracking those.
+        stale = [mid for mid, sent in rows if sent <= now - TELEGRAM_DELETE_WINDOW_SECONDS + 60]
+        if stale:
+            state.mark_telegram_deleted(self.settings.telegram_chat_id, stale, now)
+            summary["expired"] += len(stale)
+        fresh = [mid for mid, sent in rows if sent > now - TELEGRAM_DELETE_WINDOW_SECONDS + 60]
+        self._telegram_delete_ids(state, fresh, summary, budget, now)
 
     def _reserve_ntfy_attempt(self, state: AlertState, target: str) -> str:
         spacing = self.settings.send_spacing_seconds
