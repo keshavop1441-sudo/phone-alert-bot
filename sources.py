@@ -46,22 +46,20 @@ REGULATOR_FEEDS = (
 OFFICIAL_FEEDS = (
     ("OpenAI News", "https://openai.com/news/rss.xml", "OpenAI"),
     ("Google DeepMind Blog", "https://deepmind.google/blog/rss.xml", "Alphabet / Google"),
-    ("Google AI Blog", "https://blog.google/innovation-and-ai/technology/ai/rss/", "Alphabet / Google"),
     ("Google Gemini Blog", "https://blog.google/products/gemini/rss/", "Alphabet / Google"),
     ("Anthropic Release Notes", "https://platform.claude.com/docs/en/release-notes/feed.xml", "Anthropic"),
-    ("Amazon News", "https://www.aboutamazon.com/news.rss", "Amazon"),
     ("AWS News", "https://www.aboutamazon.com/news/aws.rss", "Amazon"),
     ("Nvidia Press Releases", "https://nvidianews.nvidia.com/cats/press_release.xml", "Nvidia"),
-    ("Nvidia Blog", "https://blogs.nvidia.com/feed/", "Nvidia"),
-    ("Nvidia Investor Press Releases", "https://investor.nvidia.com/rss/pressrelease.aspx", "Nvidia"),
-    ("Meta Newsroom", "https://about.fb.com/news/feed/", "Meta"),
     ("Meta Investor Press Releases", "https://investor.atmeta.com/rss/pressrelease.aspx", "Meta"),
     ("Microsoft Blog", "https://blogs.microsoft.com/feed/", "Microsoft"),
     ("AMD Press Releases", "https://ir.amd.com/news-events/press-releases/rss", "AMD"),
     ("Intel Press Releases", "https://www.intc.com/news-events/press-releases/rss", "Intel"),
     ("Micron Press Releases", "https://investors.micron.com/rss/pressrelease.aspx", "Micron"),
     ("SK Hynix Newsroom", "https://news.skhynix.com/feed/", "SK Hynix"),
-    ("Samsung Newsroom", "https://news.samsung.com/global/feed", "Samsung"),
+    # Category feeds instead of the all-news global feed, which is mostly consumer
+    # lifestyle posts; these keep chips, results, leadership and M&A releases.
+    ("Samsung Newsroom: Semiconductors", "https://news.samsung.com/global/category/products/semiconductors/feed", "Samsung"),
+    ("Samsung Newsroom: Corporate", "https://news.samsung.com/global/category/corporate/feed", "Samsung"),
     ("OpenAI gpt-oss Releases", "https://github.com/openai/gpt-oss/releases.atom", "OpenAI"),
     ("DeepSeek-V3 Releases", "https://github.com/deepseek-ai/DeepSeek-V3/releases.atom", "DeepSeek"),
     ("BLS Producer Price Index", "https://www.bls.gov/feed/ppi.rss", "US Inflation"),
@@ -88,7 +86,6 @@ GEMINI_CHANGELOG_URL = "https://ai.google.dev/gemini-api/docs/changelog.md"
 HACKER_NEWS_URL = "https://hn.algolia.com/api/v1/search_by_date"
 TIER1_DIRECT_FEEDS = (
     # CNBC fast CDN feeds
-    ("CNBC Mad Money", "https://www.cnbc.com/id/15838459/device/rss/rss.html", "CNBC"),
     ("CNBC Tech", "https://www.cnbc.com/id/19854910/device/rss/rss.html", "CNBC"),
     ("CNBC Finance", "https://www.cnbc.com/id/10000664/device/rss/rss.html", "CNBC"),
     ("CNBC Economy", "https://www.cnbc.com/id/20910258/device/rss/rss.html", "CNBC"),
@@ -96,7 +93,6 @@ TIER1_DIRECT_FEEDS = (
     # Wall Street Journal (active Dow Jones endpoints)
     ("WSJ Tech", "https://feeds.content.dowjones.io/public/rss/RSSWSJD", "Wall Street Journal"),
     ("WSJ Markets", "https://feeds.content.dowjones.io/public/rss/RSSMarketsMain", "Wall Street Journal"),
-    ("WSJ US Business", "https://feeds.content.dowjones.io/public/rss/WSJcomUSBusiness", "Wall Street Journal"),
     # Financial Times
     ("FT Tech", "https://www.ft.com/technology?format=rss", "Financial Times"),
     ("FT Markets", "https://www.ft.com/markets?format=rss", "Financial Times"),
@@ -114,14 +110,10 @@ TIER1_DIRECT_FEEDS = (
     ("Tom's Hardware", "https://www.tomshardware.com/feeds/all", "Tom's Hardware"),
     ("SemiAnalysis", "https://newsletter.semianalysis.com/feed", "SemiAnalysis"),
     ("The Decoder", "https://the-decoder.com/feed/", "The Decoder"),
-    ("9to5Google", "https://9to5google.com/feed/", "9to5Google"),
-    ("Wired AI", "https://www.wired.com/feed/tag/ai/latest/rss", "Wired"),
-    ("BleepingComputer", "https://www.bleepingcomputer.com/feed/", "BleepingComputer"),
 )
 OFFICIAL_MIRROR_FEEDS = (
     ("Anthropic News", "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_news.xml", "Anthropic"),
     ("Anthropic Research", "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_research.xml", "Anthropic"),
-    ("Anthropic Engineering", "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_engineering.xml", "Anthropic"),
 )
 ISSUER_EVENT_FEEDS = {
     "NVDA": "https://investor.nvidia.com/rss/event.aspx",
@@ -129,7 +121,7 @@ ISSUER_EVENT_FEEDS = {
 }
 HF_ORGS = {
     "deepseek-ai": "DeepSeek", "Qwen": "Alibaba", "moonshotai": "Moonshot AI",
-    "zai-org": "Zhipu AI", "nvidia": "Nvidia", "google": "Alphabet / Google", "meta-llama": "Meta",
+    "zai-org": "Zhipu AI", "google": "Alphabet / Google", "meta-llama": "Meta",
 }
 REUTERS_NEWS_GROUPS = (
     (
