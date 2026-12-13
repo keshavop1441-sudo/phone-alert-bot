@@ -333,5 +333,92 @@ class RunEditorTests(unittest.TestCase):
             self.assertFalse(memory.knows(*editor.candidate_keys(item)))
 
 
+
+class EditorQualityTests(MemoryCase):
+    def test_obvious_junk_never_reaches_the_model_and_is_remembered_as_judged(self):
+        real = news("Micron forecasts record quarterly revenue on AI memory demand")
+        junk = [
+            news("3 AI Stocks to Buy Before They Soar in 2027"),
+            news("Goldman Sachs raises Micron price target to $250"),
+            news("Micron Earnings Preview: What to Expect"),
+            news("Amazon stock rises after AWS deal", source="The Motley Fool"),
+        ]
+        rejected = []
+        result = fresh_candidates([real, *junk], self.memory, NOW, 3, rejected=rejected)
+        self.assertEqual(result, [real])
+        self.assertEqual(len(rejected), 4)
+        with patch.object(editor, "ask_model", return_value=("gemini-x", {"picks": []})) as ask:
+            outcome, items = editor.review([real, *junk], self.memory, EditorConfig(token="t"), NOW)
+        self.assertEqual(items, [real])
+        self.assertEqual(len(outcome.judged), 5)
+        self.assertNotIn("Price Target", ask.call_args.args[2])
+
+    def test_prompt_states_the_reject_list_and_number_guarantee(self):
+        prompt = editor.SYSTEM_PROMPT
+        for phrase in ("REJECT", "ACCEPT", "CONCRETE NEW FACT", "price targets", "Marksans", "SanDisk",
+                       "Follow-ups are repeats", "Copy every number exactly", "primary source"):
+            self.assertIn(phrase, prompt)
+
+    def test_default_daily_caps(self):
+        with patch.dict(os.environ, {"EDITOR_MAX_PER_DAY": "", "EDITOR_FALLBACK_MAX_PER_DAY": ""}):
+            config = EditorConfig.from_env()
+        self.assertEqual((config.max_per_day, config.fallback_max_per_day), (10, 3))
+        with patch.dict(os.environ, {"EDITOR_FALLBACK_MAX_PER_DAY": "0"}):
+            self.assertEqual(EditorConfig.from_env().fallback_max_per_day, 0)
+
+
+class FallbackTests(MemoryCase):
+    BIG = (
+        ("Samsung to Buy Modexus for $14.5 Billion in AI Infrastructure Push", "Wall Street Journal"),
+        ("Fed raises interest rates by a quarter point to 4.75%", "Reuters"),
+        ("Meta Loses EU Court Fight Over Facebook, Instagram Ad Data", "Bloomberg"),
+        ("Micron agrees to buy Kioxia for $30 billion", "Reuters"),
+        ("Oracle to acquire Databricks for $90 billion", "Reuters"),
+    )
+
+    def outage(self, items, now=NOW, config=None):
+        config = config or EditorConfig(token="t")
+        with patch.object(editor, "ask_model", side_effect=editor.ModelUnavailable("HTTP 503")):
+            result, _ = editor.review(items, self.memory, config, now)
+        self.assertTrue(result.fallback)
+        return result.picks
+
+    def test_outage_sends_at_most_one_per_run(self):
+        items = [news(t, source=s) for t, s in self.BIG]
+        self.assertEqual(len(self.outage(items)), 1)
+
+    def test_outage_has_its_own_small_daily_cap(self):
+        sent = 0
+        for hour, (title, source) in enumerate(self.BIG):
+            when = NOW + timedelta(hours=hour)
+            item = Candidate(title=title, url=f"https://example.com/big{hour}", source=source, kind="news",
+                             published_at=when - timedelta(minutes=10))
+            sent += len(self.outage([item], now=when))
+        self.assertEqual(sent, 3)
+        # The cap frees up a day later.
+        later = NOW + timedelta(hours=30)
+        item = Candidate(title="Intel agrees to buy Tower Semiconductor for $5.4 billion", url="https://example.com/x",
+                         source="Reuters", kind="news", published_at=later - timedelta(minutes=5))
+        self.assertEqual(len(self.outage([item], now=later)), 1)
+
+    def test_outage_never_sends_minor_launches_or_junk(self):
+        items = [
+            news("Apple launches new iPhone case lineup with MagSafe", source="Reuters"),
+            news("Amazon launches new Alexa feature for Echo devices", source="Reuters"),
+            news("Google rolls out new Gmail layout to all users", source="Reuters"),
+            news("Goldman raises Nvidia price target to $250 after earnings beat", source="Reuters"),
+        ]
+        self.assertEqual(self.outage(items), [])
+
+    def test_outage_still_sends_a_flagship_lab_launch_from_a_top_source(self):
+        item = news("OpenAI launches GPT-6, its most capable model, for all ChatGPT users", source="Reuters")
+        picks = self.outage([item])
+        self.assertEqual([p.entity for p in picks], ["OpenAI"])
+
+    def test_zero_fallback_cap_sends_nothing(self):
+        items = [news(t, source=s) for t, s in self.BIG]
+        self.assertEqual(self.outage(items, config=EditorConfig(token="t", fallback_max_per_day=0)), [])
+
+
 if __name__ == "__main__":
     unittest.main()
