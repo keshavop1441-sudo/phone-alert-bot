@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import requests
+import sources
 from requests import Response
 
 from config import (
@@ -345,16 +346,16 @@ class SourceTests(unittest.TestCase):
         adapters = get_sources(Settings(sec_user_agent="Test test@example.org"))
         names = {name for name, _ in adapters}
         for name in (
-            "Amazon News", "AWS News", "Samsung Newsroom",
+            "AWS News", "Samsung Newsroom: Semiconductors", "Samsung Newsroom: Corporate",
             "Federal Reserve Monetary Policy", "BLS Consumer Price Index",
             "BLS Producer Price Index", "BEA Personal Income and Outlays",
-            "Google Gemini Blog", "Nvidia Blog", "Nvidia Investor Press Releases",
-            "Meta Newsroom", "Meta Investor Press Releases", "Microsoft Blog",
+            "Google Gemini Blog", "Nvidia Press Releases",
+            "Meta Investor Press Releases", "Microsoft Blog",
             "Micron Press Releases", "SK Hynix Newsroom",
-            "Anthropic News", "Anthropic Research", "Anthropic Engineering",
+            "Anthropic News", "Anthropic Research",
             "OpenAI Status", "Claude Status", "Google Cloud Status",
             "Gemini API Changelog", "Hacker News",
-            "CNBC Mad Money", "CNBC Tech", "WSJ Tech", "FT Tech",
+            "CNBC Tech", "WSJ Tech", "FT Tech",
             "Bloomberg Tech", "SCMP Tech", "TestingCatalog", "SemiAnalysis",
             "Hugging Face: zai-org", "SEC Submissions: AMZN",
             "Google News: Reuters: Tech, AI & Chips",
@@ -488,8 +489,8 @@ class SourceTests(unittest.TestCase):
             mirror, = fetch_official_rss(NOW, name="Anthropic News", url=OFFICIAL_MIRROR_FEEDS[0][1], entity="Anthropic", timeout=2, verified=False)
         self.assertTrue(official.verified)
         self.assertFalse(mirror.verified)
-        self.assertEqual(len(OFFICIAL_MIRROR_FEEDS), 3)
-        self.assertGreaterEqual(len(OFFICIAL_FEEDS) + len(OFFICIAL_MACRO_FEEDS), 22)
+        self.assertEqual(len(OFFICIAL_MIRROR_FEEDS), 2)
+        self.assertGreaterEqual(len(OFFICIAL_FEEDS) + len(OFFICIAL_MACRO_FEEDS), 20)
         self.assertNotIn("Qwen3 Releases", {name for name, _, _ in OFFICIAL_FEEDS})
 
     def test_google_news_social_filters_replies_retweets_and_retries_429(self):
@@ -1170,10 +1171,38 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(items[0].summary, "critical")
         self.assertTrue(items[0].verified)
 
+    def test_source_list_drops_dead_junk_and_duplicate_feeds(self):
+        """Audit 2026-12-13: these feeds were dead, mostly lifestyle/promo, or duplicated a better feed."""
+        settings = Settings(sec_user_agent="Test test@example.org")
+        names = {name for name, _ in get_sources(settings)}
+        for removed in (
+            "CNBC Mad Money",  # newest item dated 2017
+            "WSJ US Business", "9to5Google", "BleepingComputer", "Wired AI",
+            "Amazon News", "Meta Newsroom", "Nvidia Blog", "Google AI Blog",
+            "Nvidia Investor Press Releases",  # same releases as Nvidia Press Releases
+            "Anthropic Engineering", "Samsung Newsroom", "Hugging Face: nvidia",
+        ):
+            self.assertNotIn(removed, names)
+        all_feeds = (
+            [url for _, url, _ in OFFICIAL_FEEDS] + [url for _, url, _ in OFFICIAL_MACRO_FEEDS]
+            + [url for _, url, _ in TIER1_DIRECT_FEEDS] + [url for _, url, _ in OFFICIAL_MIRROR_FEEDS]
+        )
+        self.assertEqual(len(all_feeds), len(set(all_feeds)))
+        official = {name: (url, entity) for name, url, entity in OFFICIAL_FEEDS}
+        self.assertEqual(
+            official["Samsung Newsroom: Semiconductors"],
+            ("https://news.samsung.com/global/category/products/semiconductors/feed", "Samsung"),
+        )
+        self.assertEqual(
+            official["Samsung Newsroom: Corporate"],
+            ("https://news.samsung.com/global/category/corporate/feed", "Samsung"),
+        )
+        self.assertNotIn("nvidia", sources.HF_ORGS)
+
     def test_tier1_direct_feeds_configuration_and_canonical_candidates(self):
-        self.assertEqual(len(TIER1_DIRECT_FEEDS), 24)
+        self.assertEqual(len(TIER1_DIRECT_FEEDS), 19)
         urls_by_name = {name: (url, publisher) for name, url, publisher in TIER1_DIRECT_FEEDS}
-        self.assertEqual(urls_by_name["CNBC Mad Money"], ("https://www.cnbc.com/id/15838459/device/rss/rss.html", "CNBC"))
+        self.assertEqual(urls_by_name["CNBC Tech"], ("https://www.cnbc.com/id/19854910/device/rss/rss.html", "CNBC"))
         self.assertEqual(urls_by_name["WSJ Tech"], ("https://feeds.content.dowjones.io/public/rss/RSSWSJD", "Wall Street Journal"))
         self.assertEqual(urls_by_name["SemiAnalysis"], ("https://newsletter.semianalysis.com/feed", "SemiAnalysis"))
         self.assertEqual(urls_by_name["TestingCatalog"], ("https://www.testingcatalog.com/rss/", "TestingCatalog"))
