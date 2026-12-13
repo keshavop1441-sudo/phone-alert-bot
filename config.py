@@ -324,6 +324,7 @@ class Settings:
     ntfy_url: str = field(default="", repr=False)
     ntfy_token: str = field(default="", repr=False)
     ntfy_min_urgency: str = "high"
+    ntfy_auto_delete_hours: int = 24
     quiet_hours_utc: str = ""
     whatsapp_access_token: str = field(default="", repr=False)
     whatsapp_phone_number_id: str = ""
@@ -408,6 +409,7 @@ class Settings:
             "ntfy_url": ntfy_url,
             "ntfy_token": _env("NTFY_TOKEN"),
             "ntfy_min_urgency": _ntfy_min_urgency(),
+            "ntfy_auto_delete_hours": _integer("NTFY_AUTO_DELETE_HOURS", 24, 0, 720),
             "quiet_hours_utc": _quiet_hours_utc(),
             "whatsapp_access_token": _env("WHATSAPP_ACCESS_TOKEN"),
             "whatsapp_phone_number_id": _env("WHATSAPP_PHONE_NUMBER_ID"),

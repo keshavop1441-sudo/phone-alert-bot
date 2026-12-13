@@ -12,6 +12,7 @@ from time import sleep, time
 from typing import TYPE_CHECKING
 from unicodedata import category
 from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
 
 import requests
 
@@ -34,6 +35,8 @@ LOG = logging.getLogger("phone-alerts")
 NTFY_HEADLINE_MAX_CHARS = 180
 NTFY_BODY_MAX_CHARS = 320
 NTFY_SH_DAILY_LIMIT = 250
+MAX_NTFY_DELETES_PER_POLL = 15
+_NTFY_SEQUENCE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 _BIDIRECTIONAL_OVERLAP_THRESHOLD = 0.55
 
 
@@ -1856,6 +1859,7 @@ class Notifier:
             priority = "2"
         else:
             priority = "4"
+        sequence_id = f"alert-{uuid4().hex[:16]}"
         try:
             url = _source_url(alert.url)
             encoded_title = Header(_ntfy_title(alert), "utf-8").encode(linesep=" ")
@@ -1865,6 +1869,7 @@ class Notifier:
                 "X-Title": encoded_title,
                 "X-Priority": priority,
                 "X-Tags": _ntfy_tags(alert),
+                "X-Sequence-ID": sequence_id,
             }
             if url:
                 url.encode("ascii")
@@ -1901,6 +1906,68 @@ class Notifier:
 
         if response.get("event") != "message" or not response.get("id"):
             raise DeliveryError("ntfy returned an unconfirmed response.", uncertain=True)
+
+        if getattr(self.settings, "ntfy_auto_delete_hours", 24) > 0:
+            try:
+                with AlertState(self.settings.state_path) as state:
+                    state.record_ntfy_message(self.settings.ntfy_url, sequence_id, time())
+            except (sqlite3.Error, OSError):
+                LOG.warning("Could not record ntfy message ID for scheduled auto-delete.")
+
+    def cleanup_expired_ntfy(self, now: datetime | None = None) -> int:
+        """Delete ntfy alerts whose full auto-delete window (default 24h) has elapsed."""
+        hours = getattr(self.settings, "ntfy_auto_delete_hours", 24)
+        if hours <= 0 or not self.settings.ntfy_url or "ntfy" not in self.settings.notification_channels:
+            return 0
+        now_ts = now.timestamp() if now is not None else time()
+        max_age_seconds = hours * 3600
+        try:
+            with AlertState(self.settings.state_path) as state:
+                due = state.expired_ntfy_messages(
+                    self.settings.ntfy_url,
+                    now_ts,
+                    max_age_seconds,
+                    limit=MAX_NTFY_DELETES_PER_POLL,
+                )
+        except (sqlite3.Error, OSError):
+            LOG.warning("Could not read expired ntfy alerts from state.")
+            return 0
+        if not due:
+            return 0
+
+        base_url = self.settings.ntfy_url.rstrip("/")
+        headers = {"Authorization": f"Bearer {self.settings.ntfy_token}"} if self.settings.ntfy_token else {}
+        deleted = 0
+        try:
+            with AlertState(self.settings.state_path) as state:
+                for sequence_id in due:
+                    if not _NTFY_SEQUENCE_ID_RE.fullmatch(sequence_id):
+                        state.remove_ntfy_message(sequence_id)
+                        continue
+                    try:
+                        response = requests.delete(
+                            f"{base_url}/{sequence_id}",
+                            headers=headers,
+                            timeout=self.settings.http_timeout,
+                            allow_redirects=False,
+                        )
+                    except requests.exceptions.RequestException:
+                        LOG.warning("ntfy auto-delete request failed; will retry on a later poll.")
+                        break
+                    if response.status_code in {200, 204, 404}:
+                        state.remove_ntfy_message(sequence_id)
+                        deleted += 1
+                    else:
+                        LOG.warning(
+                            "ntfy auto-delete returned HTTP %d; will retry on a later poll.",
+                            response.status_code,
+                        )
+                        break
+        except (sqlite3.Error, OSError):
+            LOG.warning("Could not update ntfy auto-delete state.")
+        if deleted:
+            LOG.info("Deleted %d expired ntfy alert(s) older than %dh.", deleted, hours)
+        return deleted
 
     def check_whatsapp_sender(self) -> None:
         try:

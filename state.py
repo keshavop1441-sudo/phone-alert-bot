@@ -379,6 +379,56 @@ class AlertState:
         with self.db:
             self.db.execute("UPDATE ntfy_attempts SET possibly_sent = 0 WHERE id = ?", (attempt,))
 
+    def _ntfy_sent_tables(self) -> None:
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS ntfy_sent_messages (
+                sequence_id TEXT PRIMARY KEY,
+                sender_hash TEXT NOT NULL,
+                sent_at REAL NOT NULL
+            )"""
+        )
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS ntfy_sent_messages_lookup ON ntfy_sent_messages(sender_hash, sent_at)"
+        )
+
+    def record_ntfy_message(self, target: str, sequence_id: str, sent_at: float) -> None:
+        """Track a confirmed ntfy alert so it can be deleted once its full retention window expires."""
+        if not target or not sequence_id:
+            return
+        sender_hash = _hash(target)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self._ntfy_sent_tables()
+            self.db.execute(
+                "INSERT OR REPLACE INTO ntfy_sent_messages (sequence_id, sender_hash, sent_at) VALUES (?, ?, ?)",
+                (sequence_id, sender_hash, float(sent_at)),
+            )
+
+    def expired_ntfy_messages(
+        self, target: str, now: float, max_age_seconds: float, *, limit: int = 20
+    ) -> list[str]:
+        """Return sequence IDs whose full max_age_seconds have elapsed (strictly sent_at <= now - max_age_seconds)."""
+        if not target or max_age_seconds <= 0 or limit <= 0:
+            return []
+        sender_hash = _hash(target)
+        cutoff = float(now) - float(max_age_seconds)
+        with self.db:
+            self._ntfy_sent_tables()
+        rows = self.db.execute(
+            """SELECT sequence_id FROM ntfy_sent_messages
+               WHERE sender_hash = ? AND sent_at <= ?
+               ORDER BY sent_at ASC LIMIT ?""",
+            (sender_hash, cutoff, int(limit)),
+        ).fetchall()
+        return [str(row[0]) for row in rows]
+
+    def remove_ntfy_message(self, sequence_id: str) -> None:
+        if not sequence_id:
+            return
+        with self.db:
+            self._ntfy_sent_tables()
+            self.db.execute("DELETE FROM ntfy_sent_messages WHERE sequence_id = ?", (sequence_id,))
+
     def telegram_baseline(self) -> datetime | None:
         self.db.execute("CREATE TABLE IF NOT EXISTS bot_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         row = self.db.execute("SELECT value FROM bot_settings WHERE key = 'telegram_baseline'").fetchone()

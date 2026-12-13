@@ -1506,3 +1506,136 @@ class ExpandedPlainEnglishAndQuietHoursTests(unittest.TestCase):
             quiet_notifier.send("ntfy", high_alert)
             self.assertEqual(post.call_args.kwargs["headers"]["X-Priority"], "4")
 
+    @patch("notifier.requests.delete")
+    @patch("notifier.requests.post")
+    def test_ntfy_auto_delete_only_removes_alerts_strictly_after_24_hours(self, post, delete):
+        post.return_value = Mock(status_code=200, json=lambda: {"event": "message", "id": "msg-1"})
+        delete.return_value = Mock(status_code=200)
+        settings = replace(
+            self.settings,
+            notification_channels=("ntfy",),
+            ntfy_url="https://ntfy.example/private-topic/",
+            ntfy_token="tk_delete_test",
+            ntfy_auto_delete_hours=24,
+            send_spacing_seconds=0,
+        )
+        notifier = Notifier(settings)
+
+        t0 = 1_700_000_000.0
+        with patch("notifier.time", return_value=t0):
+            notifier.send("ntfy", ALERT)
+        seq1 = post.call_args.kwargs["headers"]["X-Sequence-ID"]
+        self.assertRegex(seq1, r"^alert-[0-9a-f]{16}$")
+
+        # Send a second, fresher alert 10 hours later.
+        t1 = t0 + 10 * 3600
+        with patch("notifier.time", return_value=t1):
+            notifier.send("ntfy", ALERT)
+        seq2 = post.call_args.kwargs["headers"]["X-Sequence-ID"]
+        self.assertNotEqual(seq1, seq2)
+
+        # At 23h 59m 59s after alert 1: neither alert has reached 24h -> 0 deletes.
+        before_24h = datetime.fromtimestamp(t0 + 24 * 3600 - 1, tz=timezone.utc)
+        self.assertEqual(notifier.cleanup_expired_ntfy(now=before_24h), 0)
+        delete.assert_not_called()
+
+        # At exactly 24h 00m 00s after alert 1: ONLY alert 1 is deleted; alert 2 (14h old) stays.
+        at_24h = datetime.fromtimestamp(t0 + 24 * 3600, tz=timezone.utc)
+        self.assertEqual(notifier.cleanup_expired_ntfy(now=at_24h), 1)
+        delete.assert_called_once_with(
+            f"https://ntfy.example/private-topic/{seq1}",
+            headers={"Authorization": "Bearer tk_delete_test"},
+            timeout=settings.http_timeout,
+            allow_redirects=False,
+        )
+
+        # Repeating cleanup 5 minutes later does not re-delete alert 1 or touch alert 2.
+        delete.reset_mock()
+        self.assertEqual(
+            notifier.cleanup_expired_ntfy(now=datetime.fromtimestamp(t0 + 24 * 3600 + 300, tz=timezone.utc)),
+            0,
+        )
+        delete.assert_not_called()
+
+        # Once alert 2 passes its own 24h mark (t1 + 24h), it is deleted.
+        at_alert2_24h = datetime.fromtimestamp(t1 + 24 * 3600, tz=timezone.utc)
+        self.assertEqual(notifier.cleanup_expired_ntfy(now=at_alert2_24h), 1)
+        delete.assert_called_once_with(
+            f"https://ntfy.example/private-topic/{seq2}",
+            headers={"Authorization": "Bearer tk_delete_test"},
+            timeout=settings.http_timeout,
+            allow_redirects=False,
+        )
+
+    @patch("notifier.requests.delete")
+    @patch("notifier.requests.post")
+    def test_ntfy_auto_delete_retries_on_transient_error_and_drops_404(self, post, delete):
+        post.return_value = Mock(status_code=200, json=lambda: {"event": "message", "id": "msg-2"})
+        settings = replace(
+            self.settings,
+            notification_channels=("ntfy",),
+            ntfy_url="https://ntfy.example/private-topic",
+            ntfy_token="",
+            ntfy_auto_delete_hours=24,
+            send_spacing_seconds=0,
+        )
+        notifier = Notifier(settings)
+        t0 = 1_700_100_000.0
+        with patch("notifier.time", return_value=t0):
+            notifier.send("ntfy", ALERT)
+        seq = post.call_args.kwargs["headers"]["X-Sequence-ID"]
+        after_24h = datetime.fromtimestamp(t0 + 24 * 3600 + 60, tz=timezone.utc)
+
+        # Transient 503 keeps the sequence ID queued for retry.
+        delete.return_value = Mock(status_code=503)
+        self.assertEqual(notifier.cleanup_expired_ntfy(now=after_24h), 0)
+
+        # Network error also keeps it queued.
+        delete.side_effect = requests.exceptions.ReadTimeout("timeout")
+        self.assertEqual(notifier.cleanup_expired_ntfy(now=after_24h), 0)
+
+        # 404 treats it as already gone and removes it from SQLite.
+        delete.side_effect = None
+        delete.return_value = Mock(status_code=404)
+        self.assertEqual(notifier.cleanup_expired_ntfy(now=after_24h), 1)
+        delete.assert_called_with(
+            f"https://ntfy.example/private-topic/{seq}",
+            headers={},
+            timeout=settings.http_timeout,
+            allow_redirects=False,
+        )
+        delete.reset_mock()
+        self.assertEqual(notifier.cleanup_expired_ntfy(now=after_24h), 0)
+        delete.assert_not_called()
+
+    @patch("config.load_dotenv")
+    @patch("notifier.requests.delete")
+    @patch("notifier.requests.post")
+    def test_ntfy_auto_delete_hours_setting_and_disable(self, post, delete, _dotenv):
+        env = {
+            "NOTIFICATION_CHANNELS": "ntfy",
+            "NTFY_URL": "https://ntfy.sh/private-topic-abc",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            default_cfg = Settings.from_env(mode="once")
+        self.assertEqual(default_cfg.ntfy_auto_delete_hours, 24)
+
+        with patch.dict(os.environ, env | {"NTFY_AUTO_DELETE_HOURS": "0"}, clear=True):
+            disabled_cfg = Settings.from_env(mode="once")
+        self.assertEqual(disabled_cfg.ntfy_auto_delete_hours, 0)
+
+        with patch.dict(os.environ, env | {"NTFY_AUTO_DELETE_HOURS": "-1"}, clear=True):
+            with self.assertRaisesRegex(ConfigurationError, "NTFY_AUTO_DELETE_HOURS"):
+                Settings.from_env(mode="once")
+
+        post.return_value = Mock(status_code=200, json=lambda: {"event": "message", "id": "msg-3"})
+        disabled = Notifier(replace(self.settings, notification_channels=("ntfy",), ntfy_auto_delete_hours=0))
+        t0 = 1_700_200_000.0
+        with patch("notifier.time", return_value=t0):
+            disabled.send("ntfy", ALERT)
+        self.assertEqual(
+            disabled.cleanup_expired_ntfy(now=datetime.fromtimestamp(t0 + 48 * 3600, tz=timezone.utc)),
+            0,
+        )
+        delete.assert_not_called()
+

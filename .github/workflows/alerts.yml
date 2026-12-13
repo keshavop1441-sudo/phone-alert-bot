@@ -119,6 +119,7 @@ jobs:
           NTFY_URL: ${{ secrets.NTFY_URL }}
           NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
           NTFY_MIN_URGENCY: ${{ vars.NTFY_MIN_URGENCY }}
+          NTFY_AUTO_DELETE_HOURS: ${{ vars.NTFY_AUTO_DELETE_HOURS }}
           QUIET_HOURS_UTC: ${{ vars.QUIET_HOURS_UTC }}
           WATCHLIST_ENTITIES: ${{ vars.WATCHLIST_ENTITIES }}
           # WhatsApp credentials are optional and unused when ntfy or Telegram is selected.
@@ -239,6 +240,7 @@ jobs:
           NTFY_URL: ${{ secrets.NTFY_URL }}
           NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
           NTFY_MIN_URGENCY: ${{ vars.NTFY_MIN_URGENCY || 'high' }}
+          NTFY_AUTO_DELETE_HOURS: ${{ vars.NTFY_AUTO_DELETE_HOURS }}
           QUIET_HOURS_UTC: ${{ vars.QUIET_HOURS_UTC }}
           WATCHLIST_ENTITIES: ${{ vars.WATCHLIST_ENTITIES }}
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}

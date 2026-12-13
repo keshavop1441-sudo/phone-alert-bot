@@ -2604,3 +2604,20 @@ class BotTests(unittest.TestCase):
 
         bare = _candidate_alerts([post], self.settings, NOW)
         self.assertEqual(bare, [])
+
+    def test_run_once_cleans_up_expired_ntfy_alerts_only_when_live(self):
+        settings = replace(
+            self.settings,
+            notification_channels=("ntfy",),
+            ntfy_url="https://ntfy.example/private-topic",
+        )
+        notifier = Mock()
+        notifier.channels.return_value = ("ntfy",)
+        with patch("bot.get_sources", return_value=[("empty", lambda _now: [])]), patch(
+            "bot.Notifier", return_value=notifier
+        ):
+            self.assertEqual(run_once(settings, dry_run=True, now=NOW), 0)
+            notifier.cleanup_expired_ntfy.assert_not_called()
+
+            self.assertEqual(run_once(settings, dry_run=False, now=NOW), 0)
+            notifier.cleanup_expired_ntfy.assert_called_once_with(now=NOW)

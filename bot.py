@@ -2019,9 +2019,12 @@ def run_once(
                 return 1
             alerts = [alert for alert in alerts if alert.published_at and alert.published_at > baseline]
     alerts = _fuse_sibling_summaries(sorted(alerts, key=_alert_priority_key))
+    notifier = Notifier(settings)
     delivered, errors = deliver(
-        alerts, settings, Notifier(settings), check_time, dry_run, counts=counts, with_llm=with_llm,
+        alerts, settings, notifier, check_time, dry_run, counts=counts, with_llm=with_llm,
     )
+    if not dry_run and "ntfy" in settings.notification_channels and settings.ntfy_url:
+        notifier.cleanup_expired_ntfy(now=check_time)
     _write_poll_summary(successes, total, len(alerts), delivered, errors, counts, dry_run=dry_run)
     date_only = sum(event.starts_at is None for event in events)
     LOG.info(
