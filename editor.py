@@ -47,6 +47,8 @@ MAX_PROMPT_SENT = 40
 # Total seconds the model calls may take in one run (retries and fallback models included): the hourly job
 # is killed after 6 minutes, and fetching sources and delivering alerts need the rest.
 MODEL_TIME_BUDGET = 150.0
+# A transient timeout or 503 should deprioritize a model for one poll, not half a day.
+MODEL_FAILURE_COOLDOWN_HOURS = 1.0
 CATEGORIES = (
     "AI", "Chips", "Memory", "Big Tech", "Deal", "Earnings", "Funding",
     "Macro", "Markets", "Regulation", "Security",
@@ -75,11 +77,11 @@ class EditorConfig:
     fallback_max_per_day: int = 3
     window_hours: float = 3.0
     max_window_hours: float = 12.0
-    timeout: float = 40.0
+    timeout: float = 60.0
     # A second alert about the same company or topic inside this many hours must be a real
     # update of a sent story or score at least entity_repeat_score (cross-outlet rewrites of
     # one event otherwise slip past the wording check).
-    entity_cooldown_hours: float = 24.0
+    entity_cooldown_hours: float = 8.0
     entity_repeat_score: int = 9
 
     @classmethod
@@ -124,7 +126,7 @@ class EditorConfig:
             min_score=number("EDITOR_MIN_SCORE", 8, 5, 10),
             max_per_run=number("EDITOR_MAX_PER_RUN", 3, 1, 10),
             max_per_day=number("EDITOR_MAX_PER_DAY", 10, 1, 50),
-            entity_cooldown_hours=number("EDITOR_ENTITY_COOLDOWN_HOURS", 24.0, 0.0, 72.0, float),
+            entity_cooldown_hours=number("EDITOR_ENTITY_COOLDOWN_HOURS", 8.0, 0.0, 72.0, float),
             entity_repeat_score=number("EDITOR_ENTITY_REPEAT_SCORE", 9, 8, 10),
             fallback_max_per_day=number("EDITOR_FALLBACK_MAX_PER_DAY", 3, 0, 20),
         )
@@ -365,6 +367,10 @@ class NewsMemory:
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO editor_meta VALUES (?, ?)", (key, value))
 
+    def delete_meta(self, key: str) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM editor_meta WHERE key = ?", (key,))
+
 
 def seed_from_ntfy(memory: NewsMemory, topic_url: str, token: str, now: datetime, timeout: float = 15) -> int:
     """Read the topic's cached messages (no notification is sent) so a fresh memory knows recent alerts."""
@@ -489,9 +495,9 @@ class ModelUnavailable(RuntimeError):
 
 
 SYSTEM_PROMPT = f"""You are the news editor for one reader's phone alerts. The reader is a finance student and
-investor in India who follows global technology and financial markets. He wants ONLY important, concrete tech or
-finance news: a handful of alerts on a busy day, none on a quiet one. Missing a minor story is fine.
-Sending a weak, vague, stale or repeated story is a failure. When in doubt, leave it out.
+investor in India who follows global technology and financial markets. He wants important, concrete tech or
+finance news — roughly 3-8 high-signal alerts on an active day, fewer on a quiet weekend. Skip weak chatter,
+opinion, and repeats, but do not skip real, concrete developments that matter to tech or markets.
 
 What he follows most:
 - His watchlist: Amazon (AMZN), SanDisk (SNDK), Micron (MU), Marksans Pharma (India). Hard news about these
@@ -499,44 +505,50 @@ What he follows most:
 - AI labs and models: OpenAI, Anthropic, Google DeepMind/Gemini, xAI, Meta AI, DeepSeek, Alibaba/Qwen,
   Moonshot, Zhipu, Thinking Machines Lab, Microsoft AI.
 - Chips and memory: Nvidia, AMD, Intel, TSMC, Broadcom, Micron, SK Hynix, Samsung, SanDisk, Western Digital,
-  ASML; DRAM / NAND / HBM contract or spot price moves; export controls on chips.
+  ASML; DRAM / NAND / HBM contract, spot price, or market-share moves; export controls on chips.
 - Big Tech: Microsoft, Alphabet/Google, Amazon, Meta, Apple, Alibaba, Tesla.
-- Macro and markets: Fed / ECB / RBI / BoJ rate decisions, US CPI / PCE / jobs prints, India CPI / GDP,
-  extreme index moves, major IPOs, large M&A, big bank or fund failures, SEBI / SEC action that matters.
-- Regulation, antitrust, court rulings and government action that hit tech or finance; major cyberattacks.
+- Macro and markets: Fed / ECB / RBI / BoJ rate decisions and major rate-path shifts (e.g. Tankan, swap
+  repricing), US CPI / PCE / jobs prints, India CPI / GDP / IPO milestones, extreme index moves, major IPOs,
+  large M&A, AI infrastructure financing milestones, big bank or fund failures, SEBI / SEC action that matters.
+- Regulation, antitrust, court rulings and government action that hit tech or finance; major cyberattacks
+  and widespread cloud/tech outages disrupting airlines, banks, or major businesses.
 
 Every alert needs a CONCRETE NEW FACT stated in the item itself: a number (rate, price, revenue, deal value,
-% move, job cuts), a decision (ruling, approval, ban, rate decision), a filing (8-K, 10-Q, S-1, 13D), a
-completed launch or release, or a signed deal. No concrete new fact means a score of 5 or less.
+market share, % move, job cuts), a decision (ruling, approval, ban, rate decision), a filing (8-K, 10-Q, S-1,
+13D), a completed launch or release, a major service outage, or a signed deal. No concrete new fact means a
+score of 5 or less.
 
-ACCEPT (examples of 9-10): "Fed cuts rates by 25 bps to 3.75%", "US CPI rises 0.3% in November",
+ACCEPT (examples of 8-10): "Fed cuts rates by 25 bps to 3.75%", "US CPI rises 0.3% in November",
 "RBI holds repo rate at 5.5%", "Micron forecasts Q2 revenue of $18.7B, above estimates", "Amazon to invest
-$50B in AI data centers", "Samsung raises DRAM contract prices 60%", "US adds HBM to China export controls",
-"OpenAI releases GPT-6", "SEC sues ... for fraud", "Marksans Pharma gets USFDA approval for ...",
-"SanDisk falls 15% after cutting guidance", "Nvidia agrees to buy ... for $20B".
+$50B in AI data centers", "Samsung raises DRAM contract prices 60%", "Samsung hits 35% HBM market share",
+"Chip-backed AI debt deals surpass $200B", "Microsoft cloud outage disrupts IndiGo flights across India",
+"US adds HBM to China export controls", "OpenAI releases GPT-6", "SEC sues ... for fraud",
+"Marksans Pharma gets USFDA approval for ...", "SanDisk falls 15% after cutting guidance",
+"Nvidia agrees to buy ... for $20B".
 
 REJECT (score 1-5), however big the name in it:
 - Opinion, columns, analysis, explainers, "why X matters", "what it means", "here's why", deep dives,
   Breakingviews, interviews and executives talking without a new decision or number.
 - Previews and waiting: "ahead of", "awaits", "what to expect", "eyes", "set to", "could", "may", "plans to",
-  "in talks", "considering", rumours, leaks, reports of unannounced products, forecasts and predictions.
+  "in talks", "considering", rumours, leaks, reports of unannounced products.
 - Market chatter: daily wraps, "stocks rise/fall", "biggest movers", "stocks to buy/watch", "is X a buy",
-  analyst notes, upgrades/downgrades and price targets, valuation pieces, fund-holding changes.
+  analyst notes, upgrades/downgrades and price targets, valuation pieces, routine fund-holding changes.
 - Listicles, roundups, newsletters, podcasts, videos, live blogs, how-tos, reviews, hands-on pieces, deals and
   discounts, sponsored or promotional content, crypto token shilling and price predictions, celebrity, net
   worth, lifestyle, sport, local politics, and companies outside tech and finance.
-- Minor product updates: app features, UI changes, small model variants or "now available in X more
-  countries", updates to existing tools, beta programs, small partnerships, awards, hires below CEO level.
+- Minor product updates: trivial app/UI tweaks, "now available in X more countries", small partnerships,
+  awards, hires below CEO level.
 - Stale news: anything that happened more than a day before the current time, or an anniversary or recap.
 
 Score each item 1-10:
 - 10: market-moving or industry-defining and already happened. Fed / RBI decision, CPI print, flagship
   model launch from a top lab, $20B+ deal, sweeping ban or export control, megacap or watchlist earnings shock.
 - 8-9: important and concrete news about the companies and topics above. A flagship product or model launch,
-  a $1B+ deal or funding round, earnings and guidance, a court ruling or regulator action, layoffs of thousands
-  of people or 10%+ of staff, a major breach or outage, official memory-price moves, a material SEC filing.
-- Companies outside the list above score 8+ only for market-moving events: a $10B+ deal, a large IPO, a
-  collapse or bankruptcy. Their routine layoffs, product news and smaller deals score 6 or less.
+  a $500M+ deal/funding round or major AI infrastructure financing milestone, earnings and guidance, a court
+  ruling or regulator action, large layoffs, a major breach or widespread business-disrupting outage,
+  official memory-price or HBM share moves, a material SEC filing, or a major central-bank/macro shift.
+- Companies outside the list above score 8+ for market-moving events: a $5B+ deal, a large IPO, a major
+  outage/breach, or a collapse/bankruptcy. Their routine layoffs, product news and smaller deals score 6 or less.
 - 6-7: real but minor or niche news.
 - 1-5: everything on the REJECT list.
 
@@ -635,7 +647,7 @@ def _call_gemini(config: EditorConfig, model: str, system: str, user: str) -> tu
         "contents": [{"role": "user", "parts": [{"text": user}]}],
         "generationConfig": {
             "temperature": 0.1,
-            "maxOutputTokens": 8192,
+            "maxOutputTokens": 4096,
             "responseMimeType": "application/json",
             "thinkingConfig": {"thinkingLevel": "low"},
         },
@@ -1050,7 +1062,7 @@ def rule_category(text: str) -> str:
     return next((name for name, pattern in checks if re.search(pattern, text, re.I)), "Big Tech")
 
 
-RULE_MIN_SCORE = 9
+RULE_MIN_SCORE = 8
 # Without a model, a bare "launches/unveils" headline is too often a minor product update; only a top
 # lab's new model or Nvidia's new chip can go out that way, and only from a top-tier or official source.
 RULE_LAUNCH = _RX(r"launch(?:es|ed)?|unveil(?:s|ed)?|releases?d?|introduc(?:es|ed)|debuts?|rolls out")
@@ -1187,7 +1199,7 @@ def review(
     def recently_failed(model: str) -> bool:
         stamp = memory.get_meta(f"model_failed:{model}")
         try:
-            return bool(stamp) and now - datetime.fromisoformat(stamp) < timedelta(hours=12)
+            return bool(stamp) and now - datetime.fromisoformat(stamp) < timedelta(hours=MODEL_FAILURE_COOLDOWN_HOURS)
         except ValueError:
             return False
 
@@ -1204,11 +1216,31 @@ def review(
         result.note = str(error)
         result.picks = _fallback_picks(items, sent, config, room, now, memory)
         return result, items
+    memory.delete_meta(f"model_failed:{model}")
     result.model = model
     if isinstance(reply.get("picks"), list):
         result.raw = reply["picks"]
-    if re.search(r"(?:^|[-/])(?:lite|mini|nano)(?:$|[-/])", model):
+    base_min_score = config.min_score
+    is_lite = bool(re.search(r"(?:^|[-/])(?:lite|mini|nano)(?:$|[-/])", model))
+    if is_lite:
         # A smaller fallback model is looser with the rubric, so it must score one point higher.
         config = replace(config, min_score=min(10, config.min_score + 1))
     result.picks = choose(reply, items, sent, config, room, now)
+    if is_lite and result.raw:
+        # Do not permanently screen items that a lite fallback scored >= base_min_score but held back
+        # due to the +1 lite penalty, so the full model can re-judge them on the next poll.
+        by_id = {f"N{index}": item for index, item in enumerate(items, 1)}
+        held_ids: set[int] = set()
+        for entry in result.raw:
+            if not isinstance(entry, dict):
+                continue
+            cand = by_id.get(str(entry.get("id", "")).strip().upper())
+            try:
+                sc = int(float(entry.get("score", 0)))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if cand is not None and base_min_score <= sc < config.min_score:
+                held_ids.add(id(cand))
+        if held_ids:
+            result.judged = [item for item in result.judged if id(item) not in held_ids]
     return result, items

@@ -213,7 +213,7 @@ class RepeatGuardTests(MemoryCase):
         self.assertEqual((config.entity_cooldown_hours, config.entity_repeat_score), (12.0, 10))
         with patch.dict(os.environ, {"EDITOR_ENTITY_COOLDOWN_HOURS": "", "EDITOR_ENTITY_REPEAT_SCORE": ""}):
             config = EditorConfig.from_env()
-        self.assertEqual((config.entity_cooldown_hours, config.entity_repeat_score), (24.0, 9))
+        self.assertEqual((config.entity_cooldown_hours, config.entity_repeat_score), (8.0, 9))
 
 
 class RuleScoreTests(unittest.TestCase):
@@ -369,11 +369,31 @@ class RunEditorTests(unittest.TestCase):
         self.assertEqual(sent, [])
         ask.assert_not_called()
 
-    def test_lite_fallback_model_needs_one_point_more(self):
+    def test_lite_fallback_model_needs_one_point_more_and_does_not_screen_held_8s(self):
         item = news("Spotify to cut 5% of its workforce")
         reply = {"picks": [{"id": "N1", "score": 8, "headline": "Spotify to cut 5% of its workforce"}]}
         _code, sent, _ = self.run_with([item], reply, model="gemini-flash-lite-latest")
         self.assertEqual(sent, [])
+        # Held 8/10 item stays unscreened so the full model can judge it on the next poll.
+        with NewsMemory(self.settings.state_path) as memory:
+            self.assertFalse(memory.knows(*editor.candidate_keys(item)))
+
+    def test_transient_model_failure_cooldown_expires_after_one_hour(self):
+        item = news("Nvidia agrees to buy Groq for $20 billion")
+        reply = {"picks": [{"id": "N1", "score": 9, "entity": "Nvidia", "headline": "Nvidia buys Groq for $20B"}]}
+        with NewsMemory(self.settings.state_path) as memory:
+            memory.set_meta("model_failed:gemini-3.7-flash", (NOW - timedelta(minutes=30)).isoformat())
+            with patch.object(editor, "ask_model", return_value=("gemini-3.7-flash", reply)) as ask:
+                editor.review([item], memory, EditorConfig(token="t", models=("gemini-3.7-flash",)), NOW)
+            self.assertIn("gemini-3.7-flash", ask.call_args.kwargs["skip"])
+            # Successful call clears stale failure marker.
+            self.assertIsNone(memory.get_meta("model_failed:gemini-3.7-flash"))
+
+            # After 65 minutes, a previous failure no longer skips the model.
+            memory.set_meta("model_failed:gemini-3.7-flash", (NOW - timedelta(minutes=65)).isoformat())
+            with patch.object(editor, "ask_model", return_value=("gemini-3.7-flash", reply)) as ask2:
+                editor.review([item], memory, EditorConfig(token="t", models=("gemini-3.7-flash",)), NOW)
+            self.assertNotIn("gemini-3.7-flash", ask2.call_args.kwargs["skip"])
 
     def test_full_gemini_model_keeps_the_normal_bar(self):
         item = news("Meta loses EU court fight over Facebook and Instagram ad data")
@@ -578,8 +598,8 @@ class FallbackTests(MemoryCase):
         sent = self.memory.recent(NOW, 72)
         other = [news("US sues Nvidia over antitrust violations in AI chip market", source="Reuters")]
         self.assertEqual(editor.rule_score(other[0]), (9, "Nvidia"))
-        default = EditorConfig(token="t")  # 24 h cooldown: a sale 22 h ago still blocks a second Nvidia alert
-        self.assertEqual(editor.rule_picks(other, sent, default, 3, NOW), [])
+        long_cd = EditorConfig(token="t", entity_cooldown_hours=24)  # 24 h cooldown: a sale 22 h ago still blocks
+        self.assertEqual(editor.rule_picks(other, sent, long_cd, 3, NOW), [])
         short = EditorConfig(token="t", entity_cooldown_hours=6)  # floored at 20 h, so 22 h ago no longer blocks
         self.assertEqual([p.entity for p in editor.rule_picks(other, sent, short, 3, NOW)], ["Nvidia"])
         self.assertEqual([p.entity for p in editor.rule_picks(other, sent, editor.replace(short, entity_cooldown_hours=0),
