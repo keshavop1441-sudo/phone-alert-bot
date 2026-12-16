@@ -1,52 +1,63 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="dark" data-density="comfortable">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>News Wire</title>
-  <link id="favicon" rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2311161f'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%2334d399'/%3E%3C/svg%3E" />
+  <link id="favicon" rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0f17'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%2310b981'/%3E%3C/svg%3E" />
   <style>
     :root {
-      --bg: #0c0f14;
-      --surface: #131822;
-      --surface-hover: #181f2c;
-      --surface-subtle: #0f131b;
-      --border: #232b3a;
-      --border-strong: #323e54;
-      --text: #eef2f8;
-      --text-secondary: #a4b0c4;
-      --text-muted: #707e96;
+      color-scheme: dark;
+      --bg: #080b11;
+      --bg-glow: radial-gradient(900px 420px at 18% -10%, rgba(56, 189, 248, 0.09), transparent 62%),
+                 radial-gradient(700px 360px at 88% -12%, rgba(167, 139, 250, 0.07), transparent 60%);
+      --surface: #0f141e;
+      --surface-2: #141b28;
+      --surface-hover: #172030;
+      --surface-subtle: #0c1018;
+      --border: rgba(148, 163, 184, 0.13);
+      --border-strong: rgba(148, 163, 184, 0.26);
+      --text: #f1f5f9;
+      --text-secondary: #9aa7bd;
+      --text-muted: #64748b;
       --accent: #38bdf8;
-      --accent-soft: rgba(56, 189, 248, 0.14);
+      --accent-soft: rgba(56, 189, 248, 0.13);
       --critical: #fb7185;
-      --critical-soft: rgba(251, 113, 133, 0.16);
-      --live: #34d399;
-      --warn: #fbbf24;
-      --danger: #f87171;
-      --shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
-      --radius: 12px;
-      --font-sans: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
-      --font-mono: ui-monospace, "Cascadia Code", "Consolas", monospace;
+      --critical-soft: rgba(251, 113, 133, 0.15);
+      --live: #10b981;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 8px 24px rgba(0, 0, 0, 0.24);
+      --shadow-float: 0 14px 36px rgba(0, 0, 0, 0.45);
+      --radius: 14px;
+      --font-sans: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+      --font-display: "Segoe UI Variable Display", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+      --font-mono: "Cascadia Code", ui-monospace, "Consolas", monospace;
     }
 
     :root[data-theme="light"] {
-      --bg: #f5f7fb;
+      color-scheme: light;
+      --bg: #f4f6fa;
+      --bg-glow: radial-gradient(900px 380px at 15% -10%, rgba(2, 132, 199, 0.08), transparent 62%),
+                 radial-gradient(700px 320px at 88% -10%, rgba(124, 58, 237, 0.06), transparent 60%);
       --surface: #ffffff;
-      --surface-hover: #f9fbff;
-      --surface-subtle: #edf1f7;
-      --border: #dce3ee;
-      --border-strong: #c0ccdf;
-      --text: #111827;
-      --text-secondary: #475569;
-      --text-muted: #64748b;
+      --surface-2: #f8fafc;
+      --surface-hover: #fbfdff;
+      --surface-subtle: #eaf0f6;
+      --border: rgba(15, 23, 42, 0.11);
+      --border-strong: rgba(15, 23, 42, 0.22);
+      --text: #0f172a;
+      --text-secondary: #334155;
+      --text-muted: #475569;
       --accent: #0284c7;
-      --accent-soft: rgba(2, 132, 199, 0.11);
+      --accent-soft: rgba(2, 132, 199, 0.1);
       --critical: #e11d48;
-      --critical-soft: rgba(225, 29, 72, 0.11);
+      --critical-soft: rgba(225, 29, 72, 0.1);
       --live: #059669;
       --warn: #d97706;
       --danger: #dc2626;
-      --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+      --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 20px rgba(15, 23, 42, 0.05);
+      --shadow-float: 0 14px 34px rgba(15, 23, 42, 0.14);
     }
 
     * { box-sizing: border-box; }
@@ -54,7 +65,10 @@
     html, body {
       margin: 0;
       padding: 0;
-      background: var(--bg);
+      min-height: 100%;
+      background-color: var(--bg);
+      background-image: var(--bg-glow);
+      background-attachment: fixed;
       color: var(--text);
       font-family: var(--font-sans);
       font-size: 15px;
@@ -63,30 +77,28 @@
     }
 
     a { color: inherit; }
-
-    button, input {
-      font: inherit;
-      color: inherit;
-    }
+    button, input { font: inherit; color: inherit; }
 
     button:focus-visible, input:focus-visible, a:focus-visible, article:focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: 2px;
     }
 
+    /* Sticky Top Navigation */
     .topbar {
       position: sticky;
       top: 0;
-      z-index: 20;
-      background: color-mix(in srgb, var(--bg) 88%, transparent);
-      backdrop-filter: blur(12px);
+      z-index: 30;
+      background: color-mix(in srgb, var(--bg) 82%, transparent);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
       border-bottom: 1px solid var(--border);
     }
 
     .topbar-inner {
-      max-width: 960px;
+      max-width: 1040px;
       margin: 0 auto;
-      padding: 14px 20px;
+      padding: 13px 24px;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
@@ -101,11 +113,24 @@
       min-width: 0;
     }
 
+    .brand-mark {
+      width: 32px;
+      height: 32px;
+      border-radius: 9px;
+      display: grid;
+      place-items: center;
+      background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 26%, var(--surface-2)), var(--surface-2));
+      border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border));
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+
     .brand-title {
       margin: 0;
-      font-size: 18px;
+      font-family: var(--font-display);
+      font-size: 17px;
       font-weight: 700;
-      letter-spacing: -0.02em;
+      letter-spacing: -0.025em;
       display: flex;
       align-items: center;
       gap: 9px;
@@ -119,20 +144,23 @@
       height: 22px;
       padding: 0 8px;
       border-radius: 999px;
-      background: var(--accent-soft);
-      color: var(--accent);
+      background: var(--accent);
+      color: #04131c;
       font-family: var(--font-mono);
-      font-size: 12px;
-      font-weight: 700;
+      font-size: 11.5px;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
     }
 
+    :root[data-theme="light"] .unread-badge { color: #ffffff; }
     .unread-badge[hidden] { display: none; }
 
     .status-pill {
       display: inline-flex;
       align-items: center;
       gap: 7px;
-      font-size: 12.5px;
+      font-size: 12px;
+      font-weight: 600;
       color: var(--text-secondary);
       padding: 4px 10px;
       border-radius: 999px;
@@ -142,8 +170,8 @@
     }
 
     .status-dot {
-      width: 8px;
-      height: 8px;
+      width: 7px;
+      height: 7px;
       border-radius: 50%;
       background: var(--text-muted);
       flex-shrink: 0;
@@ -151,17 +179,24 @@
 
     .status-pill[data-state="live"] .status-dot {
       background: var(--live);
-      box-shadow: 0 0 0 3px color-mix(in srgb, var(--live) 22%, transparent);
+      box-shadow: 0 0 0 0 color-mix(in srgb, var(--live) 55%, transparent);
+      animation: livePulse 2.4s ease-out infinite;
     }
     .status-pill[data-state="reconnecting"] .status-dot,
     .status-pill[data-state="synced"] .status-dot { background: var(--warn); }
     .status-pill[data-state="error"] .status-dot,
     .status-pill[data-state="unconfigured"] .status-dot { background: var(--danger); }
 
+    @keyframes livePulse {
+      0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--live) 50%, transparent); }
+      70% { box-shadow: 0 0 0 6px transparent; }
+      100% { box-shadow: 0 0 0 0 transparent; }
+    }
+
     .actions {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 7px;
       flex-wrap: wrap;
     }
 
@@ -170,18 +205,20 @@
       align-items: center;
       justify-content: center;
       gap: 6px;
-      min-height: 36px;
-      padding: 0 12px;
+      min-height: 34px;
+      padding: 0 11px;
       border-radius: 9px;
       border: 1px solid var(--border);
       background: var(--surface);
       color: var(--text);
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 600;
       cursor: pointer;
-      transition: background 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.08s ease;
       white-space: nowrap;
     }
+
+    .btn svg { width: 14px; height: 14px; flex-shrink: 0; }
 
     .btn:hover:not(:disabled) {
       background: var(--surface-hover);
@@ -189,7 +226,7 @@
     }
 
     .btn:active:not(:disabled) { transform: translateY(1px); }
-    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn:disabled { opacity: 0.42; cursor: not-allowed; }
 
     .btn-primary {
       background: var(--accent-soft);
@@ -199,31 +236,83 @@
 
     .btn-primary:hover:not(:disabled) {
       background: color-mix(in srgb, var(--accent) 22%, transparent);
+      border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
+    }
+
+    .btn-done {
+      background: transparent;
+      border-color: var(--border);
+      color: var(--text-secondary);
+    }
+
+    .btn-done:hover:not(:disabled) {
+      background: color-mix(in srgb, var(--live) 14%, var(--surface));
+      border-color: color-mix(in srgb, var(--live) 45%, var(--border));
+      color: var(--live);
     }
 
     .btn-toggle[aria-pressed="true"] {
       background: var(--accent-soft);
-      border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+      border-color: color-mix(in srgb, var(--accent) 46%, var(--border));
       color: var(--accent);
     }
 
-    .btn-subtle {
-      background: transparent;
-      border-color: transparent;
+    .btn-icon {
+      padding: 0 9px;
       color: var(--text-secondary);
     }
 
-    .btn-subtle:hover:not(:disabled) {
-      background: var(--surface);
-      border-color: var(--border);
-      color: var(--text);
+    main {
+      max-width: 1040px;
+      margin: 0 auto;
+      padding: 20px 24px 72px;
     }
 
-    main {
-      max-width: 960px;
-      margin: 0 auto;
-      padding: 18px 20px 64px;
+    /* Compact Summary Strip */
+    .summary-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 18px;
     }
+
+    .stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .stat-card.stat-critical {
+      border-color: color-mix(in srgb, var(--critical) 32%, var(--border));
+      background: linear-gradient(135deg, color-mix(in srgb, var(--critical) 8%, var(--surface)), var(--surface));
+    }
+
+    .stat-label {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+    }
+
+    .stat-value {
+      font-family: var(--font-display);
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+      line-height: 1.2;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .stat-card.stat-critical .stat-value { color: var(--critical); }
 
     .banner {
       margin-bottom: 16px;
@@ -240,11 +329,12 @@
     }
     .banner[hidden] { display: none; }
 
+    /* Controls */
     .controls {
       display: flex;
       flex-direction: column;
-      gap: 12px;
-      margin-bottom: 18px;
+      gap: 11px;
+      margin-bottom: 20px;
     }
 
     .controls-row {
@@ -253,6 +343,13 @@
       align-items: center;
       justify-content: space-between;
       gap: 10px;
+    }
+
+    .controls-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
     }
 
     .segmented {
@@ -265,7 +362,7 @@
     }
 
     .seg-btn {
-      min-height: 32px;
+      min-height: 31px;
       padding: 0 12px;
       border: 0;
       border-radius: 7px;
@@ -277,37 +374,57 @@
       display: inline-flex;
       align-items: center;
       gap: 6px;
+      transition: background 0.14s ease, color 0.14s ease;
     }
 
     .seg-btn[aria-selected="true"] {
-      background: var(--surface);
+      background: var(--surface-2);
       color: var(--text);
-      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+    }
+
+    :root[data-theme="light"] .seg-btn[aria-selected="true"] {
+      background: var(--surface);
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
     }
 
     .seg-count {
       font-family: var(--font-mono);
-      font-size: 11.5px;
+      font-size: 11px;
       color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
     }
 
     .search-wrap {
       position: relative;
-      flex: 1 1 240px;
-      max-width: 340px;
+      flex: 1 1 250px;
+      max-width: 360px;
+    }
+
+    .search-icon {
+      position: absolute;
+      left: 11px;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 14px;
+      height: 14px;
+      color: var(--text-muted);
+      pointer-events: none;
     }
 
     .search-input {
       width: 100%;
-      min-height: 38px;
-      padding: 0 36px 0 12px;
-      border-radius: 9px;
+      min-height: 37px;
+      padding: 0 36px 0 33px;
+      border-radius: 10px;
       border: 1px solid var(--border);
       background: var(--surface);
       color: var(--text);
       font-size: 13.5px;
+      transition: border-color 0.14s ease, background 0.14s ease;
     }
 
+    .search-input:focus { border-color: var(--accent); }
     .search-input::placeholder { color: var(--text-muted); }
 
     .search-kbd {
@@ -332,7 +449,7 @@
     }
 
     .chip {
-      min-height: 30px;
+      min-height: 29px;
       padding: 0 11px;
       border-radius: 999px;
       border: 1px solid var(--border);
@@ -344,56 +461,117 @@
       display: inline-flex;
       align-items: center;
       gap: 6px;
+      transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
     }
 
     .chip:hover { border-color: var(--border-strong); color: var(--text); }
 
     .chip[aria-pressed="true"] {
       background: var(--accent-soft);
-      border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+      border-color: color-mix(in srgb, var(--accent) 48%, var(--border));
       color: var(--accent);
+    }
+
+    .chip-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+      opacity: 0.85;
     }
 
     .chip-critical[aria-pressed="true"] {
       background: var(--critical-soft);
-      border-color: color-mix(in srgb, var(--critical) 50%, var(--border));
+      border-color: color-mix(in srgb, var(--critical) 52%, var(--border));
       color: var(--critical);
     }
 
+    /* Section time group headers */
     .feed {
       display: flex;
       flex-direction: column;
-      gap: 11px;
+      gap: 12px;
     }
 
+    .time-group-label {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin: 8px 0 2px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+    }
+
+    .time-group-label:first-child { margin-top: 0; }
+
+    .time-group-label::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: var(--border);
+    }
+
+    /* Category semantic tokens */
     .card {
+      --cat-color: #38bdf8;
       position: relative;
       background: var(--surface);
       border: 1px solid var(--border);
-      border-left: 3px solid var(--accent);
       border-radius: var(--radius);
-      padding: 15px 17px;
-      transition: border-color 0.14s ease, background 0.14s ease, opacity 0.18s ease, transform 0.18s ease;
+      padding: 16px 18px 14px 20px;
+      box-shadow: var(--shadow-card);
+      overflow: hidden;
+      transition: border-color 0.15s ease, background 0.15s ease, opacity 0.18s ease, transform 0.18s ease;
+      animation: cardIn 0.22s ease both;
+    }
+
+    .card::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      width: 3px;
+      background: var(--cat-color);
+      opacity: 0.88;
+    }
+
+    .card[data-tone="ai"] { --cat-color: #a78bfa; }
+    .card[data-tone="chips"] { --cat-color: #22d3ee; }
+    .card[data-tone="deal"] { --cat-color: #34d399; }
+    .card[data-tone="macro"] { --cat-color: #fbbf24; }
+    .card[data-tone="security"] { --cat-color: #fb923c; }
+    .card[data-tone="critical"] { --cat-color: var(--critical); }
+
+    :root[data-theme="light"] .card[data-tone="ai"] { --cat-color: #7c3aed; }
+    :root[data-theme="light"] .card[data-tone="chips"] { --cat-color: #0891b2; }
+    :root[data-theme="light"] .card[data-tone="deal"] { --cat-color: #059669; }
+    :root[data-theme="light"] .card[data-tone="macro"] { --cat-color: #d97706; }
+    :root[data-theme="light"] .card[data-tone="security"] { --cat-color: #ea580c; }
+
+    @keyframes cardIn {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
     }
 
     .card:hover {
       background: var(--surface-hover);
       border-color: var(--border-strong);
-      border-left-color: var(--accent);
     }
 
     .card[data-critical="true"] {
-      border-left-color: var(--critical);
-      background: color-mix(in srgb, var(--critical) 4%, var(--surface));
+      border-color: color-mix(in srgb, var(--critical) 36%, var(--border));
+      background: linear-gradient(100deg, color-mix(in srgb, var(--critical) 9%, var(--surface)) 0%, var(--surface) 44%);
     }
 
-    .card[data-critical="true"]:hover {
-      border-left-color: var(--critical);
-    }
+    .card[data-critical="true"]::before { width: 4px; opacity: 1; }
 
     .card.is-leaving {
       opacity: 0;
-      transform: translateX(18px);
+      transform: translateX(22px);
     }
 
     .card-meta {
@@ -402,7 +580,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      margin-bottom: 8px;
+      margin-bottom: 9px;
     }
 
     .card-meta-left {
@@ -413,8 +591,24 @@
       min-width: 0;
     }
 
+    .entity-avatar {
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+      display: grid;
+      place-items: center;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      background: color-mix(in srgb, var(--cat-color) 16%, var(--surface-2));
+      color: var(--cat-color);
+      border: 1px solid color-mix(in srgb, var(--cat-color) 32%, transparent);
+      flex-shrink: 0;
+    }
+
     .entity {
-      font-size: 14.5px;
+      font-size: 13.5px;
       font-weight: 700;
       letter-spacing: -0.01em;
       color: var(--text);
@@ -423,36 +617,65 @@
     .pill {
       display: inline-flex;
       align-items: center;
-      padding: 2px 8px;
+      padding: 2px 7px;
       border-radius: 6px;
       font-family: var(--font-mono);
-      font-size: 11px;
+      font-size: 10.5px;
       font-weight: 700;
-      letter-spacing: 0.03em;
+      letter-spacing: 0.04em;
       text-transform: uppercase;
-      background: var(--surface-subtle);
-      border: 1px solid var(--border);
-      color: var(--text-secondary);
+      background: color-mix(in srgb, var(--cat-color) 13%, var(--surface-subtle));
+      border: 1px solid color-mix(in srgb, var(--cat-color) 28%, transparent);
+      color: var(--cat-color);
     }
 
     .pill-critical {
       background: var(--critical-soft);
-      border-color: color-mix(in srgb, var(--critical) 40%, transparent);
+      border-color: color-mix(in srgb, var(--critical) 46%, transparent);
       color: var(--critical);
+    }
+
+    .pill-fresh {
+      background: color-mix(in srgb, var(--live) 16%, transparent);
+      border-color: color-mix(in srgb, var(--live) 40%, transparent);
+      color: var(--live);
     }
 
     .timestamp {
       font-family: var(--font-mono);
-      font-size: 12px;
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
       color: var(--text-muted);
       white-space: nowrap;
     }
 
-    .card-body {
-      margin: 0 0 12px;
+    .card-headline {
+      margin: 0;
+      font-family: var(--font-display);
+      font-size: 16.5px;
+      font-weight: 650;
+      line-height: 1.4;
+      letter-spacing: -0.015em;
       color: var(--text);
-      font-size: 15px;
-      line-height: 1.55;
+      word-break: break-word;
+    }
+
+    .card-headline a {
+      text-decoration: none;
+      transition: color 0.14s ease;
+    }
+
+    .card-headline a:hover {
+      color: var(--accent);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+
+    .card-subcopy {
+      margin: 6px 0 0;
+      font-size: 13.8px;
+      line-height: 1.52;
+      color: var(--text-secondary);
       white-space: pre-line;
       word-break: break-word;
     }
@@ -463,51 +686,98 @@
       align-items: center;
       justify-content: space-between;
       gap: 10px;
+      margin-top: 13px;
+      padding-top: 10px;
+      border-top: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+    }
+
+    .card-foot-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--text-muted);
+      min-width: 0;
+    }
+
+    .source-domain {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      max-width: 240px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     .expiry-note {
-      font-size: 12px;
-      color: var(--text-muted);
       font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-muted);
     }
 
     .card-actions {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 7px;
       margin-left: auto;
     }
 
-    .link-btn {
-      text-decoration: none;
-    }
+    .link-btn { text-decoration: none; }
+
+    /* Compact Density Mode */
+    :root[data-density="compact"] .summary-strip { display: none; }
+    :root[data-density="compact"] .feed { gap: 7px; }
+    :root[data-density="compact"] .card { padding: 11px 14px 10px 16px; border-radius: 10px; }
+    :root[data-density="compact"] .card-meta { margin-bottom: 5px; }
+    :root[data-density="compact"] .entity-avatar { width: 20px; height: 20px; font-size: 9.5px; border-radius: 5px; }
+    :root[data-density="compact"] .card-headline { font-size: 14.8px; }
+    :root[data-density="compact"] .card-subcopy { font-size: 12.8px; margin-top: 3px; }
+    :root[data-density="compact"] .card-footer { margin-top: 8px; padding-top: 7px; }
+    :root[data-density="compact"] .btn { min-height: 29px; font-size: 12px; padding: 0 9px; }
 
     .empty {
       text-align: center;
-      padding: 56px 24px;
-      border: 1px dashed var(--border);
+      padding: 60px 24px;
+      border: 1px dashed var(--border-strong);
       border-radius: var(--radius);
-      background: var(--surface-subtle);
+      background: color-mix(in srgb, var(--surface) 60%, transparent);
+    }
+
+    .empty-icon {
+      width: 44px;
+      height: 44px;
+      margin: 0 auto 14px;
+      border-radius: 12px;
+      display: grid;
+      place-items: center;
+      background: var(--accent-soft);
+      color: var(--accent);
     }
 
     .empty h2 {
       margin: 0 0 6px;
+      font-family: var(--font-display);
       font-size: 17px;
       font-weight: 700;
     }
 
     .empty p {
-      margin: 0 0 16px;
+      margin: 0 0 18px;
       color: var(--text-secondary);
       font-size: 14px;
     }
 
     .skeleton {
-      height: 112px;
+      height: 124px;
       border-radius: var(--radius);
-      background: linear-gradient(90deg, var(--surface) 25%, var(--surface-hover) 50%, var(--surface) 75%);
+      background: linear-gradient(90deg, var(--surface) 25%, var(--surface-2) 50%, var(--surface) 75%);
       background-size: 200% 100%;
-      animation: shimmer 1.2s infinite linear;
+      animation: shimmer 1.25s infinite linear;
       border: 1px solid var(--border);
     }
 
@@ -517,12 +787,13 @@
     }
 
     .footer-hint {
-      margin-top: 28px;
+      margin-top: 32px;
       padding-top: 14px;
       border-top: 1px solid var(--border);
       display: flex;
       flex-wrap: wrap;
       justify-content: space-between;
+      align-items: center;
       gap: 8px;
       font-size: 12px;
       color: var(--text-muted);
@@ -540,27 +811,33 @@
 
     .toast {
       position: fixed;
-      right: 20px;
-      bottom: 20px;
-      z-index: 40;
+      right: 22px;
+      bottom: 22px;
+      z-index: 50;
       display: flex;
       align-items: center;
       gap: 12px;
-      padding: 11px 14px;
-      border-radius: 10px;
-      background: var(--surface);
+      padding: 10px 14px;
+      border-radius: 11px;
+      background: var(--surface-2);
       border: 1px solid var(--border-strong);
-      box-shadow: var(--shadow);
-      font-size: 13.5px;
+      box-shadow: var(--shadow-float);
+      font-size: 13px;
+      font-weight: 500;
     }
 
     .toast[hidden] { display: none; }
 
-    @media (max-width: 640px) {
+    @media (max-width: 720px) {
+      .summary-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    @media (max-width: 600px) {
       .topbar-inner { padding: 12px 14px; }
       main { padding: 14px 14px 56px; }
       .search-wrap { max-width: none; flex-basis: 100%; }
-      .card { padding: 13px 14px; }
+      .card { padding: 13px 14px 12px 16px; }
+      .card-headline { font-size: 15.5px; }
       .card-footer { align-items: flex-start; }
     }
   </style>
@@ -569,6 +846,11 @@
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 11a9 9 0 0 1 9 9" /><path d="M4 4a16 16 0 0 1 16 16" /><circle cx="5" cy="19" r="1.5" fill="currentColor" stroke="none" />
+          </svg>
+        </span>
         <h1 class="brand-title">
           News Wire
           <span id="unreadBadge" class="unread-badge" hidden>0</span>
@@ -586,14 +868,36 @@
         <button id="notifyBtn" type="button" class="btn btn-toggle" aria-pressed="false" title="Show Chrome desktop pop-ups when new alerts arrive">
           Pop-ups
         </button>
+        <button id="densityBtn" type="button" class="btn btn-icon" title="Toggle compact / comfortable view">
+          Compact
+        </button>
         <button id="syncBtn" type="button" class="btn" title="Check ntfy.sh now (r)">Sync</button>
         <button id="clearAllBtn" type="button" class="btn" disabled>Clear all</button>
-        <button id="themeBtn" type="button" class="btn btn-subtle" title="Switch dark/light theme">Light</button>
+        <button id="themeBtn" type="button" class="btn btn-icon" title="Switch dark/light theme">Light</button>
       </div>
     </div>
   </header>
 
   <main>
+    <section class="summary-strip" aria-label="Wire overview">
+      <div class="stat-card">
+        <span class="stat-label">Unread Inbox</span>
+        <span id="statUnread" class="stat-value">0</span>
+      </div>
+      <div class="stat-card stat-critical">
+        <span class="stat-label">Critical</span>
+        <span id="statCritical" class="stat-value">0</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Latest Arrival</span>
+        <span id="statLatest" class="stat-value">—</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Cleared (24h)</span>
+        <span id="statCleared" class="stat-value">0</span>
+      </div>
+    </section>
+
     <div id="errorBanner" class="banner" role="alert" hidden>
       <span id="errorText"></span>
       <button id="retryBtn" type="button" class="btn">Retry</button>
@@ -601,17 +905,22 @@
 
     <section class="controls" aria-label="Filter alerts">
       <div class="controls-row">
-        <div class="segmented" role="tablist" aria-label="Alert view">
-          <button id="tabActive" type="button" class="seg-btn" role="tab" aria-selected="true">
-            Inbox <span id="activeCount" class="seg-count">0</span>
-          </button>
-          <button id="tabCleared" type="button" class="seg-btn" role="tab" aria-selected="false">
-            Cleared (24h) <span id="clearedCount" class="seg-count">0</span>
-          </button>
+        <div class="controls-left">
+          <div class="segmented" role="tablist" aria-label="Alert view">
+            <button id="tabActive" type="button" class="seg-btn" role="tab" aria-selected="true">
+              Inbox <span id="activeCount" class="seg-count">0</span>
+            </button>
+            <button id="tabCleared" type="button" class="seg-btn" role="tab" aria-selected="false">
+              Cleared (24h) <span id="clearedCount" class="seg-count">0</span>
+            </button>
+          </div>
         </div>
 
         <div class="search-wrap">
-          <input id="searchInput" type="search" class="search-input" placeholder="Filter by company, topic, or headline…" aria-label="Search alerts" />
+          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" />
+          </svg>
+          <input id="searchInput" type="search" class="search-input" placeholder="Search company, ticker, topic…" aria-label="Search alerts" />
           <span class="search-kbd" aria-hidden="true">/</span>
         </div>
       </div>
@@ -625,9 +934,9 @@
     </section>
 
     <footer class="footer-hint">
-      <span>Alerts auto-expire 24h after arrival. Cleared items stay recoverable for 24h.</span>
+      <span>Auto-expires 24h after arrival · Cleared items stay recoverable for 24h</span>
       <span>
-        Keys: <kbd>j</kbd>/<kbd>k</kbd> move · <kbd>o</kbd> open · <kbd>d</kbd> done · <kbd>/</kbd> search · <kbd>r</kbd> sync
+        <kbd>j</kbd>/<kbd>k</kbd> move · <kbd>o</kbd> open · <kbd>d</kbd> done · <kbd>/</kbd> search · <kbd>r</kbd> sync
       </span>
     </footer>
   </main>
@@ -654,6 +963,7 @@
         clearOnOpen: localStorage.getItem("nw_clear_on_open") !== "false",
         desktopNotify: localStorage.getItem("nw_notify") === "true",
         theme: localStorage.getItem("nw_theme") || "dark",
+        density: localStorage.getItem("nw_density") || "comfortable",
       };
 
       const el = {
@@ -662,9 +972,14 @@
         statusText: document.getElementById("statusText"),
         clearOnOpenBtn: document.getElementById("clearOnOpenBtn"),
         notifyBtn: document.getElementById("notifyBtn"),
+        densityBtn: document.getElementById("densityBtn"),
         syncBtn: document.getElementById("syncBtn"),
         clearAllBtn: document.getElementById("clearAllBtn"),
         themeBtn: document.getElementById("themeBtn"),
+        statUnread: document.getElementById("statUnread"),
+        statCritical: document.getElementById("statCritical"),
+        statLatest: document.getElementById("statLatest"),
+        statCleared: document.getElementById("statCleared"),
         errorBanner: document.getElementById("errorBanner"),
         errorText: document.getElementById("errorText"),
         retryBtn: document.getElementById("retryBtn"),
@@ -690,6 +1005,13 @@
         document.documentElement.setAttribute("data-theme", state.theme);
         el.themeBtn.textContent = state.theme === "dark" ? "Light" : "Dark";
         localStorage.setItem("nw_theme", state.theme);
+      }
+
+      function applyDensity(density) {
+        state.density = density === "compact" ? "compact" : "comfortable";
+        document.documentElement.setAttribute("data-density", state.density);
+        el.densityBtn.textContent = state.density === "compact" ? "Comfortable" : "Compact";
+        localStorage.setItem("nw_density", state.density);
       }
 
       function updateToggleButtons() {
@@ -740,25 +1062,89 @@
         }
       }
 
-      function formatExpiry(seconds) {
-        if (seconds <= 0) return "expiring soon";
+      function formatExpiryShort(seconds) {
+        if (seconds <= 0) return "expiring";
         const hours = Math.floor(seconds / 3600);
         const mins = Math.floor((seconds % 3600) / 60);
-        if (hours >= 1) return `auto-clears in ${hours}h ${mins}m`;
-        return `auto-clears in ${Math.max(1, mins)}m`;
+        if (hours >= 1) return `${hours}h ${mins}m left`;
+        return `${Math.max(1, mins)}m left`;
       }
 
-      function updateTitleAndBadge() {
+      function categoryTone(category, isCritical) {
+        if (isCritical) return "critical";
+        const c = (category || "").toUpperCase();
+        if (c.includes("AI") || c.includes("RESEARCH") || c.includes("MODEL")) return "ai";
+        if (c.includes("CHIP") || c.includes("MEMORY") || c.includes("SUPPLY") || c.includes("HARDWARE")) return "chips";
+        if (c.includes("DEAL") || c.includes("FUNDING") || c.includes("EARNING") || c.includes("M&A")) return "deal";
+        if (c.includes("MACRO") || c.includes("MARKET") || c.includes("FED") || c.includes("INFLATION")) return "macro";
+        if (c.includes("SECURITY") || c.includes("OUTAGE") || c.includes("REGULAT") || c.includes("SEC") || c.includes("POLICY")) return "security";
+        return "default";
+      }
+
+      function entityInitials(entity) {
+        const clean = (entity || "NW").replace(/[^A-Za-z0-9\s]/g, " ").trim();
+        const parts = clean.split(/\s+/).filter(Boolean);
+        if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+        return clean.slice(0, 2).toUpperCase() || "NW";
+      }
+
+      function splitHeadlineAndDetail(message, fallbackTitle) {
+        const raw = (message || fallbackTitle || "").trim();
+        if (!raw) return { headline: "News alert", detail: "" };
+        const lines = raw.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+        if (lines.length >= 2) {
+          return { headline: lines[0], detail: lines.slice(1).join("\n") };
+        }
+        const single = lines[0];
+        // Split at the first clean sentence break followed by a capital letter, avoiding decimals/abbreviations like "$5.25B" or "U.S."
+        const match = single.match(/^(.{24,}?[.!?])(?:\s+([A-Z][A-Za-z].+))$/);
+        if (match) {
+          return { headline: match[1].trim(), detail: match[2].trim() };
+        }
+        return { headline: single, detail: "" };
+      }
+
+      function extractDomain(url) {
+        if (!url) return "";
+        try {
+          return new URL(url).hostname.replace(/^www\./i, "");
+        } catch {
+          return "";
+        }
+      }
+
+      function timeBucket(epochSec) {
+        const now = Date.now() / 1000;
+        const age = Math.max(0, now - epochSec);
+        if (age < 3600) return "Just In · Last Hour";
+        const d = new Date(epochSec * 1000);
+        const today = new Date();
+        if (d.toDateString() === today.toDateString()) return "Earlier Today";
+        return "Yesterday";
+      }
+
+      function updateTitleAndStats() {
         const n = state.counts.active || 0;
+        const crit = state.counts.critical || 0;
+        const cleared = state.counts.cleared || 0;
         document.title = n > 0 ? `(${n}) News Wire` : "News Wire";
         el.unreadBadge.textContent = String(n);
         el.unreadBadge.hidden = n === 0;
         el.activeCount.textContent = String(n);
-        el.clearedCount.textContent = String(state.counts.cleared || 0);
+        el.clearedCount.textContent = String(cleared);
         el.clearAllBtn.disabled = state.view !== "active" || n === 0;
 
-        const dotColor = state.counts.critical > 0 ? "%23fb7185" : n > 0 ? "%2338bdf8" : "%2334d399";
-        el.favicon.href = `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2311161f'/%3E%3Ccircle cx='16' cy='16' r='7' fill='${dotColor}'/%3E%3C/svg%3E`;
+        el.statUnread.textContent = String(n);
+        el.statCritical.textContent = String(crit);
+        el.statCleared.textContent = String(cleared);
+        if (state.alerts.length > 0 && state.view === "active") {
+          el.statLatest.textContent = formatRelative(state.alerts[0].sent_at);
+        } else if (n === 0) {
+          el.statLatest.textContent = "Quiet";
+        }
+
+        const dotColor = crit > 0 ? "%23fb7185" : n > 0 ? "%2338bdf8" : "%2310b981";
+        el.favicon.href = `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0f17'/%3E%3Ccircle cx='16' cy='16' r='7' fill='${dotColor}'/%3E%3C/svg%3E`;
       }
 
       function updateStatusUI(stream) {
@@ -817,14 +1203,14 @@
         });
 
         if (state.counts.critical > 0 || state.onlyCritical) {
-          addChip(`Critical (${state.counts.critical})`, state.onlyCritical, () => {
+          addChip(`Critical · ${state.counts.critical}`, state.onlyCritical, () => {
             state.onlyCritical = !state.onlyCritical;
             render();
           }, "chip-critical");
         }
 
         for (const cat of state.categories) {
-          addChip(`${cat.name} (${cat.count})`, state.category === cat.name, () => {
+          addChip(`${cat.name} · ${cat.count}`, state.category === cat.name, () => {
             state.category = state.category === cat.name ? "ALL" : cat.name;
             render();
           });
@@ -839,14 +1225,18 @@
         if (items.length === 0) {
           const box = document.createElement("div");
           box.className = "empty";
+          const icon = document.createElement("div");
+          icon.className = "empty-icon";
+          icon.setAttribute("aria-hidden", "true");
+          icon.textContent = state.view === "cleared" ? "↺" : "✓";
           const h2 = document.createElement("h2");
           const p = document.createElement("p");
           if (state.search || state.category !== "ALL" || state.onlyCritical) {
             h2.textContent = "No alerts match this filter";
-            p.textContent = "Clear the search or category filter to see everything in your feed.";
+            p.textContent = "Clear the search or category filter to view your full feed.";
             const resetBtn = document.createElement("button");
             resetBtn.type = "button";
-            resetBtn.className = "btn";
+            resetBtn.className = "btn btn-primary";
             resetBtn.textContent = "Reset filters";
             resetBtn.addEventListener("click", () => {
               state.search = "";
@@ -855,31 +1245,44 @@
               el.searchInput.value = "";
               render();
             });
-            box.append(h2, p, resetBtn);
+            box.append(icon, h2, p, resetBtn);
           } else if (state.view === "cleared") {
             h2.textContent = "Nothing cleared in the last 24 hours";
-            p.textContent = "Alerts you mark Done stay here briefly in case you want to reopen them.";
-            box.append(h2, p);
+            p.textContent = "Alerts you read or mark Done stay recoverable here for 24 hours.";
+            box.append(icon, h2, p);
           } else {
             h2.textContent = "All caught up";
-            p.textContent = "New alerts from your bot will appear here automatically as soon as they publish.";
+            p.textContent = "Your feed is quiet. New alerts stream in here automatically the moment they publish.";
             const syncBtn = document.createElement("button");
             syncBtn.type = "button";
             syncBtn.className = "btn btn-primary";
             syncBtn.textContent = "Check now";
             syncBtn.addEventListener("click", triggerSync);
-            box.append(h2, p, syncBtn);
+            box.append(icon, h2, p, syncBtn);
           }
           el.feed.appendChild(box);
           return;
         }
 
+        let currentBucket = "";
+        const nowSec = Date.now() / 1000;
+
         items.forEach((item, idx) => {
+          const bucket = timeBucket(item.sent_at);
+          if (bucket !== currentBucket) {
+            currentBucket = bucket;
+            const label = document.createElement("div");
+            label.className = "time-group-label";
+            label.textContent = bucket;
+            el.feed.appendChild(label);
+          }
+
           const card = document.createElement("article");
           card.className = "card";
           card.tabIndex = 0;
           card.dataset.id = item.id;
           card.dataset.index = String(idx);
+          card.dataset.tone = categoryTone(item.category, item.is_critical);
           if (item.is_critical) card.dataset.critical = "true";
 
           const meta = document.createElement("div");
@@ -887,6 +1290,12 @@
 
           const metaLeft = document.createElement("div");
           metaLeft.className = "card-meta-left";
+
+          const avatar = document.createElement("span");
+          avatar.className = "entity-avatar";
+          avatar.setAttribute("aria-hidden", "true");
+          avatar.textContent = entityInitials(item.entity);
+          metaLeft.appendChild(avatar);
 
           const entity = document.createElement("span");
           entity.className = "entity";
@@ -903,6 +1312,11 @@
             crit.className = "pill pill-critical";
             crit.textContent = "CRITICAL";
             metaLeft.appendChild(crit);
+          } else if (nowSec - item.sent_at < 1800 && state.view === "active") {
+            const fresh = document.createElement("span");
+            fresh.className = "pill pill-fresh";
+            fresh.textContent = "NEW";
+            metaLeft.appendChild(fresh);
           }
 
           const ts = document.createElement("span");
@@ -912,18 +1326,49 @@
 
           meta.append(metaLeft, ts);
 
-          const body = document.createElement("p");
-          body.className = "card-body";
-          body.textContent = item.message || item.title;
+          const { headline, detail } = splitHeadlineAndDetail(item.message, item.title);
+          const h3 = document.createElement("h2");
+          h3.className = "card-headline";
+          const onOpenSource = () => {
+            if (state.view === "active" && state.clearOnOpen) {
+              markDone(item.id, false, card, "Opened & cleared");
+            } else {
+              postJson(`/api/alerts/${encodeURIComponent(item.id)}/read`, {}).catch(() => {});
+            }
+          };
+
+          if (item.click_url) {
+            const hLink = document.createElement("a");
+            hLink.href = item.click_url;
+            hLink.target = "_blank";
+            hLink.rel = "noopener noreferrer";
+            hLink.textContent = headline;
+            hLink.addEventListener("click", onOpenSource);
+            h3.appendChild(hLink);
+          } else {
+            h3.textContent = headline;
+          }
 
           const footer = document.createElement("div");
           footer.className = "card-footer";
+
+          const footMeta = document.createElement("div");
+          footMeta.className = "card-foot-meta";
+
+          const domain = extractDomain(item.click_url);
+          if (domain) {
+            const domEl = document.createElement("span");
+            domEl.className = "source-domain";
+            domEl.textContent = domain;
+            footMeta.appendChild(domEl);
+          }
 
           const expiry = document.createElement("span");
           expiry.className = "expiry-note";
           expiry.textContent = item.deleted_remotely
             ? "expired from wire"
-            : formatExpiry(item.expires_in_seconds);
+            : formatExpiryShort(item.expires_in_seconds);
+          footMeta.appendChild(expiry);
 
           const actions = document.createElement("div");
           actions.className = "card-actions";
@@ -934,22 +1379,16 @@
             link.href = item.click_url;
             link.target = "_blank";
             link.rel = "noopener noreferrer";
-            link.textContent = "Open source ↗";
-            link.addEventListener("click", () => {
-              if (state.view === "active" && state.clearOnOpen) {
-                markDone(item.id, false, card, "Opened & cleared");
-              } else {
-                postJson(`/api/alerts/${encodeURIComponent(item.id)}/read`, {}).catch(() => {});
-              }
-            });
+            link.textContent = "Read ↗";
+            link.addEventListener("click", onOpenSource);
             actions.appendChild(link);
           }
 
           const actionBtn = document.createElement("button");
           actionBtn.type = "button";
-          actionBtn.className = "btn";
+          actionBtn.className = state.view === "active" ? "btn btn-done" : "btn";
           if (state.view === "active") {
-            actionBtn.textContent = "Done";
+            actionBtn.textContent = "✓ Done";
             actionBtn.addEventListener("click", () => markDone(item.id, false, card, "Marked done"));
           } else {
             actionBtn.textContent = "Restore";
@@ -958,8 +1397,17 @@
           }
           actions.appendChild(actionBtn);
 
-          footer.append(expiry, actions);
-          card.append(meta, body, footer);
+          footer.append(footMeta, actions);
+
+          if (detail) {
+            const sub = document.createElement("p");
+            sub.className = "card-subcopy";
+            sub.textContent = detail;
+            card.append(meta, h3, sub, footer);
+          } else {
+            card.append(meta, h3, footer);
+          }
+
           card.addEventListener("focus", () => { state.focusedIndex = idx; });
           el.feed.appendChild(card);
         });
@@ -968,7 +1416,7 @@
       function render() {
         el.tabActive.setAttribute("aria-selected", String(state.view === "active"));
         el.tabCleared.setAttribute("aria-selected", String(state.view === "cleared"));
-        updateTitleAndBadge();
+        updateTitleAndStats();
         updateStatusUI();
         renderChips();
         renderFeed();
@@ -983,9 +1431,7 @@
           },
           body: JSON.stringify(body || {}),
         });
-        if (!resp.ok) {
-          throw new Error(`HTTP ${resp.status}`);
-        }
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         return resp.json();
       }
 
@@ -1004,7 +1450,7 @@
           updateStatusUI(data.stream);
           render();
         } catch {
-          el.errorText.textContent = "Local dashboard server is unreachable. Run start-dashboard.bat to restart it.";
+          el.errorText.textContent = "Local dashboard server is offline. Double-click News Wire.bat on your Desktop to start it.";
           el.errorBanner.hidden = false;
           el.statusPill.setAttribute("data-state", "error");
           el.statusText.textContent = "Offline";
@@ -1079,27 +1525,19 @@
         if (eventSource) eventSource.close();
         eventSource = new EventSource("/api/events");
         eventSource.addEventListener("status", (ev) => {
-          try {
-            updateStatusUI(JSON.parse(ev.data));
-          } catch {}
+          try { updateStatusUI(JSON.parse(ev.data)); } catch {}
         });
         eventSource.addEventListener("alert", (ev) => {
-          try {
-            const alert = JSON.parse(ev.data);
-            maybeDesktopNotify(alert);
-          } catch {}
+          try { maybeDesktopNotify(JSON.parse(ev.data)); } catch {}
           loadAlerts();
         });
-        eventSource.addEventListener("refresh", () => {
-          loadAlerts();
-        });
+        eventSource.addEventListener("refresh", () => { loadAlerts(); });
         eventSource.onerror = () => {
           el.statusPill.setAttribute("data-state", "reconnecting");
           el.statusText.textContent = "Reconnecting…";
         };
       }
 
-      // Wire controls
       el.tabActive.addEventListener("click", () => {
         if (state.view !== "active") {
           state.view = "active";
@@ -1138,6 +1576,9 @@
           updateToggleButtons();
           showToast("Desktop pop-ups paused");
         }
+      });
+      el.densityBtn.addEventListener("click", () => {
+        applyDensity(state.density === "compact" ? "comfortable" : "compact");
       });
       el.syncBtn.addEventListener("click", triggerSync);
       el.retryBtn.addEventListener("click", triggerSync);
@@ -1191,12 +1632,12 @@
         }
       });
 
-      // Refresh relative timestamps & expiry countdowns every 60s.
       setInterval(() => {
         if (state.loaded) loadAlerts();
       }, 60000);
 
       applyTheme(state.theme);
+      applyDensity(state.density);
       updateToggleButtons();
       loadAlerts();
       connectSSE();
