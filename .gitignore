@@ -5,3 +5,4 @@ __pycache__/
 *.sqlite3
 *.sqlite3-*
 /phone-alert-bot.log
+/dashboard.log
