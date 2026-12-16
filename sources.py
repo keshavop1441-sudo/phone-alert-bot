@@ -25,7 +25,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from config import AI_TRACKER_ACCOUNTS, MAJOR_NEWS_MAX_AGE_MINUTES, SOCIAL_ACCOUNTS, WATCHLIST, Settings
-from macro import macro_candidates
+from macro import fresh_unparsed_release, macro_candidates
 from models import Candidate, EarningsEvent
 
 LOG = logging.getLogger(__name__)
@@ -734,7 +734,22 @@ def fetch_official_macro(
             raise ValueError("Macro release redirected outside the supported public agencies")
         return _plain(response.content.decode("utf-8", errors="replace"))
 
-    return macro_candidates(records, now, max_age_minutes=max_age_minutes, load_text=load_text)
+    alerts = macro_candidates(records, now, max_age_minutes=max_age_minutes, load_text=load_text)
+    if (
+        http_cache is not None
+        and not alerts
+        and fresh_unparsed_release(records, now, max_age_minutes=max_age_minutes)
+    ):
+        setter = getattr(http_cache, "set_feed_cache", None)
+        if callable(setter):
+            try:
+                with _http_cache_lock:
+                    setter(url, "", "", now)
+            except Exception as error:
+                LOG.debug("Could not clear macro feed cache (%s).", type(error).__name__)
+            else:
+                LOG.warning("Official %s release had no figures; the feed will be fetched again next poll.", name)
+    return alerts
 
 
 def fetch_major_incidents(now: datetime, *, name: str, url: str, entity: str, timeout: float) -> list[Candidate]:

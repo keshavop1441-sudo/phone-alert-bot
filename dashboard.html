@@ -1096,10 +1096,17 @@
           return { headline: lines[0], detail: lines.slice(1).join("\n") };
         }
         const single = lines[0];
-        // Split at the first clean sentence break followed by a capital letter, avoiding decimals/abbreviations like "$5.25B" or "U.S."
-        const match = single.match(/^(.{24,}?[.!?])(?:\s+([A-Z][A-Za-z].+))$/);
-        if (match) {
-          return { headline: match[1].trim(), detail: match[2].trim() };
+        const dash = single.match(/^(.{12,}?)\s+[—–]\s+(\S.+)$/);
+        if (dash) return { headline: dash[1].trim(), detail: dash[2].trim() };
+        for (let i = 24; i < single.length - 2; i++) {
+          const ch = single[i];
+          if (ch !== "." && ch !== "!" && ch !== "?") continue;
+          if (single[i + 1] !== " ") continue;
+          const rest = single.slice(i + 2);
+          if (!/^[A-Z][A-Za-z]/.test(rest)) continue;
+          const token = single.slice(0, i + 1).trim().split(/\s+/).pop() || "";
+          if (/^(?:[A-Z]\.|U\.S\.|U\.K\.|E\.U\.)$/.test(token)) continue;
+          return { headline: single.slice(0, i + 1).trim(), detail: rest.trim() };
         }
         return { headline: single, detail: "" };
       }
@@ -1435,13 +1442,17 @@
         return resp.json();
       }
 
+      let alertsLoadGen = 0;
       async function loadAlerts() {
+        const gen = ++alertsLoadGen;
         try {
           const resp = await fetch(`/api/alerts?view=${encodeURIComponent(state.view)}`, {
             cache: "no-store",
           });
+          if (gen !== alertsLoadGen) return;
           if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
           const data = await resp.json();
+          if (gen !== alertsLoadGen) return;
           state.alerts = Array.isArray(data.alerts) ? data.alerts : [];
           state.categories = Array.isArray(data.categories) ? data.categories : [];
           state.counts = data.counts || { active: 0, critical: 0, cleared: 0 };
@@ -1450,6 +1461,7 @@
           updateStatusUI(data.stream);
           render();
         } catch {
+          if (gen !== alertsLoadGen) return;
           el.errorText.textContent = "Local dashboard server is offline. Double-click News Wire.bat on your Desktop to start it.";
           el.errorBanner.hidden = false;
           el.statusPill.setAttribute("data-state", "error");
@@ -1526,6 +1538,7 @@
         eventSource = new EventSource("/api/events");
         eventSource.addEventListener("status", (ev) => {
           try { updateStatusUI(JSON.parse(ev.data)); } catch {}
+          loadAlerts();
         });
         eventSource.addEventListener("alert", (ev) => {
           try { maybeDesktopNotify(JSON.parse(ev.data)); } catch {}

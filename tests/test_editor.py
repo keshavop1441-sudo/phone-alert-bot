@@ -116,7 +116,7 @@ class ChooseTests(MemoryCase):
             "Micron raises guidance on HBM demand", "JPMorgan settles probe for $2 billion",
             "OPEC agrees deeper output cuts", "OpenAI releases GPT model for agents", "Apple delays foldable iPhone")]
         reply = {"picks": [{"id": f"N{i}", "score": 9, "headline": items[i - 1].title} for i in range(1, 6)]}
-        self.assertEqual(len(choose(reply, items, [], self.config, room_today=12)), 3)
+        self.assertEqual(len(choose(reply, items, [], self.config, room_today=36)), 3)
         self.assertEqual(len(choose(reply, items, [], self.config, room_today=1)), 1)
         self.assertEqual(len(choose(reply, items, [], self.config, room_today=0)), 0)
 
@@ -534,11 +534,14 @@ class EditorQualityTests(MemoryCase):
         for phrase in ("REJECT", "ACCEPT", "CONCRETE NEW FACT", "price targets", "Marksans", "SanDisk",
                        "Follow-ups are repeats", "Copy every number exactly", "primary source"):
             self.assertIn(phrase, prompt)
+        self.assertIn("two-sentence wire brief", prompt)
+        self.assertNotIn("3-8 high-signal", prompt)
+        self.assertNotIn("phone lock screen", prompt)
 
     def test_default_daily_caps(self):
         with patch.dict(os.environ, {"EDITOR_MAX_PER_DAY": "", "EDITOR_FALLBACK_MAX_PER_DAY": ""}):
             config = EditorConfig.from_env()
-        self.assertEqual((config.max_per_day, config.fallback_max_per_day), (10, 3))
+        self.assertEqual((config.max_per_day, config.fallback_max_per_day), (36, 3))
         with patch.dict(os.environ, {"EDITOR_FALLBACK_MAX_PER_DAY": "0"}):
             self.assertEqual(EditorConfig.from_env().fallback_max_per_day, 0)
 
@@ -746,6 +749,131 @@ class RecheckEditorTests(MemoryCase):
         source = "Apple ships iOS 26.1.2 as revenue hits $5.3 billion"
         self.assertTrue(editor.numbers_grounded("Apple revenue hits $5 billion", source))
         self.assertFalse(editor.numbers_grounded("Apple revenue hits $7 billion", source))
+
+
+class WirePaceTests(MemoryCase):
+    config = EditorConfig(token="x", min_score=8, max_per_run=3, max_per_day=36)
+
+    def test_breaking_hour_sends_three_and_skips_a_seven(self):
+        items = [
+            news("Micron forecasts Q2 revenue of $18.7 billion"),
+            news("Fed raises interest rates by 25 basis points"),
+            news("Samsung raises DRAM contract prices 60 percent"),
+            news("ASML posts quarterly bookings of 7.2 billion euros"),
+        ]
+        reply = {"picks": [
+            {"id": "N1", "score": 9, "entity": "Micron", "headline": items[0].title, "category": "Memory"},
+            {"id": "N2", "score": 10, "entity": "Fed", "headline": items[1].title, "category": "Macro"},
+            {"id": "N3", "score": 8, "entity": "Samsung", "headline": items[2].title, "category": "Memory"},
+            {"id": "N4", "score": 7, "entity": "ASML", "headline": items[3].title, "category": "Chips"},
+        ]}
+        picks = choose(reply, items, [], self.config, 36, NOW)
+        self.assertEqual([p.entity for p in picks], ["Fed", "Micron", "Samsung"])
+
+    def test_quiet_hour_sends_one_concrete_seven(self):
+        items = [
+            news("ASML posts quarterly bookings of 7.2 billion euros"),
+            news("Arm reports quarterly revenue of $1.2 billion"),
+            news("Analyst says chip stocks could rise this week"),
+        ]
+        reply = {"picks": [
+            {"id": "N1", "score": 7, "entity": "ASML", "category": "Chips",
+             "headline": "ASML posts quarterly bookings of 7.2 billion euros",
+             "why": "Chip-tool demand is the cleanest read on factory spending."},
+            {"id": "N2", "score": 7, "entity": "Arm", "headline": items[1].title},
+            {"id": "N3", "score": 5, "entity": "Markets", "headline": items[2].title},
+        ]}
+        picks = choose(reply, items, [], self.config, 36, NOW)
+        self.assertEqual([p.entity for p in picks], ["ASML"])
+        alert = editor.to_alert(picks[0], items[0].url)
+        self.assertRegex(
+            alert.title,
+            r"^(.{24,}?[.!?])(?:\s+([A-Z][A-Za-z].+))$",
+        )
+        self.assertEqual(choose(reply, items, [], self.config, 36, NOW, sent_this_hour=1), [])
+
+    def test_later_poll_in_the_hour_can_add_a_breaking_story_until_three(self):
+        item = news("Nvidia agrees to buy Groq for $20 billion")
+        reply = {"picks": [{"id": "N1", "score": 9, "entity": "Nvidia", "headline": item.title}]}
+        self.assertEqual(len(choose(reply, [item], [], self.config, 36, NOW, sent_this_hour=1)), 1)
+        self.assertEqual(choose(reply, [item], [], self.config, 36, NOW, sent_this_hour=3), [])
+
+    def test_score_ten_still_lands_when_the_hour_or_the_day_is_full(self):
+        item = news("US CPI rises 0.3 percent in November")
+        reply = {"picks": [{"id": "N1", "score": 10, "entity": "US Inflation", "headline": item.title}]}
+        self.assertEqual(choose(reply, [item], [], self.config, 36, NOW, sent_this_hour=3), [])
+        self.assertEqual(len(choose(reply, [item], [], self.config, 0, NOW)), 1)
+        self.assertEqual(choose(reply, [item], [], self.config, 0, NOW, sent_this_hour=1), [])
+        ordinary = {"picks": [{"id": "N1", "score": 9, "entity": "Fed", "headline": item.title}]}
+        self.assertEqual(choose(ordinary, [item], [], self.config, 36, NOW, sent_this_hour=3), [])
+
+    def test_older_hard_fact_survives_a_flood_of_newer_chatter(self):
+        chatter = [
+            news(
+                f"Blurb{i} xyz{i} qqq{i} mmm{i} notes a routine desk change",
+                url=f"https://example.com/c{i}",
+                minutes_ago=20,
+            )
+            for i in range(100)
+        ]
+        cpi = news(
+            "US CPI rises 0.3% in November, above the 0.2% forecast",
+            url="https://example.com/cpi",
+            minutes_ago=400,
+        )
+        picked = fresh_candidates([*chatter, cpi], self.memory, NOW, 12, recent_hours=3)
+        self.assertIn(cpi, picked)
+        self.assertLessEqual(len(picked), editor.MAX_PROMPT_ITEMS)
+        self.assertEqual(fresh_candidates([cpi], self.memory, NOW, 3), [])
+
+    def test_story_that_loses_the_hourly_cap_is_not_screened(self):
+        items = [
+            news("Micron forecasts Q2 revenue of $18.7 billion", url="https://example.com/micron"),
+            news("Fed raises interest rates by 25 basis points", url="https://example.com/fed"),
+            news("Samsung raises DRAM contract prices 60 percent", url="https://example.com/samsung"),
+            news("OpenAI releases GPT-6 for every ChatGPT user", url="https://example.com/openai"),
+        ]
+        reply = {"picks": [
+            {"id": f"N{i}", "score": 9, "entity": items[i - 1].title.split()[0], "headline": items[i - 1].title}
+            for i in range(1, 5)
+        ]}
+        with patch.object(editor, "ask_model", return_value=("gemini-3.6-flash", reply)):
+            result, _shown = editor.review(items, self.memory, EditorConfig(token="t", max_per_run=3), NOW)
+        self.assertEqual(len(result.picks), 3)
+        self.assertNotIn(items[3], result.judged)
+        self.assertIn(items[0], result.judged)
+
+    def test_fallback_hour_blocks_a_nine_and_stays_on_the_small_cap(self):
+        config = EditorConfig(token="t")
+        sent_at = NOW + timedelta(minutes=1)
+        row = self.memory.begin_send(
+            "Fed raises interest rates", news("Fed raises interest rates by a quarter point"),
+            "Fed", "https://example.com/fed", sent_at,
+        )
+        self.memory.finish_send(row, "sent")
+        nine = news("Meta loses EU court fight over Facebook and Instagram ad data", source="Bloomberg")
+        with patch.object(editor, "ask_model", side_effect=editor.ModelUnavailable("down")):
+            blocked, _shown = editor.review([nine], self.memory, config, sent_at + timedelta(minutes=5))
+        self.assertEqual(blocked.picks, [])
+        self.assertEqual(config.fallback_max_per_day, 3)
+
+    def test_spare_daily_room_keeps_later_hours_to_one_alert(self):
+        items = [
+            news("Micron forecasts Q2 revenue of $18.7 billion"),
+            news("Fed raises interest rates by 25 basis points"),
+            news("Samsung raises DRAM contract prices 60 percent"),
+        ]
+        reply = {"picks": [
+            {"id": f"N{i}", "score": 9, "entity": items[i - 1].title.split()[0], "headline": items[i - 1].title}
+            for i in range(1, 4)
+        ]}
+        self.assertEqual(len(choose(reply, items, [], self.config, 36, NOW)), 3)
+        self.assertEqual(len(choose(reply, items, [], self.config, 23, NOW)), 1)
+
+    def test_quiet_seven_without_a_concrete_fact_does_not_send(self):
+        item = news("OpenAI executives discuss how the industry could evolve this year")
+        reply = {"picks": [{"id": "N1", "score": 7, "entity": "OpenAI", "headline": item.title}]}
+        self.assertEqual(choose(reply, [item], [], self.config, 36, NOW), [])
 
 
 if __name__ == "__main__":

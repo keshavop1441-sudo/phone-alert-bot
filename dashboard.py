@@ -183,6 +183,11 @@ class DashboardStore:
             )
             self.db.execute("CREATE INDEX IF NOT EXISTS idx_alerts_sent_at ON alerts(sent_at DESC)")
             self.db.execute("CREATE INDEX IF NOT EXISTS idx_alerts_seq ON alerts(sequence_id)")
+            columns = {row[1] for row in self.db.execute("PRAGMA table_info(alerts)")}
+            if "dashboard_deleted" not in columns:
+                self.db.execute(
+                    "ALTER TABLE alerts ADD COLUMN dashboard_deleted INTEGER NOT NULL DEFAULT 0"
+                )
 
     def close(self) -> None:
         with self._lock:
@@ -262,17 +267,18 @@ class DashboardStore:
         clock = time.time() if now is None else float(now)
         with self._lock, self.db:
             rows = self.db.execute(
-                "SELECT id FROM alerts WHERE id = ? OR sequence_id = ?",
+                "SELECT id, dashboard_deleted FROM alerts WHERE id = ? OR sequence_id = ?",
                 (clean, clean),
             ).fetchall()
-            if not rows:
+            remote_ids = [str(r["id"]) for r in rows if not int(r["dashboard_deleted"] or 0)]
+            if not remote_ids:
                 return []
-            ids = [str(r["id"]) for r in rows]
+            placeholders = ",".join("?" for _ in remote_ids)
             self.db.execute(
-                "UPDATE alerts SET deleted_remotely_at = COALESCE(deleted_remotely_at, ?), dismissed_at = COALESCE(dismissed_at, ?) WHERE id = ? OR sequence_id = ?",
-                (clock, clock, clean, clean),
+                f"UPDATE alerts SET deleted_remotely_at = COALESCE(deleted_remotely_at, ?), dismissed_at = COALESCE(dismissed_at, ?) WHERE id IN ({placeholders})",
+                (clock, clock, *remote_ids),
             )
-            return ids
+            return remote_ids
 
     def mark_done(self, alert_id: str, *, undo: bool = False, now: float | None = None) -> dict[str, Any] | None:
         clock = time.time() if now is None else float(now)
@@ -287,7 +293,7 @@ class DashboardStore:
                 )
             else:
                 self.db.execute(
-                    "UPDATE alerts SET dismissed_at = ?, read_at = COALESCE(read_at, ?) WHERE id = ?",
+                    "UPDATE alerts SET dismissed_at = ?, read_at = COALESCE(read_at, ?), dashboard_deleted = 1 WHERE id = ?",
                     (clock, clock, alert_id),
                 )
             updated = self.db.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
@@ -322,7 +328,7 @@ class DashboardStore:
             ids = [str(r["id"]) for r in rows]
             placeholders = ",".join("?" for _ in ids)
             self.db.execute(
-                f"UPDATE alerts SET dismissed_at = ?, read_at = COALESCE(read_at, ?) WHERE id IN ({placeholders})",
+                f"UPDATE alerts SET dismissed_at = ?, read_at = COALESCE(read_at, ?), dashboard_deleted = 1 WHERE id IN ({placeholders})",
                 (clock, clock, *ids),
             )
             return [self._row_to_dict(r, clock) for r in rows]

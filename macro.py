@@ -261,6 +261,16 @@ def _inflation_alert(
     return f"{label} {', '.join(parts)}", period
 
 
+def fresh_unparsed_release(records: list[Candidate], now: datetime, *, max_age_minutes: int) -> bool:
+    """True when a fresh official release is in the feed but produced no alert."""
+    cutoff = now - timedelta(minutes=max_age_minutes)
+    latest = now + timedelta(minutes=5)
+    return any(
+        _source_series(record) and cutoff <= record.published_at <= latest
+        for record in records
+    )
+
+
 def macro_candidates(
     records: list[Candidate], now: datetime, *, max_age_minutes: int, load_text: Callable[[str], str],
 ) -> list[Candidate]:

@@ -1,12 +1,13 @@
-"""News editor: choose the few tech and finance stories that deserve a phone alert.
+"""News editor for the desktop News Wire.
 
-Each poll hands the editor every fresh headline. The editor
+Each poll hands the editor fresh headlines. The editor
 
 1. drops headlines it has already judged or sent (it remembers real headlines for 14 days),
 2. asks a language model (by default the Gemini API free tier, through Google's native endpoint,
-   which accepts both older AIza and newer AQ. keys) to score what is left against a strict "important, concrete, tech or finance"
-   bar, and to say whether a story is the same event as something already sent,
-3. sends only high scorers, with no daily quota to fill, and records them.
+   which accepts both older AIza and newer AQ. keys) to score what is left against a concrete
+   tech or finance bar, and to say whether a story is the same event as something already sent,
+3. sends up to three breaking stories an hour, or one concrete brief when the hour has none,
+   and records them.
 
 Without an API key, or when the model is down, a strict built-in scorer takes over, so an
 outage never turns into a flood of weak alerts.
@@ -43,6 +44,19 @@ SENT_MEMORY_DAYS = 14
 SCREENED_MEMORY_DAYS = 4
 PROMPT_SENT_HOURS = 72
 MAX_PROMPT_ITEMS = 90
+# Of those 90 seats, most stay with the last few hours. The rest are reserved for older
+# hard facts so a flood of fresh chatter cannot hide a CPI print or a filing.
+PROMPT_RECENT_SLOTS = 60
+PROMPT_OLDER_SLOTS = 30
+HEADLINE_MAX_CHARS = 140
+WHY_MAX_CHARS = 150
+# An hour with a score at or above min_score can send several. An hour with none can send
+# one story at or above this floor. Dedup and the reject list do not move.
+WIRE_FLOOR_SCORE = 7
+HOURLY_BREAKING_CAP = 3
+# After this many alerts are still available, later hours keep a single slot
+# so a busy morning cannot spend the whole day.
+QUIET_ROOM_FLOOR = 23
 MAX_PROMPT_SENT = 40
 # Total seconds the model calls may take in one run (retries and fallback models included): the hourly job
 # is killed after 6 minutes, and fetching sources and delivering alerts need the rest.
@@ -72,8 +86,9 @@ class EditorConfig:
     auto_models: bool = True
     min_score: int = 8
     max_per_run: int = 3
-    max_per_day: int = 10
-    # When the model is down (or no key is set) the keyword scorer may send at most this many a day.
+    max_per_day: int = 36
+    # When the model is down (or no key is set) the keyword scorer may send at most this many a day,
+    # still one per run, and still only stories that clear the built-in bar.
     fallback_max_per_day: int = 3
     window_hours: float = 3.0
     max_window_hours: float = 12.0
@@ -125,7 +140,7 @@ class EditorConfig:
             auto_models=not models,
             min_score=number("EDITOR_MIN_SCORE", 8, 5, 10),
             max_per_run=number("EDITOR_MAX_PER_RUN", 3, 1, 10),
-            max_per_day=number("EDITOR_MAX_PER_DAY", 10, 1, 50),
+            max_per_day=number("EDITOR_MAX_PER_DAY", 36, 1, 50),
             entity_cooldown_hours=number("EDITOR_ENTITY_COOLDOWN_HOURS", 8.0, 0.0, 72.0, float),
             entity_repeat_score=number("EDITOR_ENTITY_REPEAT_SCORE", 9, 8, 10),
             fallback_max_per_day=number("EDITOR_FALLBACK_MAX_PER_DAY", 3, 0, 20),
@@ -284,10 +299,12 @@ class NewsMemory:
         ]
 
     def sent_count(self, now: datetime, hours: float = 24) -> int:
-        since = int((now - timedelta(hours=hours)).timestamp())
+        return self.sent_since(now - timedelta(hours=hours))
+
+    def sent_since(self, since: datetime) -> int:
         return self.db.execute(
             "SELECT COUNT(*) FROM editor_sent WHERE sent_at >= ? AND status IN ('sent', 'uncertain', 'sending')",
-            (since,),
+            (int(since.timestamp()),),
         ).fetchone()[0]
 
     def knows(self, *keys: str) -> bool:
@@ -424,6 +441,7 @@ def fresh_candidates(
     collapsed: list[Candidate] | None = None,
     rejected: list[Candidate] | None = None,
     possible_updates: dict[Candidate, tuple[int, list[str]]] | None = None,
+    recent_hours: float | None = None,
 ) -> list[Candidate]:
     """New headlines inside the window, minus ones judged or sent before, one per near-identical title.
 
@@ -481,9 +499,13 @@ def fresh_candidates(
                 collapsed.append(candidate)
             continue
         picked.append((candidate, tokens))
-        if len(picked) >= MAX_PROMPT_ITEMS:
+        # A caller that does not ask for a ranked slate keeps the historical newest-90 cut.
+        if recent_hours is None and len(picked) >= MAX_PROMPT_ITEMS:
             break
-    return [candidate for candidate, _ in picked]
+    selected = [candidate for candidate, _ in picked]
+    if recent_hours is not None and len(picked) > MAX_PROMPT_ITEMS:
+        selected = _prompt_slate(selected, now, recent_hours)
+    return selected
 
 
 # ---------------------------------------------------------------------------
@@ -494,10 +516,11 @@ class ModelUnavailable(RuntimeError):
     pass
 
 
-SYSTEM_PROMPT = f"""You are the news editor for one reader's phone alerts. The reader is a finance student and
-investor in India who follows global technology and financial markets. He wants important, concrete tech or
-finance news — roughly 3-8 high-signal alerts on an active day, fewer on a quiet weekend. Skip weak chatter,
-opinion, and repeats, but do not skip real, concrete developments that matter to tech or markets.
+SYSTEM_PROMPT = f"""You are the news editor for one reader's desktop News Wire. The reader is a finance student and
+investor in India who follows global technology and financial markets. He wants a steady wire of important,
+concrete tech or finance news: about one substantive alert each hour, and up to three distinct breaking
+stories in an hour when several land, roughly 24 to 36 on an active day. Skip weak chatter, opinion, and
+repeats, but do not skip a real, concrete development just because a louder story already ran today.
 
 What he follows most:
 - His watchlist: Amazon (AMZN), SanDisk (SNDK), Micron (MU), Marksans Pharma (India). Hard news about these
@@ -549,7 +572,9 @@ Score each item 1-10:
   official memory-price or HBM share moves, a material SEC filing, or a major central-bank/macro shift.
 - Companies outside the list above score 8+ for market-moving events: a $5B+ deal, a large IPO, a major
   outage/breach, or a collapse/bankruptcy. Their routine layoffs, product news and smaller deals score 6 or less.
-- 6-7: real but minor or niche news.
+- 7: one concrete new fact a wire can carry when the hour has no 8-10. It still needs the fact in the
+  item itself. It is not a home for opinion, a generic price tick, a listicle, or a rewrite.
+- 6: real but minor, niche, or thin. Do not return it.
 - 1-5: everything on the REJECT list.
 
 Rules:
@@ -565,14 +590,15 @@ Rules:
   decision words. If they are a material new fact by the rule above, set "sent_id": "S12" and "update": true;
   if it is only a rewrite, a share move or a re-report of the same fact, leave it out.
 
-Write for a phone lock screen:
-- "headline": plain English, at most 100 characters, says what happened, with the key name and number.
+Write a two-sentence wire brief. The dashboard shows sentence one as the headline and sentence two
+as the "why it matters" line:
+- "headline": one factual sentence, at most 140 characters, naming the actor and the key number or decision.
   Copy every number exactly as the item states it (rounding is fine, changing is not). No publisher names,
   no clickbait, no emojis.
-- "why": at most 110 characters of context the headline lacks: what an unfamiliar company is, or the concrete
-  consequence for markets or the industry. Do not repeat the headline's words or numbers, add no number the
-  item does not state, and avoid filler like "major", "significant" or "marks a". Use "" if there is
-  nothing useful to add.
+- "why": one sentence, at most 150 characters, starting with a capital letter, on the market or industry
+  consequence the headline does not already state. Do not repeat the headline's words or numbers, add no
+  number the item does not state, and avoid filler like "major", "significant" or "marks a". Use "" only
+  when a second sentence would repeat the headline.
 - "entity": the main company, lab or topic (e.g. "Nvidia", "Fed", "OpenAI").
 - "category": one of {", ".join(CATEGORIES)}.
 
@@ -831,6 +857,10 @@ def choose(
     config: EditorConfig,
     room_today: int,
     now: datetime | None = None,
+    *,
+    sent_this_hour: int = 0,
+    floor_score: int = WIRE_FLOOR_SCORE,
+    eligible_out: list | None = None,
 ) -> list[Pick]:
     by_id = {f"N{index}": item for index, item in enumerate(items, 1)}
     sent_ids = {f"S{story.row_id}" for story in sent}
@@ -846,7 +876,7 @@ def choose(
             score = int(float(entry.get("score", 0)))
         except (TypeError, ValueError, OverflowError):
             continue
-        if candidate is None or score < config.min_score:
+        if candidate is None or score < min(config.min_score, floor_score):
             continue
         sent_id = _sent_ref(entry.get("sent_id"))
         flag = entry.get("update")
@@ -857,9 +887,9 @@ def choose(
             # The model tied this item to an alert already sent (even with an id we cannot
             # resolve, such as "12" or "S99"), and it adds nothing new: it is a repeat.
             continue
-        headline = _short(entry.get("headline") or clean_title(candidate.title), 110)
+        headline = _short(entry.get("headline") or clean_title(candidate.title), HEADLINE_MAX_CHARS)
         if len(headline) < 15:
-            headline = _short(clean_title(candidate.title), 110)
+            headline = _short(clean_title(candidate.title), HEADLINE_MAX_CHARS)
         tokens = title_tokens(headline) | title_tokens(candidate.title)
         if not update and any(similar(tokens, story.tokens) for story in sent):
             continue
@@ -880,15 +910,50 @@ def choose(
             entity=entity,
             category=category,
             headline=("Update: " + headline) if update and not headline.lower().startswith("update") else headline,
-            why=_short(entry.get("why"), 120),
+            why=_short(entry.get("why"), WHY_MAX_CHARS),
             update=update,
         ))
     picks.sort(key=lambda p: p.score, reverse=True)
-    limit = max(0, min(config.max_per_run, room_today))
-    # A 10 (Fed decision, CPI print, flagship launch) still goes out when the day is full.
-    kept = picks[:limit]
-    kept += [p for p in picks[limit:] if p.score >= 10][: max(0, config.max_per_run - len(kept))]
+    if eligible_out is not None:
+        eligible_out.extend(picks)
+    return _cap_wire_picks(picks, config, room_today, sent_this_hour, floor_score)
+
+
+def _cap_wire_picks(
+    picks: list[Pick], config: EditorConfig, room_today: int, sent_this_hour: int, floor_score: int,
+) -> list[Pick]:
+    """Up to three stories at or above min_score per hour, or one floor-score story when there is no blockbuster.
+
+    A 10 still goes out when the day's room is already gone. The hourly cap does not swallow it.
+    """
+    breaking = [p for p in picks if p.score >= config.min_score]
+    daily_limit = max(0, min(config.max_per_run, room_today))
+    if breaking:
+        hourly_left = max(0, HOURLY_BREAKING_CAP - max(0, sent_this_hour))
+        if room_today <= QUIET_ROOM_FLOOR:
+            hourly_left = min(hourly_left, 0 if sent_this_hour else 1)
+        limit = min(daily_limit, hourly_left)
+        pool = breaking
+    else:
+        hourly_left = 0 if sent_this_hour else 1
+        limit = min(daily_limit, hourly_left)
+        pool = [p for p in picks if p.score >= floor_score and _concrete_floor(p)]
+    kept = pool[:limit]
+    # A 10 still goes out when the day is full, once in that clock hour.
+    if room_today <= 0 and sent_this_hour <= 0:
+        seen = {id(p.candidate) for p in kept}
+        extra = max(0, config.max_per_run - len(kept))
+        overflow = [p for p in picks if p.score >= 10 and id(p.candidate) not in seen]
+        kept += overflow[:extra]
     return kept
+
+
+def _concrete_floor(pick: Pick) -> bool:
+    """A quiet-hour 7 must name a number or a real event, and it must not be junk."""
+    if editor_junk_reason(pick.candidate):
+        return False
+    title = clean_title(pick.candidate.title)
+    return has_hard_facts(title) or bool(RULE_EVENT.search(title))
 
 
 def numbers_grounded(written: str, source: str) -> bool:
@@ -932,7 +997,7 @@ def _grounded(pick: Pick) -> Pick:
     body = headline[len("Update: "):] if pick.update and headline.startswith("Update: ") else headline
     if not numbers_grounded(body, source):
         LOG.warning("Editor headline changed a number; using the source headline instead.")
-        body = _short(clean_title(pick.candidate.title), 110)
+        body = _short(clean_title(pick.candidate.title), HEADLINE_MAX_CHARS)
         headline = ("Update: " + body) if pick.update else body
     if why and not numbers_grounded(why, source):
         why = ""
@@ -1131,11 +1196,16 @@ def _fallback_sent(memory: NewsMemory, now: datetime) -> list[str]:
 
 def _fallback_picks(
     items: list[Candidate], sent: list[SentStory], config: EditorConfig, room: int, now: datetime, memory: NewsMemory,
+    *,
+    sent_this_hour: int = 0,
 ) -> list[Pick]:
-    """The built-in scorer's picks, held to its own small daily cap (counted whether or not delivery works)."""
+    """The built-in scorer's picks, held to its own daily cap (counted whether or not delivery works)."""
     used = _fallback_sent(memory, now)
     room = min(room, max(0, config.fallback_max_per_day - len(used)))
     picks = rule_picks(items, sent, config, room, now)
+    # A second poll in the same hour stays quiet unless the keyword scorer found a 10.
+    if sent_this_hour:
+        picks = [pick for pick in picks if pick.score >= 10]
     if picks:
         memory.set_meta(FALLBACK_META, json.dumps(used + [now.isoformat()] * len(picks)))
     return picks
@@ -1165,6 +1235,65 @@ def _known_failed(memory: NewsMemory) -> list[str]:
     return [key.split(":", 1)[1] for (key,) in rows]
 
 
+def _prompt_signal(candidate: Candidate) -> int:
+    """Cheap rank used only to decide which headlines reach the model. It never sends an alert."""
+    title = clean_title(candidate.title)
+    score = 0
+    if has_hard_facts(title):
+        score += 5
+    if any(pattern.search(title) for pattern in RULE_ENTITIES.values()):
+        score += 3
+    source = candidate.source or ""
+    if TIER1.search(source):
+        score += 2
+    if LOW_TIER.search(source) or candidate.kind == "social":
+        score -= 3
+    return score
+
+
+def _take_diverse(
+    items: list[Candidate], limit: int, *, minimum: int | None = None, per_source: int = 6,
+) -> list[Candidate]:
+    if limit <= 0:
+        return []
+    pool = [item for item in items if minimum is None or _prompt_signal(item) >= minimum]
+    pool.sort(key=lambda item: (_prompt_signal(item), item.published_at), reverse=True)
+    chosen: list[Candidate] = []
+    deferred: list[Candidate] = []
+    counts: dict[str, int] = {}
+    for item in pool:
+        source = (item.source or "").casefold()
+        if source and counts.get(source, 0) >= per_source:
+            deferred.append(item)
+            continue
+        chosen.append(item)
+        if source:
+            counts[source] = counts.get(source, 0) + 1
+        if len(chosen) >= limit:
+            return chosen
+    if len(chosen) < limit:
+        chosen.extend(deferred[: limit - len(chosen)])
+    return chosen
+
+
+def _prompt_slate(items: list[Candidate], now: datetime, recent_hours: float) -> list[Candidate]:
+    """When more than 90 headlines survive, keep recent ones and reserve seats for older hard facts."""
+    recent_cut = now - timedelta(hours=recent_hours)
+    recent: list[Candidate] = []
+    older: list[Candidate] = []
+    for item in items:
+        (recent if item.published_at >= recent_cut else older).append(item)
+    chosen_recent = _take_diverse(recent, min(PROMPT_RECENT_SLOTS, MAX_PROMPT_ITEMS))
+    older_limit = min(PROMPT_OLDER_SLOTS, MAX_PROMPT_ITEMS - len(chosen_recent))
+    chosen_older = _take_diverse(older, older_limit, minimum=3)
+    spare = MAX_PROMPT_ITEMS - len(chosen_recent) - len(chosen_older)
+    if spare:
+        used = {id(item) for item in chosen_recent + chosen_older}
+        rest = [item for item in recent + older if id(item) not in used]
+        chosen_older.extend(_take_diverse(rest, spare))
+    return sorted(chosen_recent + chosen_older, key=lambda item: item.published_at, reverse=True)
+
+
 def review(
     news: list[Candidate],
     memory: NewsMemory,
@@ -1185,16 +1314,20 @@ def review(
     collapsed: list[Candidate] = []
     rejected: list[Candidate] = []
     possible_updates: dict[Candidate, tuple[int, list[str]]] = {}
-    items = fresh_candidates(news, memory, now, window, already_sent=already_sent, collapsed=collapsed,
-                             rejected=rejected, possible_updates=possible_updates)
+    # Always look back as far as max_window_hours. recent_hours is the fresh band; older hard facts
+    # keep reserved seats so they are not crowded out of the 90 lines the model sees.
+    lookback = max(window, config.max_window_hours)
+    items = fresh_candidates(news, memory, now, lookback, already_sent=already_sent, collapsed=collapsed,
+                             rejected=rejected, possible_updates=possible_updates, recent_hours=window)
     result = EditorResult(considered=len(items), judged=items + collapsed + rejected)
     if not items:
         result.note = "no fresh headlines"
         return result, items
     sent = memory.recent(now, PROMPT_SENT_HOURS)
     room = max(0, config.max_per_day - memory.sent_count(now))
+    sent_this_hour = memory.sent_since(now.replace(minute=0, second=0, microsecond=0))
     if not config.token:
-        result.picks = _fallback_picks(items, sent, config, room, now, memory)
+        result.picks = _fallback_picks(items, sent, config, room, now, memory, sent_this_hour=sent_this_hour)
         return result, items
     def recently_failed(model: str) -> bool:
         stamp = memory.get_meta(f"model_failed:{model}")
@@ -1214,23 +1347,31 @@ def review(
         # Only clear-cut big news goes out while the model is down.
         result.fallback = True
         result.note = str(error)
-        result.picks = _fallback_picks(items, sent, config, room, now, memory)
+        result.picks = _fallback_picks(items, sent, config, room, now, memory, sent_this_hour=sent_this_hour)
         return result, items
     memory.delete_meta(f"model_failed:{model}")
     result.model = model
     if isinstance(reply.get("picks"), list):
         result.raw = reply["picks"]
     base_min_score = config.min_score
+    floor_score = WIRE_FLOOR_SCORE
     is_lite = bool(re.search(r"(?:^|[-/])(?:lite|mini|nano)(?:$|[-/])", model))
     if is_lite:
-        # A smaller fallback model is looser with the rubric, so it must score one point higher.
+        # A smaller fallback model is looser with the rubric, so it must score one point higher
+        # and does not get the quiet-hour floor.
         config = replace(config, min_score=min(10, config.min_score + 1))
-    result.picks = choose(reply, items, sent, config, room, now)
+        floor_score = config.min_score
+    eligible: list[Pick] = []
+    result.picks = choose(
+        reply, items, sent, config, room, now,
+        sent_this_hour=sent_this_hour, floor_score=floor_score, eligible_out=eligible,
+    )
+    kept_ids = {id(pick.candidate) for pick in result.picks}
+    # Stories that cleared the bar but lost the hourly or daily cap stay eligible next poll.
+    held_ids = {id(pick.candidate) for pick in eligible if id(pick.candidate) not in kept_ids}
     if is_lite and result.raw:
-        # Do not permanently screen items that a lite fallback scored >= base_min_score but held back
-        # due to the +1 lite penalty, so the full model can re-judge them on the next poll.
+        # Also keep items a lite model scored at the normal bar but held back for the +1 penalty.
         by_id = {f"N{index}": item for index, item in enumerate(items, 1)}
-        held_ids: set[int] = set()
         for entry in result.raw:
             if not isinstance(entry, dict):
                 continue
@@ -1241,6 +1382,6 @@ def review(
                 continue
             if cand is not None and base_min_score <= sc < config.min_score:
                 held_ids.add(id(cand))
-        if held_ids:
-            result.judged = [item for item in result.judged if id(item) not in held_ids]
+    if held_ids:
+        result.judged = [item for item in result.judged if id(item) not in held_ids]
     return result, items

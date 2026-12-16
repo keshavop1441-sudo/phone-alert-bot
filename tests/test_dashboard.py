@@ -109,15 +109,28 @@ class DashboardUnitTests(unittest.TestCase):
                 self.assertEqual(store.list_payload(view="active", now=now)["counts"]["active"], 0)
                 self.assertEqual(store.list_payload(view="cleared", now=now)["counts"]["cleared"], 1)
 
-                # Undo restores to active inbox.
+                # The delete echo from our own Done must not lock Undo.
+                self.assertEqual(store.mark_remote_delete("seq1", now=now), [])
                 restored = store.mark_done("m1", undo=True, now=now)
                 self.assertFalse(restored["dismissed"])
+                self.assertFalse(restored["deleted_remotely"])
                 self.assertEqual(store.list_payload(view="active", now=now)["counts"]["active"], 1)
 
-                # Remote delete hides by sequence_id.
-                affected = store.mark_remote_delete("seq1", now=now)
-                self.assertEqual(affected, ["m1"])
-                self.assertEqual(store.list_payload(view="active", now=now)["counts"]["active"], 0)
+                # A delete that did not start on the dashboard still hides the card.
+                msg_phone = {
+                    "id": "m2",
+                    "sequence_id": "seq2",
+                    "time": now - 300,
+                    "event": "message",
+                    "title": "Nvidia · CHIPS",
+                    "message": "Nvidia agrees to buy a chip designer for $20 billion.",
+                    "priority": 4,
+                }
+                store.upsert_ntfy_message(msg_phone, now=now)
+                affected = store.mark_remote_delete("seq2", now=now)
+                self.assertEqual(affected, ["m2"])
+                active_ids = [a["id"] for a in store.list_payload(view="active", now=now)["alerts"]]
+                self.assertEqual(active_ids, ["m1"])
 
                 # Prune removes rows older than retention window.
                 msg_ancient = {

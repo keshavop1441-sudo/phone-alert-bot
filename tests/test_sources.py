@@ -2003,5 +2003,35 @@ class SecFilingNarrativeTests(unittest.TestCase):
         )
 
 
+class MacroFeedRetryTests(unittest.TestCase):
+    def test_unparsed_fresh_release_clears_the_feed_cache(self):
+        from models import Candidate
+
+        now = datetime(2026, 12, 16, 19, 0, tzinfo=UTC)
+        fresh = Candidate(
+            title="Federal Reserve issues FOMC statement",
+            url="https://www.federalreserve.gov/newsevents/pressreleases/monetary20261216a.htm",
+            source="Federal Reserve",
+            kind="news",
+            published_at=now - timedelta(minutes=20),
+            entity="Fed Rate",
+            verified=True,
+        )
+        cleared = []
+
+        class Cache:
+            def set_feed_cache(self, url, etag, last_modified, when):
+                cleared.append((url, etag, last_modified))
+
+        with patch.object(sources, "fetch_official_rss", return_value=[fresh]), \
+                patch.object(sources, "macro_candidates", return_value=[]):
+            result = sources.fetch_official_macro(
+                now, name="Fed Rate", url="https://www.federalreserve.gov/feeds/press_monetary.xml",
+                entity="Fed Rate", timeout=5, max_age_minutes=24 * 60, http_cache=Cache(),
+            )
+        self.assertEqual(result, [])
+        self.assertEqual(cleared, [("https://www.federalreserve.gov/feeds/press_monetary.xml", "", "")])
+
+
 if __name__ == "__main__":
     unittest.main()
