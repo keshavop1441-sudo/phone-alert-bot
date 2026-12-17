@@ -57,10 +57,10 @@ HOURLY_BREAKING_CAP = 3
 # After this many alerts are still available, later hours keep a single slot
 # so a busy morning cannot spend the whole day.
 QUIET_ROOM_FLOOR = 23
-MAX_PROMPT_SENT = 40
-# Total seconds the model calls may take in one run (retries and fallback models included): the hourly job
-# is killed after 6 minutes, and fetching sources and delivering alerts need the rest.
-MODEL_TIME_BUDGET = 150.0
+MAX_PROMPT_SENT = 64
+# Total seconds the model calls may take in one run (retries and fallback models included): external-timer
+# polls time out at 5 minutes, and fetching sources and delivering alerts need the rest.
+MODEL_TIME_BUDGET = 125.0
 # A transient timeout or 503 should deprioritize a model for one poll, not half a day.
 MODEL_FAILURE_COOLDOWN_HOURS = 1.0
 CATEGORIES = (
@@ -109,8 +109,17 @@ class EditorConfig:
                 return default
             return min(max(value, low), high)
 
-        raw_models = os.getenv("EDITOR_MODELS", "") or os.getenv("LLM_MODEL", "")
-        models = tuple(m.strip() for m in raw_models.split(",") if m.strip())
+        explicit_models = tuple(m.strip() for m in os.getenv("EDITOR_MODELS", "").split(",") if m.strip())
+        legacy_model = os.getenv("LLM_MODEL", "").strip()
+        if explicit_models:
+            models = explicit_models
+            auto_models = False
+        elif legacy_model:
+            models = tuple(dict.fromkeys((legacy_model, *DEFAULT_MODELS)))
+            auto_models = True
+        else:
+            models = DEFAULT_MODELS
+            auto_models = True
         raw_api_url = (os.getenv("LLM_API_URL") or "").strip()
         token = (os.getenv("LLM_API_KEY") or "").strip()
         if not raw_api_url:
@@ -136,8 +145,8 @@ class EditorConfig:
             enabled=os.getenv("EDITOR_ENABLED", "true").strip().lower() not in {"0", "false", "no", "off"},
             token=token,
             api_url=api_url,
-            models=models or DEFAULT_MODELS,
-            auto_models=not models,
+            models=models,
+            auto_models=auto_models,
             min_score=number("EDITOR_MIN_SCORE", 8, 5, 10),
             max_per_run=number("EDITOR_MAX_PER_RUN", 3, 1, 10),
             max_per_day=number("EDITOR_MAX_PER_DAY", 36, 1, 50),
@@ -431,6 +440,30 @@ def candidate_keys(candidate: Candidate) -> tuple[str, str]:
     return url_key(candidate.url), title_key(candidate.title)
 
 
+def _source_authority(candidate: Candidate) -> int:
+    source = candidate.source or ""
+    if candidate.kind == "social" or LOW_TIER.search(source):
+        return 0
+    if candidate.verified or candidate.kind in {"filing", "macro", "regulator", "status"}:
+        return 3
+    if TIER1.search(source):
+        return 2
+    return 1
+
+
+def _strip_overlapping_lead(title: str, summary: str) -> str:
+    clean = " ".join((summary or "").split())
+    if not clean:
+        return ""
+    title_toks = title_tokens(title)
+    parts = re.split(r"(?<=[.!?])\s+", clean, maxsplit=1)
+    if len(parts) == 2 and similar(title_tokens(parts[0]), title_toks):
+        return parts[1].strip()
+    if similar(title_tokens(clean[:200]), title_toks):
+        return ""
+    return clean
+
+
 def fresh_candidates(
     news: list[Candidate],
     memory: NewsMemory,
@@ -442,16 +475,20 @@ def fresh_candidates(
     rejected: list[Candidate] | None = None,
     possible_updates: dict[Candidate, tuple[int, list[str]]] | None = None,
     recent_hours: float | None = None,
+    corroboration: dict[Candidate, list[str]] | None = None,
+    fused_summaries: dict[Candidate, str] | None = None,
 ) -> list[Candidate]:
     """New headlines inside the window, minus ones judged or sent before, one per near-identical title.
 
-    Near-identical titles dropped in favour of a newer one are added to ``collapsed``, and obvious
-    non-news (opinion, listicles, previews, price targets, promos; see filters.editor_junk_reason) is
-    added to ``rejected``, so the caller can mark both as judged too.
+    Near-identical titles are clustered so primary/Tier-1 wires win over aggregators and contribute
+    corroboration counts + sibling summaries. Dropped siblings are added to ``collapsed`` (only for
+    clusters whose representative survives into the returned slate), and obvious non-news is added
+    to ``rejected``, so the caller can mark both as judged too.
     """
     since = now - timedelta(hours=window_hours)
     sent = memory.recent(now, PROMPT_SENT_HOURS)
-    picked: list[tuple[Candidate, frozenset[str]]] = []
+    prompt_sent_ids = {story.row_id for story in sent[:MAX_PROMPT_SENT]}
+    clusters: list[tuple[list[Candidate], frozenset[str]]] = []
     aware_news = [c for c in news if c.published_at is not None and c.published_at.utcoffset() is not None]
     for candidate in sorted(aware_news, key=lambda c: c.published_at, reverse=True):
         if not (since <= candidate.published_at <= now + timedelta(minutes=10)):
@@ -493,18 +530,58 @@ def fresh_candidates(
                 facts = [fact for fact in facts if fact in other_facts]
             if not facts or possible_updates is None:
                 continue
-            possible_updates[candidate] = (story.row_id, facts)
-        if any(similar(tokens, other) for _, other in picked):
-            if collapsed is not None:
-                collapsed.append(candidate)
+            if story.row_id in prompt_sent_ids:
+                possible_updates[candidate] = (story.row_id, facts)
+        matched_cluster = next((cluster for cluster in clusters if similar(tokens, cluster[1])), None)
+        if matched_cluster is not None:
+            matched_cluster[0].append(candidate)
             continue
-        picked.append((candidate, tokens))
+        clusters.append(([candidate], tokens))
         # A caller that does not ask for a ranked slate keeps the historical newest-90 cut.
-        if recent_hours is None and len(picked) >= MAX_PROMPT_ITEMS:
+        if recent_hours is None and len(clusters) >= MAX_PROMPT_ITEMS:
             break
-    selected = [candidate for candidate, _ in picked]
+
+    def _rep_rank(item: Candidate) -> tuple[int, int, int, datetime]:
+        t = clean_title(item.title)
+        return (
+            _source_authority(item),
+            int(has_hard_facts(t)),
+            min(len(item.summary or ""), 400),
+            item.published_at,
+        )
+
+    picked: list[Candidate] = []
+    cluster_siblings: dict[int, list[Candidate]] = {}
+    for members, _ in clusters:
+        best = max(members, key=_rep_rank)
+        siblings = [m for m in members if m is not best]
+        picked.append(best)
+        cluster_siblings[id(best)] = siblings
+        if possible_updates is not None and best not in possible_updates:
+            for sib in siblings:
+                if sib in possible_updates:
+                    possible_updates[best] = possible_updates[sib]
+                    break
+        if corroboration is not None and siblings:
+            distinct_sources = list(dict.fromkeys(
+                (m.source or "").strip() for m in [best, *siblings] if (m.source or "").strip()
+            ))
+            if len(distinct_sources) >= 2:
+                corroboration[best] = distinct_sources
+        if fused_summaries is not None and siblings and not _strip_overlapping_lead(clean_title(best.title), best.summary):
+            for sib in sorted(siblings, key=lambda m: len(m.summary or ""), reverse=True):
+                extra = _strip_overlapping_lead(clean_title(best.title), sib.summary)
+                if extra:
+                    fused_summaries[best] = extra
+                    break
+
+    selected = picked
     if recent_hours is not None and len(picked) > MAX_PROMPT_ITEMS:
         selected = _prompt_slate(selected, now, recent_hours)
+    if collapsed is not None:
+        selected_ids = {id(item) for item in selected}
+        for item_id in selected_ids:
+            collapsed.extend(cluster_siblings.get(item_id, ()))
     return selected
 
 
@@ -552,13 +629,15 @@ $50B in AI data centers", "Samsung raises DRAM contract prices 60%", "Samsung hi
 REJECT (score 1-5), however big the name in it:
 - Opinion, columns, analysis, explainers, "why X matters", "what it means", "here's why", deep dives,
   Breakingviews, interviews and executives talking without a new decision or number.
-- Previews and waiting: "ahead of", "awaits", "what to expect", "eyes", "set to", "could", "may", "plans to",
-  "in talks", "considering", rumours, leaks, reports of unannounced products.
+- Previews and waiting: "ahead of", "awaits", "what to expect", "eyes", "set to", "to report earnings",
+  "as market focuses on", "could", "may", "might", "plans to", "in talks", "considering", rumours, leaks,
+  reports of unannounced products.
 - Market chatter: daily wraps, "stocks rise/fall", "biggest movers", "stocks to buy/watch", "is X a buy",
   analyst notes, upgrades/downgrades and price targets, valuation pieces, routine fund-holding changes.
 - Listicles, roundups, newsletters, podcasts, videos, live blogs, how-tos, reviews, hands-on pieces, deals and
   discounts, sponsored or promotional content, crypto token shilling and price predictions, celebrity, net
-  worth, lifestyle, sport, local politics, and companies outside tech and finance.
+  worth, lifestyle, sport, local politics, and non-tech consumer-goods M&A (tobacco, food, beverage, apparel,
+  retail, hospitality) unless directly tied to AI, chips, tech, or macro policy.
 - Minor product updates: trivial app/UI tweaks, "now available in X more countries", small partnerships,
   awards, hires below CEO level.
 - Stale news: anything that happened more than a day before the current time, or an anniversary or recap.
@@ -570,8 +649,9 @@ Score each item 1-10:
   a $500M+ deal/funding round or major AI infrastructure financing milestone, earnings and guidance, a court
   ruling or regulator action, large layoffs, a major breach or widespread business-disrupting outage,
   official memory-price or HBM share moves, a material SEC filing, or a major central-bank/macro shift.
-- Companies outside the list above score 8+ for market-moving events: a $5B+ deal, a large IPO, a major
-  outage/breach, or a collapse/bankruptcy. Their routine layoffs, product news and smaller deals score 6 or less.
+- Companies outside the list above score 8+ only for tech, AI, semiconductor, energy/data-center, or
+  financial-system events: a $5B+ tech/finance deal, a large IPO, a major outage/breach, or a bank/fund
+  collapse. Consumer-goods M&A (tobacco, food, retail) and routine corporate news score 5 or less.
 - 7: one concrete new fact a wire can carry when the hour has no 8-10. It still needs the fact in the
   item itself. It is not a home for opinion, a generic price tick, a listicle, or a rewrite.
 - 6: real but minor, niche, or thin. Do not return it.
@@ -595,10 +675,12 @@ as the "why it matters" line:
 - "headline": one factual sentence, at most 140 characters, naming the actor and the key number or decision.
   Copy every number exactly as the item states it (rounding is fine, changing is not). No publisher names,
   no clickbait, no emojis.
-- "why": one sentence, at most 150 characters, starting with a capital letter, on the market or industry
-  consequence the headline does not already state. Do not repeat the headline's words or numbers, add no
-  number the item does not state, and avoid filler like "major", "significant" or "marks a". Use "" only
-  when a second sentence would repeat the headline.
+- "why": one concrete sentence, at most 150 characters, starting with a capital letter, adding a specific fact,
+  benchmark, rival, timeline, mechanism, or direct consequence grounded in the item that the headline does not
+  state. NEVER write generic textbook definitions ("central bank rate changes alter borrowing costs",
+  "bilateral trade pacts redefine tariffs", "spot prices impact component margins", "sets a regulatory
+  precedent", "targets advanced reasoning to maintain competitive edge"). Add no number the item does not
+  state. Use "" whenever the item itself gives no concrete second fact beyond the headline.
 - "entity": the main company, lab or topic (e.g. "Nvidia", "Fed", "OpenAI").
 - "category": one of {", ".join(CATEGORIES)}.
 
@@ -611,6 +693,9 @@ List only items scoring 7 or more, best first, at most 8. Use {{"picks": []}} wh
 def build_user_prompt(
     items: list[Candidate], sent: list[SentStory], now: datetime,
     possible_updates: dict[Candidate, tuple[int, list[str]]] | None = None,
+    *,
+    corroboration: dict[Candidate, list[str]] | None = None,
+    fused_summaries: dict[Candidate, str] | None = None,
 ) -> str:
     lines = [f"Current time (UTC): {now:%Y-%m-%d %H:%M}", "", "ALREADY SENT (newest first):"]
     if sent:
@@ -622,14 +707,21 @@ def build_user_prompt(
     lines += ["", "NEW ITEMS:"]
     for index, item in enumerate(items, 1):
         title = clean_title(item.title)[:180]
-        summary = " ".join((item.summary or "").split())
+        summary = (fused_summaries or {}).get(item) or _strip_overlapping_lead(title, item.summary)
         extra = ""
-        if summary and not similar(title_tokens(summary[:200]), title_tokens(title)):
-            extra = f" | {summary[:160]}"
+        if summary:
+            extra = f" | {summary[:340]}"
+        outlets = (corroboration or {}).get(item)
+        if outlets and len(outlets) >= 2:
+            extra += f" [{len(outlets)} sources: {', '.join(outlets[:3])}]"
         hint = (possible_updates or {}).get(item)
         if hint:
             extra += f" (possible update of S{hint[0]}; new: {', '.join(hint[1])[:60]})"
-        lines.append(f"N{index} [{item.source[:40]}] {title}{extra}")
+        age_tag = ""
+        if item.published_at is not None:
+            age_mins = max(0, int((now - item.published_at).total_seconds() // 60))
+            age_tag = f" ({age_mins}m ago)" if age_mins < 90 else f" ({age_mins // 60}h ago)"
+        lines.append(f"N{index} [{item.source[:40]}]{age_tag} {title}{extra}")
     return "\n".join(lines)
 
 
@@ -726,15 +818,15 @@ def ask_model(
 ) -> tuple[str, dict]:
     if not config.token:
         raise ModelUnavailable("no LLM_API_KEY")
+    deadline = time.monotonic() + MODEL_TIME_BUDGET
     models = list(config.models)
-    if config.auto_models:
+    if config.auto_models and deadline - time.monotonic() > 25:
         models = list(dict.fromkeys(_listed_models(config) + models))
     if skip:
         # Try models that failed recently last, so one slow or overloaded model does not cost every run a minute.
         models = [m for m in models if m not in skip] + [m for m in models if m in skip]
     call = _call_gemini if _is_gemini(config) else _call_openai_compatible
     last_error = "no model tried"
-    deadline = time.monotonic() + MODEL_TIME_BUDGET
 
     def bounded() -> EditorConfig:
         # Half the time left per request, since one call may post twice (the thinkingLevel retry).
@@ -770,6 +862,8 @@ def ask_model(
         except ValueError as error:
             last_error = f"{model}: bad reply ({type(error).__name__})"
             LOG.warning("Editor model %s gave an unreadable reply.", model)
+            if on_failure:
+                on_failure(model)
     raise ModelUnavailable(last_error)
 
 
@@ -915,7 +1009,7 @@ def choose(
         ))
     picks.sort(key=lambda p: p.score, reverse=True)
     if eligible_out is not None:
-        eligible_out.extend(picks)
+        eligible_out.extend(p for p in picks if p.score >= config.min_score or _concrete_floor(p))
     return _cap_wire_picks(picks, config, room_today, sent_this_hour, floor_score)
 
 
@@ -928,9 +1022,10 @@ def _cap_wire_picks(
     """
     breaking = [p for p in picks if p.score >= config.min_score]
     daily_limit = max(0, min(config.max_per_run, room_today))
+    quiet_floor = min(QUIET_ROOM_FLOOR, max(0, config.max_per_day - 3))
     if breaking:
         hourly_left = max(0, HOURLY_BREAKING_CAP - max(0, sent_this_hour))
-        if room_today <= QUIET_ROOM_FLOOR:
+        if room_today <= quiet_floor:
             hourly_left = min(hourly_left, 0 if sent_this_hour else 1)
         limit = min(daily_limit, hourly_left)
         pool = breaking
@@ -953,7 +1048,8 @@ def _concrete_floor(pick: Pick) -> bool:
     if editor_junk_reason(pick.candidate):
         return False
     title = clean_title(pick.candidate.title)
-    return has_hard_facts(title) or bool(RULE_EVENT.search(title))
+    probe = f"{title} {(pick.candidate.summary or '')[:300]} {pick.headline}"
+    return has_hard_facts(probe) or bool(RULE_EVENT.search(probe))
 
 
 def numbers_grounded(written: str, source: str) -> bool:
@@ -991,9 +1087,38 @@ def _floats(numbers: set[str]) -> list[float]:
     return values
 
 
+_TEXTBOOK_WHY_FILLER = re.compile(
+    r"\b(?:alter(?:s|ing)? borrowing costs|"
+    r"sets? a (?:severe |new |major )?regulatory precedent|"
+    r"directly impacts? component margins|"
+    r"redefine(?:s|ing)? import tariffs|"
+    r"maintain(?:s|ing)? [\w'’]+(?:\s+\w+){0,2} competitive (?:edge|position|advantage)|"
+    r"expands? (?:foreign )?semiconductor manufacturing footprint|"
+    r"signals? (?:growing|increasing|rising) (?:demand|pressure|competition)|"
+    r"highlights? (?:growing|increasing|rising) (?:demand|pressure|concerns|scrutiny)|"
+    r"underscores? (?:broader|growing) (?:concerns|demand|momentum))\b",
+    re.I,
+)
+
+
+def _clean_why(headline: str, why: str) -> str:
+    clean = (why or "").strip()
+    if not clean:
+        return ""
+    h_toks = title_tokens(headline)
+    w_toks = title_tokens(clean)
+    if h_toks and w_toks:
+        overlap = len(h_toks & w_toks) / min(len(h_toks), len(w_toks))
+        if overlap >= 0.70 and not _numbers(clean) - _numbers(headline):
+            return ""
+    if _TEXTBOOK_WHY_FILLER.search(clean) and not _numbers(clean):
+        return ""
+    return clean
+
+
 def _grounded(pick: Pick) -> Pick:
     source = f"{pick.candidate.title} {pick.candidate.summary}"
-    headline, why = pick.headline, pick.why
+    headline, why = pick.headline, _clean_why(pick.headline, pick.why)
     body = headline[len("Update: "):] if pick.update and headline.startswith("Update: ") else headline
     if not numbers_grounded(body, source):
         LOG.warning("Editor headline changed a number; using the source headline instead.")
@@ -1008,7 +1133,8 @@ def to_alert(pick: Pick, url: str) -> Alert:
     pick = _grounded(pick)
     line = pick.headline.rstrip(".")
     if pick.why:
-        line = f"{line}. {pick.why}"
+        sep = " " if line.endswith(("…", "!", "?")) else ". "
+        line = f"{line}{sep}{pick.why}"
     return Alert(
         title=line,
         url=url,
@@ -1029,24 +1155,27 @@ def to_alert(pick: Pick, url: str) -> Alert:
 _RX = lambda pattern: re.compile(pattern, re.I)  # noqa: E731
 RULE_ENTITIES = {
     "Nvidia": r"nvidia|\bnvda\b|jensen huang", "AMD": r"\bamd\b|advanced micro", "Intel": r"\bintel\b",
-    "TSMC": r"\btsmc\b|taiwan semiconductor", "Broadcom": r"broadcom", "Micron": r"\bmicron\b",
-    "SK Hynix": r"hynix", "Samsung": r"samsung", "SanDisk": r"sandisk", "Western Digital": r"western digital",
+    "TSMC": r"\btsmc\b|taiwan semiconductor", "Broadcom": r"broadcom|\bavgo\b", "Micron": r"\bmicron\b|\bmu\b",
+    "SK Hynix": r"hynix", "Samsung": r"samsung", "SanDisk": r"sandisk|\bsndk\b", "Western Digital": r"western digital|\bwdc\b",
     "ASML": r"\basml\b", "Qualcomm": r"qualcomm", "Arm": r"\barm holdings\b", "Microsoft": r"microsoft|\bazure\b",
-    "Google": r"google|alphabet|gemini|deepmind|waymo", "Amazon": r"amazon|\baws\b", "Meta": r"\bmeta\b|facebook|instagram|whatsapp",
+    "Google": r"google|alphabet|gemini|deepmind|waymo", "Amazon": r"amazon|\baws\b|\bamzn\b", "Meta": r"\bmeta\b|facebook|instagram|whatsapp",
     "Apple": r"\bapple\b|iphone", "Alibaba": r"alibaba|\bqwen\b", "Tesla": r"tesla|elon musk", "OpenAI": r"openai|chatgpt|sam altman",
     "Anthropic": r"anthropic|\bclaude\b", "xAI": r"\bxai\b|\bgrok\b", "DeepSeek": r"deepseek", "Moonshot AI": r"moonshot|\bkimi\b",
     "Zhipu AI": r"zhipu|\bglm-", "ByteDance": r"bytedance|tiktok", "Thinking Machines Lab": r"thinking machines",
-    "Oracle": r"\boracle\b", "Fed": r"\bfed\b|federal reserve|fomc|powell", "US Inflation": r"\bu\.?s\.? (?:cpi|inflation|pce)|consumer price",
+    "Oracle": r"\boracle\b", "CoreWeave": r"coreweave", "Databricks": r"databricks", "SpaceX": r"spacex|starlink",
+    "SoftBank": r"softbank", "Fed": r"\bfed\b|federal reserve|fomc|powell", "US Inflation": r"\bu\.?s\.? (?:cpi|inflation|pce)|consumer price",
     "Jobs": r"payrolls|jobs report|unemployment rate", "RBI": r"\brbi\b|reserve bank of india", "ECB": r"\becb\b|european central bank",
-    "Marksans Pharma": r"marksans", "SEBI": r"\bsebi\b",
+    "BoJ": r"\bboj\b|bank of japan", "Marksans Pharma": r"marksans", "SEBI": r"\bsebi\b",
+    "SEC": r"\bsec\b|securities and exchange", "DOJ": r"\bdoj\b|justice department", "FTC": r"\bftc\b", "FDA": r"\busfda\b|\bfda\b",
 }
 RULE_ENTITIES = {name: _RX(pattern) for name, pattern in RULE_ENTITIES.items()}
 RULE_TOPIC = _RX(r"\bai\b|artificial intelligence|chip|semiconductor|\bhbm\b|\bdram\b|\bnand\b|memory price|data cent(?:er|re)|"
                  r"export (?:control|curb|ban|restriction)|antitrust|cyber|breach|ransomware|zero-day|\bipo\b|merger|acquisition|"
                  r"interest rate|rate (?:hike|cut)|\bcpi\b|inflation|treasury|bitcoin|stock market|s&p 500|nasdaq|sensex|nifty")
 RULE_EVENT = _RX(r"\b(?:acquires?|acquired|to (?:buy|acquire)|buys|agrees? to (?:buy|acquire|merge|sell)|takeover|merger deal|"
+                 r"invests?|invested|signs?|signed|partners? with|resigns?|steps? down|settles?|settled|halts?|halted|pauses?|paused|suspends?|suspended|defaults?|"
                  r"launch(?:es|ed)?|unveil(?:s|ed)?|releases?d?|introduc(?:es|ed)|debuts?|rolls out|"
-                 r"rais(?:es|ed) \$|funding round|valued at|files? for (?:an? )?ipo|prices? ipo|"
+                 r"rais(?:es|ed) \$|funding round|valued at|files? for (?:an? )?ipo|prices? ipo|files? form 8-k|"
                  r"sues?|sued|lawsuit|fined?|fines|penalty|bans?|banned|approv(?:es|ed)|clears?|cleared|blocks?|blocked|"
                  r"indict(?:s|ed|ment)?|charged|convicted|rul(?:es|ed|ing)|verdict|loses? (?:\w+ ){0,3}(?:case|fight|appeal|bid)|wins? (?:\w+ ){0,3}(?:case|appeal)|"
                  r"lay(?:s|ing)? off|layoffs?|job cuts|cut(?:s|ting)? (?:\w+ ){0,3}(?:jobs|workforce)|"
@@ -1066,11 +1195,13 @@ RULE_JUNK = _RX(r"deals? and freebies|app deals|price drop|lowest price|discount
                 r"live updates|\bseries\b|\bpodcast|\bquiz|\bhoroscope|\brecipe|\bdeal of the day")
 RULE_SMALL_MONEY = re.compile(r"\$\s?(\d+(?:\.\d+)?)\s?(?:million|mn|m)\b", re.I)
 RULE_MONEY = re.compile(r"\$\s?(\d+(?:\.\d+)?)\s?(billion|bn|b\b|trillion|tn)", re.I)
-TIER1 = _RX(r"reuters|bloomberg|wall street journal|\bwsj\b|financial times|\bcnbc\b|associated press|\bap news|"
-            r"the information|nikkei|techcrunch|the verge|axios|federal reserve|bureau of labor|\bbea\b|\bsec\b|newsroom|"
+TIER1 = _RX(r"reuters|bloomberg|wall street journal|\bwsj\b|financial times|\bft\b|\bcnbc\b|associated press|\bap news|"
+            r"the information|nikkei|techcrunch|the verge|axios|ars technica|semianalysis|south china morning post|\bscmp\b|"
+            r"trendforce|hugging face|aws news|federal reserve|bureau of labor|\bbea\b|\bsec\b|newsroom|"
             r"official|blog|press release|investor relations|openai|anthropic|google|nvidia|microsoft")
 LOW_TIER = _RX(r"富途|futu|marketscreener|inshorts|yugatech|dataconomy|arise|benzinga|investing\.com|seeking alpha|"
-               r"motley fool|zacks|tipranks|gurufocus|stocktwits|msn|yahoo|ndtv|times now|news18|x: |reddit|medium|substack")
+               r"motley fool|zacks|tipranks|gurufocus|stocktwits|msn|yahoo|ndtv|times now|news18|tradingkey|scconline|"
+               r"smbtech|mashable|wccftech|globenewswire|accesswire|ein presswire|x: |reddit|medium|substack")
 
 
 def rule_score(item: Candidate) -> tuple[int, str]:
@@ -1142,9 +1273,32 @@ def _launch_only(title: str) -> bool:
     return bool(events) and all(RULE_LAUNCH.fullmatch(event) for event in events)
 
 
+_ENTITY_CANONICAL = {
+    "alphabet": "google", "google deepmind": "google", "deepmind": "google", "alphabet / google": "google",
+    "federal reserve": "fed", "fomc": "fed", "fed rate": "fed",
+    "aws": "amazon", "amazon web services": "amazon",
+    "meta ai": "meta", "facebook": "meta",
+    "chatgpt": "openai", "claude": "anthropic", "grok": "xai", "tiktok": "bytedance",
+    "qwen": "alibaba", "kimi": "moonshot ai", "reserve bank of india": "rbi",
+    "european central bank": "ecb", "bank of japan": "boj",
+}
+
+
+def _canonical_entity(name: str) -> str:
+    low = name.casefold().strip()
+    return _ENTITY_CANONICAL.get(low, low)
+
+
 def _same_entity(left: str, right: str) -> bool:
     left, right = left.casefold().strip(), right.casefold().strip()
-    return bool(left and right) and (left == right or left in right.split(" / ") or right in left.split(" / "))
+    if not (left and right):
+        return False
+    c_left, c_right = _canonical_entity(left), _canonical_entity(right)
+    if c_left == c_right:
+        return True
+    l_parts = {_canonical_entity(p) for p in left.split(" / ")}
+    r_parts = {_canonical_entity(p) for p in right.split(" / ")}
+    return bool(l_parts & r_parts)
 
 
 def rule_picks(
@@ -1238,16 +1392,23 @@ def _known_failed(memory: NewsMemory) -> list[str]:
 def _prompt_signal(candidate: Candidate) -> int:
     """Cheap rank used only to decide which headlines reach the model. It never sends an alert."""
     title = clean_title(candidate.title)
+    probe = f"{title} {(candidate.summary or '')[:240]}"
     score = 0
     if has_hard_facts(title):
         score += 5
-    if any(pattern.search(title) for pattern in RULE_ENTITIES.values()):
+    elif has_hard_facts(probe):
+        score += 3
+    if RULE_EVENT.search(title):
+        score += 3
+    if candidate.entity or any(pattern.search(title) for pattern in RULE_ENTITIES.values()):
         score += 3
     source = candidate.source or ""
-    if TIER1.search(source):
+    if candidate.verified or candidate.kind in {"filing", "macro", "regulator", "status"}:
+        score += 3
+    elif TIER1.search(source):
         score += 2
     if LOW_TIER.search(source) or candidate.kind == "social":
-        score -= 3
+        score -= 4
     return score
 
 
@@ -1314,11 +1475,14 @@ def review(
     collapsed: list[Candidate] = []
     rejected: list[Candidate] = []
     possible_updates: dict[Candidate, tuple[int, list[str]]] = {}
+    corroboration: dict[Candidate, list[str]] = {}
+    fused_summaries: dict[Candidate, str] = {}
     # Always look back as far as max_window_hours. recent_hours is the fresh band; older hard facts
     # keep reserved seats so they are not crowded out of the 90 lines the model sees.
     lookback = max(window, config.max_window_hours)
     items = fresh_candidates(news, memory, now, lookback, already_sent=already_sent, collapsed=collapsed,
-                             rejected=rejected, possible_updates=possible_updates, recent_hours=window)
+                             rejected=rejected, possible_updates=possible_updates, recent_hours=window,
+                             corroboration=corroboration, fused_summaries=fused_summaries)
     result = EditorResult(considered=len(items), judged=items + collapsed + rejected)
     if not items:
         result.note = "no fresh headlines"
@@ -1340,7 +1504,13 @@ def review(
     skip = frozenset(m for m in candidates_models | set(_known_failed(memory)) if recently_failed(m))
     try:
         model, reply = ask_model(
-            config, SYSTEM_PROMPT, build_user_prompt(items, sent, now, possible_updates), skip=skip,
+            config,
+            SYSTEM_PROMPT,
+            build_user_prompt(
+                items, sent, now, possible_updates,
+                corroboration=corroboration, fused_summaries=fused_summaries,
+            ),
+            skip=skip,
             on_failure=lambda name: memory.set_meta(f"model_failed:{name}", now.isoformat()),
         )
     except ModelUnavailable as error:
@@ -1358,7 +1528,7 @@ def review(
     is_lite = bool(re.search(r"(?:^|[-/])(?:lite|mini|nano)(?:$|[-/])", model))
     if is_lite:
         # A smaller fallback model is looser with the rubric, so it must score one point higher
-        # and does not get the quiet-hour floor.
+        # and does not get the quiet-hour floor; held 7s/8s stay unscreened for full Flash next poll.
         config = replace(config, min_score=min(10, config.min_score + 1))
         floor_score = config.min_score
     eligible: list[Pick] = []
@@ -1370,7 +1540,7 @@ def review(
     # Stories that cleared the bar but lost the hourly or daily cap stay eligible next poll.
     held_ids = {id(pick.candidate) for pick in eligible if id(pick.candidate) not in kept_ids}
     if is_lite and result.raw:
-        # Also keep items a lite model scored at the normal bar but held back for the +1 penalty.
+        # Keep items a lite model scored at the wire floor or normal bar but held back for the +1 penalty.
         by_id = {f"N{index}": item for index, item in enumerate(items, 1)}
         for entry in result.raw:
             if not isinstance(entry, dict):
@@ -1380,7 +1550,9 @@ def review(
                 sc = int(float(entry.get("score", 0)))
             except (TypeError, ValueError, OverflowError):
                 continue
-            if cand is not None and base_min_score <= sc < config.min_score:
+            if cand is not None and WIRE_FLOOR_SCORE <= sc < config.min_score and (
+                sc >= base_min_score or has_hard_facts(clean_title(cand.title)) or bool(RULE_EVENT.search(clean_title(cand.title)))
+            ):
                 held_ids.add(id(cand))
     if held_ids:
         result.judged = [item for item in result.judged if id(item) not in held_ids]

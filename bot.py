@@ -537,21 +537,31 @@ class _ThreadSafeFeedCache:
     """Serialize SQLite HTTP conditional-GET cache access across fetch worker threads."""
 
     def __init__(self, state_path) -> None:
-        self._state_path = state_path
+        self._state = AlertState(state_path)
         self._lock = threading.Lock()
+
+    def close(self) -> None:
+        with self._lock:
+            self._state.db.close()
 
     def get_feed_cache(self, url: str):
         with self._lock:
-            with AlertState(self._state_path) as state:
-                getter = getattr(state, "get_feed_cache", None)
-                return getter(url) if callable(getter) else None
+            getter = getattr(self._state, "get_feed_cache", None)
+            return getter(url) if callable(getter) else None
 
-    def set_feed_cache(self, url: str, etag: str | None, last_modified: str | None, now: datetime) -> None:
+    def get_feed_cache_entry(self, url: str, now: datetime | None = None):
         with self._lock:
-            with AlertState(self._state_path) as state:
-                setter = getattr(state, "set_feed_cache", None)
-                if callable(setter):
-                    setter(url, etag, last_modified, now)
+            getter = getattr(self._state, "get_feed_cache_entry", None)
+            return getter(url, now) if callable(getter) else None
+
+    def set_feed_cache(
+        self, url: str, etag: str | None, last_modified: str | None, now: datetime,
+        *, body: str = "", content_type: str = "",
+    ) -> None:
+        with self._lock:
+            setter = getattr(self._state, "set_feed_cache", None)
+            if callable(setter):
+                setter(url, etag, last_modified, now, body=body, content_type=content_type)
 
 
 def _accepts_http_cache(fn) -> bool:
@@ -567,6 +577,7 @@ def collect(
     *,
     dry_run: bool = False,
 ) -> tuple[list[Candidate | EarningsEvent], int, int]:
+    http_cache = None
     if _accepts_http_cache(get_sources):
         http_cache = (
             _ThreadSafeFeedCache(settings.state_path)
@@ -581,19 +592,23 @@ def collect(
         sources = get_sources(settings)
     candidates = []
     successes = 0
-    with ThreadPoolExecutor(max_workers=settings.fetch_workers) as executor:
-        futures = {executor.submit(fetch, now): name for name, fetch in sources}
-        for future in as_completed(futures):
-            name = futures[future]
-            try:
-                items = future.result()
-                candidates.extend(items)
-                successes += 1
-                LOG.debug("%s yielded %d records.", name, len(items))
-            except Exception as error:
-                status = getattr(getattr(error, "response", None), "status_code", None)
-                detail = f"HTTP {status}" if isinstance(status, int) else type(error).__name__
-                LOG.warning("Source %s failed (%s).", name, detail)
+    try:
+        with ThreadPoolExecutor(max_workers=settings.fetch_workers) as executor:
+            futures = {executor.submit(fetch, now): name for name, fetch in sources}
+            for future in as_completed(futures):
+                name = futures[future]
+                try:
+                    items = future.result()
+                    candidates.extend(items)
+                    successes += 1
+                    LOG.debug("%s yielded %d records.", name, len(items))
+                except Exception as error:
+                    status = getattr(getattr(error, "response", None), "status_code", None)
+                    detail = f"HTTP {status}" if isinstance(status, int) else type(error).__name__
+                    LOG.warning("Source %s failed (%s).", name, detail)
+    finally:
+        if http_cache is not None:
+            http_cache.close()
     total = len(sources)
     if total > 0 and successes * 2 < total:
         LOG.warning("Source health degraded: only %d/%d sources succeeded.", successes, total)
@@ -1933,6 +1948,35 @@ def run_editor(
         def old_bot_sent(candidate: Candidate) -> bool:
             key = f"url:{_digest(_clean_url(candidate.url))}"
             return any(old_state.seen(channel, (key,), now) for channel in channels)
+
+        if settings.sec_user_agent and hasattr(_sources, "fetch_sec_filing_brief"):
+            sec_since = now - timedelta(hours=config.max_window_hours)
+            enriched_news: list[Candidate] = []
+            sec_enriched = 0
+            for item in news:
+                if (
+                    sec_enriched < 6
+                    and item.kind == "filing"
+                    and item.published_at is not None
+                    and item.published_at.utcoffset() is not None
+                    and sec_since <= item.published_at <= now + timedelta(minutes=10)
+                    and len((item.summary or "").strip()) < 100
+                    and not memory.knows(_editor.candidate_keys(item)[0])
+                ):
+                    sec_enriched += 1
+                    try:
+                        brief = _sources.fetch_sec_filing_brief(
+                            item.url,
+                            timeout=min(float(settings.http_timeout), 6.0),
+                            user_agent=settings.sec_user_agent,
+                        )
+                    except Exception:
+                        brief = ""
+                    if brief:
+                        combined = f"{item.summary} — {brief}" if item.summary else brief
+                        item = replace(item, summary=combined[:3000])
+                enriched_news.append(item)
+            news = enriched_news
 
         result, items = _editor.review(news, memory, config, now, already_sent=old_bot_sent)
         picks = result.picks

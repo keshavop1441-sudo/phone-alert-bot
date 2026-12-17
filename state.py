@@ -447,7 +447,7 @@ class AlertState:
             self._ntfy_tables()
             self.db.execute("DELETE FROM ntfy_attempts WHERE reserved_at <= ?", (now - 86400,))
             latest, used = self.db.execute(
-                "SELECT MAX(reserved_at), SUM(possibly_sent) FROM ntfy_attempts WHERE sender_hash = ?",
+                "SELECT MAX(reserved_at), SUM(possibly_sent) FROM ntfy_attempts WHERE sender_hash = ? AND possibly_sent = 1",
                 (sender_hash,),
             ).fetchone()
             if latest is not None and now - latest < spacing:
@@ -607,30 +607,52 @@ class AlertState:
                 etag TEXT NOT NULL,
                 last_modified TEXT NOT NULL,
                 updated_at INTEGER NOT NULL,
-                expires_at INTEGER NOT NULL
+                expires_at INTEGER NOT NULL,
+                body TEXT NOT NULL DEFAULT '',
+                content_type TEXT NOT NULL DEFAULT ''
             )
             """
         )
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(feed_http_cache)")}
+        if "body" not in columns:
+            self.db.execute("ALTER TABLE feed_http_cache ADD COLUMN body TEXT NOT NULL DEFAULT ''")
+        if "content_type" not in columns:
+            self.db.execute("ALTER TABLE feed_http_cache ADD COLUMN content_type TEXT NOT NULL DEFAULT ''")
         self.db.execute(
             "CREATE INDEX IF NOT EXISTS feed_http_cache_expires ON feed_http_cache(expires_at)"
         )
 
     def get_feed_cache(self, url: str) -> tuple[str, str]:
+        etag, lm, _body, _ct = self.get_feed_cache_entry(url)
+        return (etag, lm)
+
+    def get_feed_cache_entry(self, url: str, now: datetime | None = None) -> tuple[str, str, str, str]:
         url_hash = _hash(url)
         with self._lock:
             with self.db:
                 self._feed_cache_tables()
-            row = self.db.execute(
-                "SELECT etag, last_modified FROM feed_http_cache WHERE url_hash = ?",
-                (url_hash,),
-            ).fetchone()
+            if now is not None:
+                row = self.db.execute(
+                    "SELECT etag, last_modified, body, content_type FROM feed_http_cache WHERE url_hash = ? AND expires_at > ?",
+                    (url_hash, int(now.timestamp())),
+                ).fetchone()
+            else:
+                row = self.db.execute(
+                    "SELECT etag, last_modified, body, content_type FROM feed_http_cache WHERE url_hash = ?",
+                    (url_hash,),
+                ).fetchone()
         if not row:
-            return ("", "")
-        return (str(row[0] or ""), str(row[1] or ""))
+            return ("", "", "", "")
+        return (str(row[0] or ""), str(row[1] or ""), str(row[2] or ""), str(row[3] or ""))
 
-    def set_feed_cache(self, url: str, etag: str, last_modified: str, now: datetime) -> None:
+    def set_feed_cache(
+        self, url: str, etag: str, last_modified: str, now: datetime,
+        *, body: str = "", content_type: str = "",
+    ) -> None:
         etag_clean = (etag or "").strip()
         lm_clean = (last_modified or "").strip()
+        body_clean = (body or "") if len(body or "") <= 512 * 1024 else ""
+        ct_clean = (content_type or "").strip()[:120]
         now_ts = int(now.timestamp())
         expires_at = int((now + timedelta(days=FEED_CACHE_TTL_DAYS)).timestamp())
         url_hash = _hash(url)
@@ -641,8 +663,8 @@ class AlertState:
                 self.db.execute("DELETE FROM feed_http_cache WHERE expires_at <= ?", (now_ts,))
                 if etag_clean or lm_clean:
                     self.db.execute(
-                        "INSERT OR REPLACE INTO feed_http_cache VALUES (?, ?, ?, ?, ?)",
-                        (url_hash, etag_clean, lm_clean, now_ts, expires_at),
+                        "INSERT OR REPLACE INTO feed_http_cache (url_hash, etag, last_modified, updated_at, expires_at, body, content_type) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (url_hash, etag_clean, lm_clean, now_ts, expires_at, body_clean, ct_clean),
                     )
                 else:
                     self.db.execute("DELETE FROM feed_http_cache WHERE url_hash = ?", (url_hash,))

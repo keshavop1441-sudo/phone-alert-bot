@@ -407,6 +407,21 @@ LOW_QUALITY_PUBLISHERS = frozenset({
     "equiti.com",
     "equiti",
     "indexbox",
+    "tradingkey",
+    "tradingkey.com",
+    "scconline",
+    "scconline.com",
+    "smbtech",
+    "smbtech.au",
+    "globenewswire",
+    "accesswire",
+    "ein presswire",
+    "wccftech",
+    "marketscreener",
+    "inshorts",
+    "yugatech",
+    "dataconomy",
+    "stocktwits",
 })
 SPECULATIVE_EVENT = re.compile(
     r"\b(?:in talks(?: to)?|exploring|considering|weighing|mulls?|eyes?|eyeing|"
@@ -3818,7 +3833,7 @@ _EDITOR_JUNK_PATTERNS = (
         r"\b(?:no-brainer|screaming|strong) buy\b|\bmillionaire[- ]maker\b|\bmake you (?:rich|a millionaire)\b|"
         r"\bretire (?:rich|early)\b|\bpassive income\b|\bdividend (?:stocks?|aristocrats?|kings?)\b|"
         r"\b(?:undervalued|overvalued|cheap) (?:\w+\s+)?stocks?\b|\bstock (?:forecast|prediction)\b|"
-        r"^better\b|\bbetter (?:ai |tech |chip |dividend |growth |value )?(?:stock|buy)\b|\bbuy,? (?:sell|hold),? or (?:sell|hold)\b",
+        r"\bbetter (?:ai |tech |chip |dividend |growth |value )?(?:stock|buy|investment|pick)\b|\bbuy,? (?:sell|hold),? or (?:sell|hold)\b",
         re.I,
     )),
     ("listicle", re.compile(
@@ -3841,6 +3856,7 @@ _EDITOR_JUNK_PATTERNS = (
     ("preview", re.compile(
         r"\bwhat to (?:expect|watch|know)\b|\bwhat you need to know\b|\bthings to (?:know|watch)\b|"
         r"\b(?:earnings|results|fomc|fed|cpi|jobs report|ipo) preview\b|^preview\b|\bweek ahead\b|\bday ahead\b|"
+        r"\bto report (?:\w+\s+){0,2}earnings\b|\bas market focuses on\b|\bsets (?:\w+\s+){0,3}earnings (?:call )?date\b|"
         r"\bahead of (?:\w+\s+){0,4}(?:earnings|results|report|decision|meeting|print|data|ipo|launch|"
         r"announcement|event|keynote|testimony|speech|minutes)\b|"
         r"\bstocks? (?:making|moving) (?:the )?(?:biggest )?moves\b|\bstock market today\b|"
@@ -3872,6 +3888,11 @@ _EDITOR_JUNK_PATTERNS = (
         r"\broyal family\b|\bzodiac\b",
         re.I,
     )),
+    ("shareholder notice", re.compile(
+        r"\b(?:investor alert|shareholder (?:alert|notice|reminder)|class action (?:deadline|lawsuit notice)|"
+        r"law firm reminds|encourages investors with losses)\b",
+        re.I,
+    )),
 )
 _EDITOR_CREDIT_RATING = re.compile(r"\b(?:moody['’]?s|fitch|s&p global ratings|credit rating|sovereign)\b", re.I)
 # A hard number (8%, 25 bps, $5.5 billion) means a reported fact, not a preview or explainer.
@@ -3881,7 +3902,8 @@ _EDITOR_HARD_FACT = re.compile(
 _EDITOR_SELLS_SHARES = re.compile(r"\b(?:sells?|sold|selling)\b.{0,40}\b(?:stocks?|shares|stake)\s+to\s+buy\b", re.I)
 _EDITOR_SAID = re.compile(r"\b(?:says|said|warns|tells)\b", re.I)
 _EDITOR_REAL_PREVIEW = re.compile(
-    r"\bwhat to (?:expect|watch|know)\b|\bpreview\b|\b(?:week|day) ahead\b|\bstock market today\b|\bmovers\b|\bmoves\b", re.I,
+    r"\bwhat to (?:expect|watch|know)\b|\bpreview\b|\b(?:week|day) ahead\b|\bstock market today\b|\bmovers\b|\bmoves\b|"
+    r"\bto report (?:\w+\s+){0,2}earnings\b|\bas market focuses on\b|\bsets (?:\w+\s+){0,3}earnings (?:call )?date\b", re.I,
 )
 
 
@@ -3902,7 +3924,7 @@ def editor_junk_reason(candidate: Candidate) -> str:
     if len(title) < 20:
         title = raw
     if _EDITOR_JUNK_PREFIX.search(title) or _EDITOR_WIRE_FEATURE.search(title) or _EDITOR_JUNK_SUFFIX.search(raw):
-        if not (re.match(r"(?:live|watch|video)\s*[:|]", title, re.I) and _EDITOR_HARD_FACT.search(title)):
+        if not (re.match(r"(?:live|watch|video|insight)\s*[:|-]", title, re.I) and _EDITOR_HARD_FACT.search(title)):
             return "opinion or format piece"
     if candidate.kind != "social" and title.rstrip(" .\"'’”").endswith("?"):
         return "question headline"

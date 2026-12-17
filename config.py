@@ -35,7 +35,7 @@ WATCHLIST = {
 
 ENTITIES = tuple(dict.fromkeys((
     *WATCHLIST.values(), "OpenAI", "Anthropic", "Thinking Machines Lab", "xAI",
-    "DeepSeek", "Moonshot AI", "Zhipu AI", "ByteDance",
+    "DeepSeek", "Moonshot AI", "Zhipu AI", "ByteDance", "Marksans Pharma",
     "Jim Cramer", "Michael Burry", "Donald Trump", "US Inflation", "Fed Rate", "AI Policy", "Memory Prices",
 )))
 
@@ -104,6 +104,7 @@ ENTITY_INPUT_ALIASES = {
     "memory prices": "Memory Prices",
     "memory price": "Memory Prices",
     "dram prices": "Memory Prices",
+    "marksans": "Marksans Pharma",
 }
 
 SOCIAL_ACCOUNTS = {

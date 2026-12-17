@@ -875,6 +875,50 @@ class WirePaceTests(MemoryCase):
         reply = {"picks": [{"id": "N1", "score": 7, "entity": "OpenAI", "headline": item.title}]}
         self.assertEqual(choose(reply, [item], [], self.config, 36, NOW), [])
 
+    def test_non_concrete_seven_is_screened_not_held_in_loop(self):
+        item = news("OpenAI executives discuss how the industry could evolve this year")
+        reply = {"picks": [{"id": "N1", "score": 7, "entity": "OpenAI", "headline": item.title}]}
+        with patch.object(editor, "ask_model", return_value=("gemini-3.6-flash", reply)):
+            result, _shown = editor.review([item], self.memory, self.config, NOW)
+        self.assertEqual(result.picks, [])
+        self.assertIn(item, result.judged)
+
+    def test_primary_wire_wins_cluster_over_newer_low_tier_blog_and_corroborates(self):
+        reuters = news(
+            "Fed raises benchmark interest rate by 25 bps to 4.25 percent",
+            source="Reuters",
+            url="https://reuters.com/fed-rate",
+            minutes_ago=25,
+            summary="Fed raises benchmark interest rate by 25 bps to 4.25 percent. Two governors dissented in favor of holding steady.",
+        )
+        blog = news(
+            "Fed raises benchmark interest rate by 25 bps to 4.25 percent",
+            source="RandomBlog",
+            url="https://randomblog.example/fed-rate",
+            minutes_ago=5,
+        )
+        collapsed = []
+        corr = {}
+        picked = fresh_candidates([blog, reuters], self.memory, NOW, 3, collapsed=collapsed, corroboration=corr)
+        self.assertEqual(picked, [reuters])
+        self.assertEqual(collapsed, [blog])
+        self.assertIn("Reuters", corr[reuters])
+        prompt = editor.build_user_prompt(picked, [], NOW, corroboration=corr)
+        self.assertIn("Two governors dissented", prompt)
+        self.assertIn("2 sources:", prompt)
+
+    def test_textbook_filler_why_is_cleared_and_entity_aliases_match(self):
+        item = news("Bank of England holds interest rates at 4% in a close decision")
+        pick = editor.Pick(
+            item, 8, "Bank of England", "Macro", item.title,
+            "Central bank policy adjustments alter borrowing costs across the economy.", False,
+        )
+        alert = editor.to_alert(pick, item.url)
+        self.assertEqual(alert.summary, "")
+        self.assertTrue(editor._same_entity("Alphabet", "Google DeepMind"))
+        self.assertTrue(editor._same_entity("Federal Reserve", "Fed"))
+        self.assertTrue(editor._same_entity("AWS", "Amazon"))
+
 
 if __name__ == "__main__":
     unittest.main()

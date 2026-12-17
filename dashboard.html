@@ -1098,14 +1098,15 @@
         const single = lines[0];
         const dash = single.match(/^(.{12,}?)\s+[—–]\s+(\S.+)$/);
         if (dash) return { headline: dash[1].trim(), detail: dash[2].trim() };
-        for (let i = 24; i < single.length - 2; i++) {
+        const abbrevRe = /^(?:[A-Z]\.|U\.S\.(?:A\.)?|U\.K\.|E\.U\.|S\.E\.C\.|Inc\.|Corp\.|Ltd\.|Co\.|Mr\.|Mrs\.|Ms\.|Dr\.|Sen\.|Rep\.|Gov\.|Pres\.|Jan\.|Feb\.|Mar\.|Apr\.|Jun\.|Jul\.|Aug\.|Sep\.|Sept\.|Oct\.|Nov\.|Dec\.|St\.|No\.|vs\.)$/i;
+        for (let i = 16; i < single.length - 2; i++) {
           const ch = single[i];
           if (ch !== "." && ch !== "!" && ch !== "?") continue;
           if (single[i + 1] !== " ") continue;
           const rest = single.slice(i + 2);
-          if (!/^[A-Z][A-Za-z]/.test(rest)) continue;
+          if (!/^(?:[A-Z](?:[A-Za-z.]|\s)|["“'\d$€£₹])/.test(rest)) continue;
           const token = single.slice(0, i + 1).trim().split(/\s+/).pop() || "";
-          if (/^(?:[A-Z]\.|U\.S\.|U\.K\.|E\.U\.)$/.test(token)) continue;
+          if (abbrevRe.test(token)) continue;
           return { headline: single.slice(0, i + 1).trim(), detail: rest.trim() };
         }
         return { headline: single, detail: "" };
@@ -1145,7 +1146,10 @@
         el.statCritical.textContent = String(crit);
         el.statCleared.textContent = String(cleared);
         if (state.alerts.length > 0 && state.view === "active") {
-          el.statLatest.textContent = formatRelative(state.alerts[0].sent_at);
+          state.latestSentAt = state.alerts[0].sent_at;
+        }
+        if (state.latestSentAt && n > 0) {
+          el.statLatest.textContent = formatRelative(state.latestSentAt);
         } else if (n === 0) {
           el.statLatest.textContent = "Quiet";
         }
@@ -1457,6 +1461,9 @@
           state.categories = Array.isArray(data.categories) ? data.categories : [];
           state.counts = data.counts || { active: 0, critical: 0, cleared: 0 };
           state.keepHours = data.keep_hours || 24;
+          if (state.category !== "ALL" && !state.categories.some((c) => c.name === state.category)) {
+            state.category = "ALL";
+          }
           state.loaded = true;
           updateStatusUI(data.stream);
           render();
@@ -1518,6 +1525,9 @@
 
       function maybeDesktopNotify(alert) {
         if (!state.desktopNotify || !("Notification" in window) || Notification.permission !== "granted") {
+          return;
+        }
+        if (alert.sent_at && Date.now() / 1000 - alert.sent_at > 600) {
           return;
         }
         try {
@@ -1635,6 +1645,8 @@
         } else if (ev.key === "d" && cards[state.focusedIndex]) {
           ev.preventDefault();
           const card = cards[state.focusedIndex];
+          const item = filteredAlerts()[state.focusedIndex];
+          if (state.view === "cleared" && item && item.deleted_remotely) return;
           markDone(card.dataset.id, state.view === "cleared", card, state.view === "cleared" ? "Restored to inbox" : "Marked done");
         } else if ((ev.key === "o" || ev.key === "Enter") && cards[state.focusedIndex]) {
           const link = cards[state.focusedIndex].querySelector("a.link-btn");

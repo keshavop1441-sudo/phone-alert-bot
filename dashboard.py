@@ -288,7 +288,7 @@ class DashboardStore:
                 return None
             if undo:
                 self.db.execute(
-                    "UPDATE alerts SET dismissed_at = NULL WHERE id = ?",
+                    "UPDATE alerts SET dismissed_at = NULL, dashboard_deleted = 0 WHERE id = ? AND deleted_remotely_at IS NULL",
                     (alert_id,),
                 )
             else:
@@ -340,7 +340,7 @@ class DashboardStore:
         placeholders = ",".join("?" for _ in clean_ids)
         with self._lock, self.db:
             cur = self.db.execute(
-                f"UPDATE alerts SET dismissed_at = NULL WHERE id IN ({placeholders}) AND deleted_remotely_at IS NULL",
+                f"UPDATE alerts SET dismissed_at = NULL, dashboard_deleted = 0 WHERE id IN ({placeholders}) AND deleted_remotely_at IS NULL",
                 clean_ids,
             )
             return int(cur.rowcount or 0)
@@ -518,7 +518,7 @@ class NtfySubscriber:
                 self._last_sync_at = now
         self.broker.publish("status", self.status_snapshot())
 
-    def handle_ndjson_line(self, raw_line: str) -> bool:
+    def handle_ndjson_line(self, raw_line: str, *, emit_alert: bool = True) -> bool:
         line = raw_line.strip()
         if not line:
             return False
@@ -543,7 +543,8 @@ class NtfySubscriber:
             with self._lock:
                 self._last_sync_at = time.time()
             if alert is not None and is_new and not alert["dismissed"] and alert["expires_in_seconds"] > 0:
-                self.broker.publish("alert", alert)
+                if emit_alert:
+                    self.broker.publish("alert", alert)
                 return True
             return False
         if event in {"message_delete", "message_clear"}:
@@ -561,13 +562,13 @@ class NtfySubscriber:
         new_count = 0
         try:
             with self._session_factory() as session:
-                resp = session.get(url, headers=self._headers(), timeout=POLL_TIMEOUT)
+                resp = session.get(url, headers=self._headers(), timeout=POLL_TIMEOUT, allow_redirects=False)
                 if resp.status_code != 200:
                     err = f"ntfy returned HTTP {resp.status_code}"
                     self._set_status("error", error=err)
                     return {"ok": False, "new_count": 0, "error": err}
                 for line in resp.text.splitlines():
-                    if self.handle_ndjson_line(line):
+                    if self.handle_ndjson_line(line, emit_alert=False):
                         new_count += 1
         except requests.RequestException:
             err = "Could not reach ntfy server."
@@ -593,7 +594,7 @@ class NtfySubscriber:
                 if self.ntfy_token:
                     headers["Authorization"] = f"Bearer {self.ntfy_token}"
                 with self._session_factory() as session:
-                    session.delete(url, headers=headers, timeout=DELETE_TIMEOUT)
+                    session.delete(url, headers=headers, timeout=DELETE_TIMEOUT, allow_redirects=False)
             except (ValueError, requests.RequestException):
                 pass
 
@@ -639,19 +640,27 @@ class NtfySubscriber:
                         headers=self._headers(),
                         stream=True,
                         timeout=(10.0, STREAM_READ_TIMEOUT),
+                        allow_redirects=False,
                     ) as resp:
                         with self._lock:
                             self._active_response = resp
                         if resp.status_code != 200:
                             self._set_status("reconnecting", error=f"Stream returned HTTP {resp.status_code}.")
                         else:
-                            first_connect = False
-                            backoff = 2.0
+                            saw_event = False
                             for raw in resp.iter_lines(decode_unicode=True):
                                 if self._stop.is_set():
                                     break
                                 if raw:
+                                    saw_event = True
+                                    first_connect = False
+                                    backoff = 2.0
                                     self.handle_ndjson_line(raw)
+                            if not self._stop.is_set():
+                                self._set_status(
+                                    "reconnecting",
+                                    error="" if saw_event else "Stream closed unexpectedly; reconnecting.",
+                                )
             except requests.RequestException:
                 if not self._stop.is_set():
                     self._set_status("reconnecting", error="Connection paused; retrying automatically.")
@@ -723,7 +732,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             length = int(raw_len)
         except ValueError:
             return b""
-        if length <= 0 or length > 65536:
+        if length <= 0:
+            return b""
+        if length > 65536:
+            self.close_connection = True
             return b""
         return self.rfile.read(length)
 

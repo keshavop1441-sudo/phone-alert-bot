@@ -1126,7 +1126,7 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(items[0].entity, "Alphabet / Google")
         self.assertEqual(items[0].source, "Gemini API Changelog")
         self.assertTrue(items[0].verified)
-        self.assertEqual(items[0].published_at, datetime(2026, 11, 24, 0, 0, tzinfo=UTC))
+        self.assertEqual(items[0].published_at, datetime(2026, 11, 24, 12, 0, tzinfo=UTC))
         self.assertEqual(items[0].url, "https://ai.google.dev/gemini-api/docs/changelog#11-24-2026")
         self.assertEqual(items[1].title, "Gemini API: Tool retrieval (Preview)")
         self.assertEqual(items[2].published_at, datetime(2026, 11, 23, 23, 59, tzinfo=UTC))
@@ -1597,7 +1597,9 @@ class SourceTests(unittest.TestCase):
 
                 self.assertEqual(len(first_items), 1)
                 self.assertEqual(first_items[0].title, "Nvidia unveils Rubin GPU")
-                self.assertEqual(second_items, [])
+                # HTTP 304 replays cached feed entries so held/unscreened stories are not lost next poll.
+                self.assertEqual(len(second_items), 1)
+                self.assertEqual(second_items[0].title, "Nvidia unveils Rubin GPU")
                 self.assertEqual(len(third_items), 1)
                 self.assertEqual(third_items[0].title, "Nvidia raises full-year guidance")
 
@@ -1626,7 +1628,8 @@ class SourceTests(unittest.TestCase):
                     hf_first = feeds["Hugging Face: Qwen"](NOW)
                     hf_second = feeds["Hugging Face: Qwen"](NOW + timedelta(minutes=10))
                 self.assertEqual(len(hf_first), 1)
-                self.assertEqual(hf_second, [])
+                self.assertEqual(len(hf_second), 1)
+                self.assertEqual(hf_second[0].title, "Alibaba publishes Qwen4")
                 self.assertEqual(mock_get.call_args_list[1].kwargs["headers"], {"If-None-Match": '"hf-qwen-1"'})
                 self.assertEqual(
                     state.get_feed_cache("https://huggingface.co/api/models?author=Qwen"),

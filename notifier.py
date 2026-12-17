@@ -1738,7 +1738,7 @@ def _new_ntfy_sequence_id() -> str:
 
 
 # Old-alert deletes share the send spacing; cap their wall time so a run never nears the job timeout.
-NTFY_CLEANUP_BUDGET_SECONDS = 60
+NTFY_CLEANUP_BUDGET_SECONDS = 20
 
 
 def _ntfy_message_url(topic_url: str, seq_id: str) -> str:
@@ -2083,7 +2083,8 @@ class Notifier:
             delete_url.encode("ascii")
             headers["X-Sequence-ID"] = seq_id
             headers["X-Actions"] = _ntfy_actions(delete_url, self.settings.ntfy_token)
-            body = _ntfy_body(alert).encode("utf-8")
+            body_text = _ntfy_body(alert).strip() or _one_line(alert.title, NTFY_BODY_MAX_CHARS)
+            body = body_text.encode("utf-8")
         except (UnicodeEncodeError, ValueError):
             raise DeliveryError("ntfy alert could not be formatted.", uncertain=False, per_alert=True) from None
 
@@ -2175,7 +2176,9 @@ class Notifier:
                         deleted += 1
                         continue
                     failed += 1
-                    if status == 429:
+                    if status in {401, 403, 429}:
+                        if status in {401, 403}:
+                            state.reject_ntfy_attempt(attempt)
                         break
                     if 400 <= status < 500:
                         state.reject_ntfy_attempt(attempt)

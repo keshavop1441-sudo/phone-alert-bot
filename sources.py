@@ -14,6 +14,7 @@ from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from functools import partial
 from hashlib import sha256
+from email.utils import parsedate_to_datetime
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
@@ -130,6 +131,9 @@ REUTERS_NEWS_GROUPS = (
             ("Nvidia", '"Nvidia" OR "NVDA"'),
             ("AMD", '"AMD"'),
             ("Intel", '"Intel"'),
+            ("TSMC", '"TSMC" OR "Taiwan Semiconductor"'),
+            ("Broadcom", '"Broadcom"'),
+            ("ASML", '"ASML"'),
             ("Micron", '"Micron"'),
             ("SK Hynix", '"SK Hynix"'),
             ("Samsung", '"Samsung"'),
@@ -140,6 +144,8 @@ REUTERS_NEWS_GROUPS = (
             ("Meta", '"Meta"'),
             ("OpenAI", '"OpenAI"'),
             ("Anthropic", '"Anthropic"'),
+            ("xAI", '"xAI" OR "Grok"'),
+            ("ByteDance", '"ByteDance" OR "TikTok"'),
             ("Thinking Machines Lab", '"Thinking Machines" OR "Mira Murati"'),
             ("DeepSeek", '"DeepSeek"'),
             ("Alibaba", '"Alibaba" OR "Qwen"'),
@@ -148,8 +154,9 @@ REUTERS_NEWS_GROUPS = (
     (
         "Reuters: Macro, Trump & Policy",
         (
-            ("Fed Rate", '"Federal Reserve" OR "FOMC" OR "Jerome Powell"'),
-            ("US Inflation", '"inflation" OR "CPI" OR "PCE" OR "PPI"'),
+            ("Fed Rate", '"Federal Reserve" OR "FOMC" OR "Jerome Powell" OR "Reserve Bank of India" OR "RBI" OR "ECB" OR "Bank of Japan"'),
+            ("US Inflation", '"inflation" OR "CPI" OR "PCE" OR "PPI" OR "nonfarm payrolls" OR "India GDP"'),
+            ("Marksans Pharma", '"Marksans Pharma"'),
             ("Donald Trump", '"Trump"'),
             ("AI Policy", '"export controls" OR "chip ban" OR "AI regulation" OR "data centers"'),
             ("Michael Burry", '"Michael Burry"'),
@@ -279,10 +286,10 @@ MACRO_AND_VOICE_NEWS_GROUPS = (
     (
         "Inflation & Fed",
         (
-            ("US Inflation", '"US inflation" OR "U.S. inflation" OR "CPI" OR "Consumer Price Index" OR "PCE inflation" OR "Core PCE" OR "PPI"'),
-            ("Fed Rate", '"Federal Reserve" OR "FOMC" OR "Fed rate" OR "Jerome Powell" OR "Fed Chair"'),
+            ("US Inflation", '"US inflation" OR "U.S. inflation" OR "CPI" OR "Consumer Price Index" OR "PCE inflation" OR "Core PCE" OR "PPI" OR "nonfarm payrolls" OR "India CPI" OR "India GDP"'),
+            ("Fed Rate", '"Federal Reserve" OR "FOMC" OR "Fed rate" OR "Jerome Powell" OR "Fed Chair" OR "Reserve Bank of India" OR "RBI" OR "SEBI" OR "ECB" OR "Bank of Japan" OR "Marksans Pharma"'),
         ),
-        f"{INFLATION_TRIGGER_TERMS} OR {FED_TRIGGER_TERMS}",
+        f"{INFLATION_TRIGGER_TERMS} OR {FED_TRIGGER_TERMS} OR approval OR USFDA OR repo OR payrolls OR SEBI",
     ),
 )
 SOCIAL_NEWS_GROUPS = (
@@ -451,6 +458,23 @@ def _read_http_cache(http_cache: object | None, cache_key: str) -> tuple[str, st
     return ("", "")
 
 
+def _read_http_cache_entry(http_cache: object | None, cache_key: str, now: datetime) -> tuple[str, str, str, str]:
+    if http_cache is None:
+        return ("", "", "", "")
+    entry_getter = getattr(http_cache, "get_feed_cache_entry", None)
+    if callable(entry_getter):
+        try:
+            with _http_cache_lock:
+                cached = entry_getter(cache_key, now)
+            if isinstance(cached, tuple) and len(cached) == 4:
+                return tuple(str(v or "").strip() if i != 2 else str(v or "") for i, v in enumerate(cached))  # type: ignore[return-value]
+        except Exception as error:
+            LOG.debug("Feed HTTP cache entry read failed (%s).", type(error).__name__)
+            return ("", "", "", "")
+    etag, lm = _read_http_cache(http_cache, cache_key)
+    return (etag, lm, "", "")
+
+
 def _write_http_cache(
     http_cache: object | None, cache_key: str, response: requests.Response, now: datetime,
 ) -> None:
@@ -463,11 +487,29 @@ def _write_http_cache(
     last_modified = str(response.headers.get("Last-Modified") or "").strip()
     if not etag and not last_modified:
         return
+    raw_content = getattr(response, "content", b"")
+    body = ""
+    if isinstance(raw_content, (bytes, bytearray)) and 0 < len(raw_content) <= 512 * 1024:
+        body = raw_content.decode("utf-8", errors="replace")
+    content_type = str(response.headers.get("Content-Type") or "").strip()
     try:
         with _http_cache_lock:
-            setter(cache_key, etag, last_modified, now)
+            try:
+                setter(cache_key, etag, last_modified, now, body=body, content_type=content_type)
+            except TypeError:
+                setter(cache_key, etag, last_modified, now)
     except Exception as error:
         LOG.debug("Feed HTTP cache write failed (%s).", type(error).__name__)
+
+
+def _cached_response(url: str, body: str, content_type: str) -> requests.Response:
+    response = requests.Response()
+    response.status_code = 200
+    response.url = url
+    response._content = body.encode("utf-8")
+    if content_type:
+        response.headers["Content-Type"] = content_type
+    return response
 
 
 def _get_conditional(
@@ -483,8 +525,10 @@ def _get_conditional(
 ) -> requests.Response | None:
     request_headers = dict(headers) if headers else {}
     key = cache_key or url
+    cached_body = ""
+    cached_ct = ""
     if http_cache is not None:
-        etag, last_modified = _read_http_cache(http_cache, key)
+        etag, last_modified, cached_body, cached_ct = _read_http_cache_entry(http_cache, key, now)
         if etag:
             request_headers["If-None-Match"] = etag
         if last_modified:
@@ -499,6 +543,8 @@ def _get_conditional(
     response = _get(url, timeout, **kwargs)
     if http_cache is not None:
         if response.status_code == 304:
+            if cached_body:
+                return _cached_response(url, cached_body, cached_ct)
             return None
         if response.status_code == 200:
             _write_http_cache(http_cache, key, response, now)
@@ -604,23 +650,39 @@ def _post(
     return response
 
 
+_ESCAPED_HTML_TAG_RE = re.compile(r"&lt;\s*/?(?:p|div|br|b|strong|em|i|a|ul|ol|li|table|tr|td|th|span|h[1-6])\b", re.I)
+
+
 class _TextParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
+        self._skip_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list) -> None:
-        if tag in {"br", "p", "li", "div", "tr"}:
+        if tag in {"script", "style"}:
+            self._skip_depth += 1
+        elif not self._skip_depth and tag in {"br", "p", "li", "div", "tr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6"}:
+            self.parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"script", "style"} and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif not self._skip_depth and tag in {"p", "li", "div", "tr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6"}:
             self.parts.append(" ")
 
     def handle_data(self, data: str) -> None:
-        self.parts.append(data)
+        if not self._skip_depth:
+            self.parts.append(data)
 
 
 def _plain(value: str) -> str:
     parser = _TextParser()
-    # Company-specific EDGAR Atom encodes markup inside an HTML summary.
-    parser.feed(unescape(value))
+    text = str(value or "")
+    # Company-specific EDGAR Atom encodes markup inside an HTML summary; unescape only when escaped HTML tags exist.
+    if _ESCAPED_HTML_TAG_RE.search(text):
+        text = unescape(text)
+    parser.feed(text)
     return " ".join("".join(parser.parts).split())
 
 
@@ -653,6 +715,19 @@ def _entry_time(entry) -> datetime | None:
                 return datetime.fromtimestamp(calendar.timegm(stamp), UTC)
             except (ValueError, OverflowError, OSError):
                 continue
+    for field in ("published", "updated", "created"):
+        raw = entry.get(field)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        iso = _iso_datetime(raw.strip())
+        if iso is not None:
+            return iso.astimezone(UTC)
+        try:
+            dt = parsedate_to_datetime(raw.strip())
+            if dt.tzinfo is not None:
+                return dt.astimezone(UTC)
+        except (TypeError, ValueError, OverflowError):
+            continue
     return None
 
 
@@ -692,6 +767,14 @@ def _rss_candidates(response: requests.Response, source: str, *, kind="news", en
         if provider and title.endswith(f" - {provider}"):
             title = title[: -(len(provider) + 3)]
         summary = _plain(entry.get("summary", ""))
+        content_blocks = entry.get("content")
+        if isinstance(content_blocks, list):
+            for block in content_blocks:
+                if isinstance(block, dict) and block.get("value"):
+                    content_text = _plain(block.get("value", ""))
+                    if len(content_text) > len(summary):
+                        summary = content_text
+                    break
         if source.startswith("Google News"):
             # Google commonly repeats the headline in the description and supplies
             # the publication's home page, not a direct article URL.
@@ -729,7 +812,7 @@ def fetch_official_macro(
         parsed = urlsplit(release_url)
         if parsed.scheme != "https" or parsed.hostname not in OFFICIAL_MACRO_HOSTS or parsed.username is not None:
             raise ValueError("Macro release did not link to a supported public agency")
-        response = _get(release_url, min(timeout, 5))
+        response = _get(release_url, min(timeout, 10))
         if response.url and urlsplit(response.url).hostname not in OFFICIAL_MACRO_HOSTS:
             raise ValueError("Macro release redirected outside the supported public agencies")
         return _plain(response.content.decode("utf-8", errors="replace"))
@@ -851,7 +934,7 @@ def fetch_gemini_changelog(
         if section_date > now.date():
             continue
         published = (
-            datetime(section_date.year, section_date.month, section_date.day, 0, 0, tzinfo=UTC)
+            now.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
             if section_date == now.date()
             else datetime(section_date.year, section_date.month, section_date.day, 23, 59, tzinfo=UTC)
         )
@@ -2535,7 +2618,10 @@ def fetch_sec_company(now: datetime, *, ticker: str, cik: int, timeout: float,
                     items.append(candidate)
             continue
         url = f"{directory}/{accession}-index.htm"
-        summary = ", ".join(f"Item {code.strip()}" for code in (codes or "").split(",") if code.strip())
+        raw_codes = codes if isinstance(codes, (list, tuple)) else str(codes or "").split(",")
+        summary = ", ".join(
+            f"Item {str(code).strip()}" for code in raw_codes if isinstance(code, (str, int, float)) and str(code).strip()
+        )
         items.append(_sec_filing(ticker, form, accession, url, stamp, summary))
         if len(items) == 30:
             break
@@ -3176,6 +3262,8 @@ def fetch_trendforce_press(
             published = datetime.strptime(day, "%d %B %Y").replace(tzinfo=_TRENDFORCE_GMT8).astimezone(UTC)
         except ValueError:
             continue
+        if published.astimezone(_TRENDFORCE_GMT8).date() == now.astimezone(_TRENDFORCE_GMT8).date():
+            published = min(now.astimezone(UTC), published + timedelta(hours=18))
         if published > now + timedelta(minutes=5) or published < now - timedelta(minutes=max(max_age_minutes, 24 * 60)):
             continue
         seen.add(href)

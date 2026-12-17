@@ -20,6 +20,12 @@ test("U.S. is not a sentence break", () => {
   assert.equal(split.detail, "The decision covers H100 shipments.");
 });
 
+test("abbreviations do not break headlines and single-letter sentence starters split cleanly", () => {
+  const split = splitHeadlineAndDetail("Nvidia Corp. reports $40B revenue. A second fab opens in Oct. 2026.");
+  assert.equal(split.headline, "Nvidia Corp. reports $40B revenue.");
+  assert.equal(split.detail, "A second fab opens in Oct. 2026.");
+});
+
 test("a stale alerts response cannot replace a newer one is guarded in the page", () => {
   assert.match(html, /alertsLoadGen/);
   assert.match(html, /if \(gen !== alertsLoadGen\) return;/);

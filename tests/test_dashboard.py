@@ -306,6 +306,26 @@ class DashboardHttpTests(unittest.TestCase):
         self.assertIn("event: alert", joined)
         self.assertIn('"id": "live99"', joined)
 
+    def test_remote_delete_cannot_be_undone_and_local_undo_rearms_remote_delete(self) -> None:
+        now = time.time()
+        self.store.upsert_ntfy_message({
+            "id": "r1",
+            "sequence_id": "seq_r1",
+            "time": now - 60,
+            "event": "message",
+            "title": "Nvidia · CHIPS",
+            "message": "Chip shipments jump 40%.",
+        }, now=now)
+        # Local Done -> Undo resets dashboard_deleted so a later remote delete still applies.
+        self.store.mark_done("r1", undo=False, now=now)
+        restored = self.store.mark_done("r1", undo=True, now=now)
+        self.assertFalse(restored["dismissed"])
+        self.assertEqual(self.store.mark_remote_delete("seq_r1", now=now), ["r1"])
+        # Remotely deleted alert cannot be restored by undo.
+        still_cleared = self.store.mark_done("r1", undo=True, now=now)
+        self.assertTrue(still_cleared["dismissed"])
+        self.assertTrue(still_cleared["deleted_remotely"])
+
 
 if __name__ == "__main__":
     unittest.main()
