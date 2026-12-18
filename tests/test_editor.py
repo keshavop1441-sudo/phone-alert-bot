@@ -916,6 +916,30 @@ class WirePaceTests(MemoryCase):
         alert = editor.to_alert(pick, item.url)
         self.assertEqual(alert.summary, "")
         self.assertTrue(editor._same_entity("Alphabet", "Google DeepMind"))
+
+    def test_empty_why_keeps_a_distinct_sentence_from_the_source(self):
+        item = news(
+            "Google launches Gemini Helium AI model that can cut coding costs",
+            summary=(
+                "Google launches Gemini Helium AI model that can cut coding costs. "
+                "The model posts a 40% lower token price than Gemini Pro on the same coding benchmark."
+            ),
+            source="CNBC",
+        )
+        pick = editor.Pick(item, 8, "Google", "AI", item.title, "", False)
+        alert = editor.to_alert(pick, item.url)
+        self.assertIn("40%", alert.title)
+        self.assertIn("40%", alert.summary)
+        self.assertRegex(alert.title, r"^(.{24,}?[.!?])(?:\s+([A-Z][A-Za-z].+))$")
+
+    def test_empty_why_does_not_repeat_the_headline(self):
+        item = news(
+            "Google launches Gemini Helium AI model that can cut coding costs",
+            summary="Google launches Gemini Helium AI model that can cut coding costs.",
+        )
+        pick = editor.Pick(item, 8, "Google", "AI", item.title, "", False)
+        alert = editor.to_alert(pick, item.url)
+        self.assertEqual(alert.summary, "")
         self.assertTrue(editor._same_entity("Federal Reserve", "Fed"))
         self.assertTrue(editor._same_entity("AWS", "Amazon"))
 

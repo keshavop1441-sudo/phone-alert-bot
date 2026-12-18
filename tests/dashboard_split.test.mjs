@@ -26,6 +26,12 @@ test("abbreviations do not break headlines and single-letter sentence starters s
   assert.equal(split.detail, "A second fab opens in Oct. 2026.");
 });
 
+test("a thin card links the source when there is no second sentence", () => {
+  assert.match(html, /createElement\("a"\)/);
+  assert.match(html, /Full report on \$\{domain\}/);
+  assert.match(html, /a\.source-domain:hover/);
+});
+
 test("a stale alerts response cannot replace a newer one is guarded in the page", () => {
   assert.match(html, /alertsLoadGen/);
   assert.match(html, /if \(gen !== alertsLoadGen\) return;/);

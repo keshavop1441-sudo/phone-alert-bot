@@ -680,6 +680,16 @@
       word-break: break-word;
     }
 
+    .card-subcopy a {
+      color: var(--text-secondary);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+
+    .card-subcopy a:hover {
+      color: var(--text-primary);
+    }
+
     .card-footer {
       display: flex;
       flex-wrap: wrap;
@@ -711,6 +721,12 @@
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+      text-decoration: none;
+    }
+
+    a.source-domain:hover {
+      color: var(--text-primary);
+      text-decoration: underline;
     }
 
     .expiry-note {
@@ -1368,9 +1384,15 @@
 
           const domain = extractDomain(item.click_url);
           if (domain) {
-            const domEl = document.createElement("span");
+            const domEl = item.click_url ? document.createElement("a") : document.createElement("span");
             domEl.className = "source-domain";
             domEl.textContent = domain;
+            if (item.click_url) {
+              domEl.href = item.click_url;
+              domEl.target = "_blank";
+              domEl.rel = "noopener noreferrer";
+              domEl.addEventListener("click", onOpenSource);
+            }
             footMeta.appendChild(domEl);
           }
 
@@ -1414,6 +1436,17 @@
             const sub = document.createElement("p");
             sub.className = "card-subcopy";
             sub.textContent = detail;
+            card.append(meta, h3, sub, footer);
+          } else if (domain && item.click_url) {
+            const sub = document.createElement("p");
+            sub.className = "card-subcopy";
+            const sourceLink = document.createElement("a");
+            sourceLink.href = item.click_url;
+            sourceLink.target = "_blank";
+            sourceLink.rel = "noopener noreferrer";
+            sourceLink.textContent = `Full report on ${domain}`;
+            sourceLink.addEventListener("click", onOpenSource);
+            sub.appendChild(sourceLink);
             card.append(meta, h3, sub, footer);
           } else {
             card.append(meta, h3, footer);

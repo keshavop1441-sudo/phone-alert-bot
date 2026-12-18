@@ -680,7 +680,8 @@ as the "why it matters" line:
   state. NEVER write generic textbook definitions ("central bank rate changes alter borrowing costs",
   "bilateral trade pacts redefine tariffs", "spot prices impact component margins", "sets a regulatory
   precedent", "targets advanced reasoning to maintain competitive edge"). Add no number the item does not
-  state. Use "" whenever the item itself gives no concrete second fact beyond the headline.
+  state. Use "" only when the item text has no concrete fact beyond the headline. If it does, why must
+  carry that fact.
 - "entity": the main company, lab or topic (e.g. "Nvidia", "Fed", "OpenAI").
 - "category": one of {", ".join(CATEGORIES)}.
 
@@ -1116,6 +1117,26 @@ def _clean_why(headline: str, why: str) -> str:
     return clean
 
 
+def _fallback_why(headline: str, summary: str) -> str:
+    """One source sentence the headline does not already say, or nothing."""
+    extra = _strip_overlapping_lead(headline, summary)
+    if not extra:
+        return ""
+    sentence = re.split(r"(?<=[.!?])\s+", extra, maxsplit=1)[0].strip()
+    if len(sentence) < 40:
+        return ""
+    if _TEXTBOOK_WHY_FILLER.search(sentence) and not _numbers(sentence):
+        return ""
+    if not numbers_grounded(sentence, f"{headline} {summary}"):
+        return ""
+    sentence = _short(sentence, WHY_MAX_CHARS)
+    if sentence and sentence[0].islower():
+        sentence = sentence[0].upper() + sentence[1:]
+    if sentence and sentence[-1] not in ".!?…":
+        sentence += "."
+    return sentence
+
+
 def _grounded(pick: Pick) -> Pick:
     source = f"{pick.candidate.title} {pick.candidate.summary}"
     headline, why = pick.headline, _clean_why(pick.headline, pick.why)
@@ -1126,6 +1147,8 @@ def _grounded(pick: Pick) -> Pick:
         headline = ("Update: " + body) if pick.update else body
     if why and not numbers_grounded(why, source):
         why = ""
+    if not why:
+        why = _fallback_why(headline, pick.candidate.summary or "")
     return Pick(pick.candidate, pick.score, pick.entity, pick.category, headline, why, pick.update)
 
 
