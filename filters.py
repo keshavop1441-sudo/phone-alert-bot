@@ -854,6 +854,19 @@ AI_ACCESS_NOISE = re.compile(
     r"cheat sheet|tutorial|tips)\b",
     re.I,
 )
+# Official developer posts often say "Reset landing tomorrow" without the words
+# "usage limits". That is still a usage-reset announcement or confirmation.
+OFFICIAL_USAGE_RESET = re.compile(
+    r"\b(?:"
+    r"reset\s+(?:is\s+)?(?:landing|lands|landed|incoming|scheduled|done|complete(?:d)?|online)|"
+    r"(?:global|usage|quota|codex|gemini)\s+resets?|"
+    r"banked\s+resets?|"
+    r"(?:we(?:['’]re|\s+are)?|i)\s+(?:will\s+)?reset(?:ting)?|"
+    r"resetting\s+(?:(?:gemini|codex|usage)\s+)?(?:quotas?|limits?|usage)|"
+    r"(?:usage\s+)?limits?\s+(?:have\s+been\s+|were\s+|are\s+)?reset"
+    r")\b",
+    re.I,
+)
 ANTIGRAVITY_OCCASION = re.compile(r"\b(thanksgiving|christmas|new year(?:['’]s)?)\b", re.I)
 ANTIGRAVITY_GEMINI_RESET = re.compile(
     r"(?=.*\b(?:antigravity|agy)\b)(?=.*\bgemini\b)(?=.*\bquotas?\b)(?=.*\breset(?:s|ting)?\b)"
@@ -2712,6 +2725,22 @@ def _news_ai_research_match(
     return entity, "AI RESEARCH", "HIGH", _research_identity(title)
 
 
+def official_usage_reset(story: str) -> str:
+    """The sentence that announces or confirms a usage reset, or ''."""
+    for sentence in re.split(r"(?<=[.!?])\s+", _clean(story)):
+        if (
+            not sentence
+            or sentence.endswith("?")
+            or AI_ACCESS_NOISE.search(sentence)
+            or SPECULATIVE_EVENT.search(sentence)
+            or SOCIAL_RETROSPECTIVE.search(sentence)
+        ):
+            continue
+        if OFFICIAL_USAGE_RESET.search(sentence):
+            return sentence
+    return ""
+
+
 def _access_evidence(story: str) -> str:
     """Select a fresh usage-policy sentence, favoring the measured user impact."""
     strongest = ""
@@ -2728,6 +2757,7 @@ def _access_evidence(story: str) -> str:
         if not strongest and (
             AI_EXPLICIT.search(sentence)
             or (AI_ACCESS_GRANT.search(sentence) and AI_ACCESS_GRANT_ACTION.search(sentence))
+            or OFFICIAL_USAGE_RESET.search(sentence)
         ):
             strongest = sentence
     return strongest
@@ -3891,6 +3921,11 @@ _EDITOR_JUNK_PATTERNS = (
     ("shareholder notice", re.compile(
         r"\b(?:investor alert|shareholder (?:alert|notice|reminder)|class action (?:deadline|lawsuit notice)|"
         r"law firm reminds|encourages investors with losses)\b",
+        re.I,
+    )),
+    ("us domestic personnel", re.compile(
+        r"\b(?:u\.?s\.?\s+)?senate\s+(?:confirms?|rejects?|defeats?|blocks?|advances?|votes?\s+to\s+confirm)\b.{0,80}"
+        r"\b(?:nominee|director|commissioners?|chair(?:man|woman|person)?|members?|pick\s+to\s+lead|to\s+lead)\b",
         re.I,
     )),
 )

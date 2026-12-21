@@ -373,10 +373,8 @@ class RunEditorTests(unittest.TestCase):
         item = news("Spotify to cut 5% of its workforce")
         reply = {"picks": [{"id": "N1", "score": 8, "headline": "Spotify to cut 5% of its workforce"}]}
         _code, sent, _ = self.run_with([item], reply, model="gemini-flash-lite-latest")
-        self.assertEqual(sent, [])
-        # Held 8/10 item stays unscreened so the full model can judge it on the next poll.
-        with NewsMemory(self.settings.state_path) as memory:
-            self.assertFalse(memory.knows(*editor.candidate_keys(item)))
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Spotify", sent[0].title)
 
     def test_transient_model_failure_cooldown_expires_after_one_hour(self):
         item = news("Nvidia agrees to buy Groq for $20 billion")
@@ -870,10 +868,60 @@ class WirePaceTests(MemoryCase):
         self.assertEqual(len(choose(reply, items, [], self.config, 36, NOW)), 3)
         self.assertEqual(len(choose(reply, items, [], self.config, 23, NOW)), 1)
 
+    def test_empty_model_hour_still_sends_one_concrete_story(self):
+        item = news("ASML posts quarterly bookings of 7.2 billion euros")
+        with patch.object(editor, "ask_model", return_value=("gemini-3.6-flash", {"picks": []})):
+            result, shown = editor.review([item], self.memory, self.config, NOW)
+        self.assertEqual(shown, [item])
+        self.assertEqual(len(result.picks), 1)
+        self.assertEqual(result.picks[0].candidate, item)
+        self.assertIn("7.2 billion", result.picks[0].headline)
+
+    def test_empty_hour_can_reuse_a_screened_concrete_story_still_in_the_feed(self):
+        item = news("Micron forecasts Q2 revenue of $18.7 billion")
+        self.memory.mark_screened(editor.candidate_keys(item), NOW - timedelta(hours=1))
+        with patch.object(editor, "ask_model", return_value=("gemini-3.6-flash", {"picks": []})):
+            result, shown = editor.review([item], self.memory, self.config, NOW)
+        self.assertEqual(shown, [])
+        self.assertEqual(len(result.picks), 1)
+        self.assertEqual(result.picks[0].candidate, item)
+
+    def test_empty_hour_does_not_fill_with_junk_or_a_repeat(self):
+        junk = news("3 AI Stocks to Buy Before They Soar in 2027")
+        preview = news("Micron Earnings Preview: What to Expect")
+        with patch.object(editor, "ask_model", return_value=("gemini-3.6-flash", {"picks": []})):
+            result, _shown = editor.review([junk, preview], self.memory, self.config, NOW)
+        self.assertEqual(result.picks, [])
+        sent = news("Nvidia files delayed 10-Q, reports $80B quarterly revenue")
+        self.send(sent.title)
+        rewrite = news("Nvidia files its delayed 10-Q and reports $80B in quarterly revenue", source="CNBC")
+        with patch.object(editor, "ask_model", return_value=("gemini-3.6-flash", {"picks": []})):
+            again, _shown = editor.review([rewrite], self.memory, self.config, NOW)
+        self.assertEqual(again.picks, [])
+
     def test_quiet_seven_without_a_concrete_fact_does_not_send(self):
         item = news("OpenAI executives discuss how the industry could evolve this year")
         reply = {"picks": [{"id": "N1", "score": 7, "entity": "OpenAI", "headline": item.title}]}
         self.assertEqual(choose(reply, [item], [], self.config, 36, NOW), [])
+
+    def test_official_reset_post_sends_even_when_the_model_skips_it(self):
+        item = Candidate(
+            title="OK fine. Reset landing tomorrow by 4pm PST. Merry GPT-6.3 Astra.",
+            url="https://x.com/thsottiaux/status/2134162240869916889",
+            source="X: OpenAI",
+            kind="social",
+            published_at=NOW - timedelta(minutes=20),
+            summary="OK fine. Reset landing tomorrow by 4pm PST. Merry GPT-6.3 Astra.",
+            entity="OpenAI",
+            account="thsottiaux",
+            verified=True,
+        )
+        with patch.object(editor, "ask_model", return_value=("gemini-3.6-flash", {"picks": []})):
+            result, shown = editor.review([item], self.memory, self.config, NOW)
+        self.assertIn(item, shown)
+        self.assertEqual(len(result.picks), 1)
+        self.assertEqual(result.picks[0].score, 9)
+        self.assertIn("Reset landing tomorrow by 4pm PST", result.picks[0].headline)
 
     def test_non_concrete_seven_is_screened_not_held_in_loop(self):
         item = news("OpenAI executives discuss how the industry could evolve this year")
@@ -942,6 +990,73 @@ class WirePaceTests(MemoryCase):
         self.assertEqual(alert.summary, "")
         self.assertTrue(editor._same_entity("Federal Reserve", "Fed"))
         self.assertTrue(editor._same_entity("AWS", "Amazon"))
+
+    def test_reworded_same_event_and_same_poll_entity_duplicate_are_blocked(self):
+        reuters = news(
+            "OpenAI halts AI experiment after agents begin pursuing own goals",
+            source="Reuters",
+            url="https://reuters.com/openai-agents",
+        )
+        cnbc = news(
+            "OpenAI shuts down experimental model after autonomous agents began pursuing self-selected goals",
+            source="CNBC",
+            url="https://cnbc.com/openai-agents",
+        )
+        self.assertTrue(
+            editor.same_event(
+                editor.title_tokens(reuters.title),
+                editor.title_tokens(cnbc.title),
+                "OpenAI",
+                "OpenAI",
+            )
+        )
+        # Even if both reach choose() with score 9, only one alert is sent.
+        reply = {
+            "picks": [
+                {"id": "N1", "score": 9, "entity": "OpenAI", "category": "AI", "headline": reuters.title, "why": ""},
+                {"id": "N2", "score": 9, "entity": "OpenAI", "category": "AI", "headline": cnbc.title, "why": ""},
+            ]
+        }
+        picks = choose(reply, [reuters, cnbc], [], self.config, room_today=10, now=NOW)
+        self.assertEqual(len(picks), 1)
+
+    def test_self_sufficient_two_sentence_why_up_to_320_chars_is_preserved(self):
+        item = news(
+            "Nscale's $45B data center for Anthropic suffered partial collapse before work halt",
+            summary=(
+                "Nscale, a UK AI cloud builder developing Anthropic's West Virginia campus, halted site work "
+                "after a partial structural collapse amid financing and environmental troubles. "
+                "Delays at the $45B campus could tighten Anthropic's 2027 AI compute capacity."
+            ),
+            source="Financial Times",
+        )
+        why = (
+            "Nscale, a UK AI cloud builder developing Anthropic's West Virginia campus, halted site work "
+            "after structural, financing, and environmental setbacks. Delays at the $45B site could tighten "
+            "Anthropic's 2027 AI compute capacity."
+        )
+        pick = editor.Pick(item, 9, "Anthropic", "Big Tech", item.title, why, False)
+        alert = editor.to_alert(pick, item.url)
+        self.assertGreater(len(alert.summary), 160)
+        self.assertIn("Nscale, a UK AI cloud builder", alert.summary)
+        self.assertIn("tighten Anthropic's 2027 AI compute capacity", alert.summary)
+
+    def test_seed_from_ntfy_is_idempotent_when_already_known(self):
+        import json as _json
+
+        line = _json.dumps({
+            "event": "message",
+            "time": int(NOW.timestamp()),
+            "title": "Anthropic · BIG TECH",
+            "message": "Nscale's $45B data center for Anthropic suffered partial collapse",
+            "click": "https://ft.com/content/nscale-1",
+        })
+        resp = Mock(status_code=200, text=line + "\n")
+        with patch.object(editor.requests, "get", return_value=resp):
+            first = editor.seed_from_ntfy(self.memory, "https://ntfy.sh/topic", "", NOW)
+            second = editor.seed_from_ntfy(self.memory, "https://ntfy.sh/topic", "", NOW)
+        self.assertEqual(first, 1)
+        self.assertEqual(second, 0)
 
 
 if __name__ == "__main__":

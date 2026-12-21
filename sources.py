@@ -2006,6 +2006,79 @@ def fetch_sec_filing_brief(url: str, timeout: float = 8.0, user_agent: str = "")
     return brief
 
 
+_article_context_cache: dict[str, tuple[float, str]] = {}
+_ARTICLE_SKIP_HOSTS = frozenset({
+    "news.google.com", "x.com", "twitter.com", "mobile.twitter.com", "truthsocial.com",
+    "youtube.com", "youtu.be", "reddit.com", "old.reddit.com", "sec.gov", "www.sec.gov",
+    "example.com", "www.example.com", "example.org", "example.net", "localhost", "127.0.0.1",
+})
+_META_DESC_RE = re.compile(
+    r'<meta\b[^>]*(?:name|property)=["\'](?:og:description|twitter:description|description)["\'][^>]*content=["\']([^"\']{35,600})["\']|'
+    r'<meta\b[^>]*content=["\']([^"\']{35,600})["\'][^>]*(?:name|property)=["\'](?:og:description|twitter:description|description)["\']',
+    re.I,
+)
+_P_TAG_RE = re.compile(r"<p\b[^>]*>(.*?)</p>", re.I | re.S)
+_BOILERPLATE_PARA_RE = re.compile(
+    r"\b(?:subscribe|sign up|log in|create a free account|cookies?|javascript|all rights reserved|"
+    r"already a subscriber|read more|newsletter|terms of service|privacy policy|advertisement|"
+    r"continue reading|enable javascript|access to this page has been denied)\b",
+    re.I,
+)
+
+
+def fetch_article_context(url: str, timeout: float = 4.0) -> str:
+    """Fetch a compact lead excerpt (meta description + opening paragraphs) for thin-summary articles."""
+    if not isinstance(url, str) or not _http_url(url):
+        return ""
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    if (
+        not host
+        or host in _ARTICLE_SKIP_HOSTS
+        or host.endswith((".localhost", ".local", ".internal", ".invalid", ".test"))
+    ):
+        return ""
+    cached = _cache_get(_article_context_cache, url)
+    if cached is not _CACHE_MISS:
+        return cached if isinstance(cached, str) else ""
+    excerpt = ""
+    try:
+        response = _get(
+            url,
+            timeout,
+            headers={
+                "User-Agent": "Mozilla/5.0 (compatible; PhoneAlertBot/1.0; +https://github.com/keshavop1441-sudo/phone-alert-bot)",
+                "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+            },
+        )
+        ctype = (response.headers.get("Content-Type") or "").lower()
+        if ctype and "html" not in ctype and "xml" not in ctype:
+            _cache_set(_article_context_cache, url, "")
+            return ""
+        html = (response.text or "")[:180_000]
+        parts: list[str] = []
+        meta_match = _META_DESC_RE.search(html[:40_000])
+        if meta_match:
+            desc = _plain(meta_match.group(1) or meta_match.group(2) or "")
+            if len(desc) >= 40 and not _BOILERPLATE_PARA_RE.search(desc):
+                parts.append(desc)
+        for p_match in _P_TAG_RE.finditer(html):
+            para = _plain(p_match.group(1))
+            if len(para) < 50 or len(para) > 650:
+                continue
+            if _BOILERPLATE_PARA_RE.search(para):
+                continue
+            if any(para[:60].lower() in existing.lower() or existing[:60].lower() in para.lower() for existing in parts):
+                continue
+            parts.append(para)
+            if len(parts) >= 3 or sum(len(p) for p in parts) >= 750:
+                break
+        excerpt = " ".join(parts)[:900].strip()
+    except Exception:
+        excerpt = ""
+    _cache_set(_article_context_cache, url, excerpt)
+    return excerpt
+
+
 ENTITY_GLOSS_MAX_CHARS = 90
 ENTITY_GLOSS_MAX_WORDS = 14
 _ENTITY_GLOSS_DOMAIN_RE = re.compile(
@@ -2717,7 +2790,10 @@ def _recent_usage_posts(
 ) -> list[tuple[str, str, datetime]]:
     posts: dict[str, tuple[str, str, datetime]] = {}
     for event in events:
-        if not isinstance(event, dict) or event.get("lifecycle") not in ("announced", "rolling_out", "confirmed"):
+        # NextReset marks a reset that has been announced but not yet landed as "scheduled".
+        if not isinstance(event, dict) or event.get("lifecycle") not in (
+            "announced", "scheduled", "rolling_out", "confirmed",
+        ):
             continue
         evidence = event.get("evidence")
         if not isinstance(evidence, list):

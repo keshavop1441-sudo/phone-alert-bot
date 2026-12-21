@@ -514,6 +514,20 @@ class RuleTests(unittest.TestCase):
         self.assertEqual((cut.entity, cut.category), ("OpenAI", "AI ACCESS"))
         self.assertEqual(grant.category, "AI ACCESS")
         self.assertFalse(set(cut.keys) & set(grant.keys))
+        announced = classify(candidate(
+            "OK fine. Reset landing tomorrow by 4pm PST. Merry GPT-6.3 Astra.",
+            url="https://x.com/thsottiaux/status/2134162240869916889",
+            kind="social", account="@thsottiaux", verified=True,
+        ))
+        landed = classify(candidate(
+            "Happy GPT-6.3 Astra day. Reset landed.",
+            url="https://x.com/thsottiaux/status/2131602423676641488",
+            kind="social", account="@thsottiaux", verified=True,
+        ))
+        self.assertEqual((announced.entity, announced.category), ("OpenAI", "AI ACCESS"))
+        self.assertIn("Reset landing tomorrow by 4pm PST", announced.title)
+        self.assertEqual((landed.entity, landed.category), ("OpenAI", "AI ACCESS"))
+        self.assertIn("Reset landed", landed.title)
         for title in (
             "Antigravity quotas reset automatically every five hours",
             "My Gemini quota reset early in Antigravity!",
@@ -2396,6 +2410,20 @@ class EditorJunkPrefilterTests(unittest.TestCase):
         self.assertEqual(self.reason("Micron files Form 8-K", source="SEC EDGAR", kind="filing"), "")
         # A lab's own post may end with a question; that alone is no reason to drop it.
         self.assertEqual(self.reason("GPT-6 is here. What will you build?", source="X @OpenAI", kind="social"), "")
+
+    def test_us_senate_personnel_votes_rejected_but_chip_legislation_kept(self):
+        self.assertEqual(
+            self.reason("US Senate rejects Donald Trump's nominee to lead the FTC as Republicans join Democrats"),
+            "us domestic personnel",
+        )
+        self.assertEqual(
+            self.reason("US Senate confirms new CFPB Director, SEC commissioners, and CFTC members"),
+            "us domestic personnel",
+        )
+        self.assertEqual(
+            self.reason("US Senate passes chip export control package consolidating AI Overwatch and Chip Security Acts"),
+            "",
+        )
 
 
 if __name__ == "__main__":

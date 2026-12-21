@@ -6,8 +6,8 @@ Each poll hands the editor fresh headlines. The editor
 2. asks a language model (by default the Gemini API free tier, through Google's native endpoint,
    which accepts both older AIza and newer AQ. keys) to score what is left against a concrete
    tech or finance bar, and to say whether a story is the same event as something already sent,
-3. sends up to three breaking stories an hour, or one concrete brief when the hour has none,
-   and records them.
+3. sends up to three breaking stories an hour, and if the hour is still empty, one concrete
+   unused story from the last few hours, and records them.
 
 Without an API key, or when the model is down, a strict built-in scorer takes over, so an
 outage never turns into a flood of weak alerts.
@@ -31,7 +31,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from filters import editor_junk_reason
+from filters import editor_junk_reason, official_usage_reset
 from models import Alert, Candidate
 
 
@@ -49,7 +49,7 @@ MAX_PROMPT_ITEMS = 90
 PROMPT_RECENT_SLOTS = 60
 PROMPT_OLDER_SLOTS = 30
 HEADLINE_MAX_CHARS = 140
-WHY_MAX_CHARS = 150
+WHY_MAX_CHARS = 320
 # An hour with a score at or above min_score can send several. An hour with none can send
 # one story at or above this floor. Dedup and the reject list do not move.
 WIRE_FLOOR_SCORE = 7
@@ -166,9 +166,36 @@ def clean_title(title: str) -> str:
     return stripped if len(stripped) >= 20 else title
 
 
+_TOKEN_SYNONYMS = {
+    "centre": "center", "centres": "center", "centers": "center", "programme": "program",
+    "halts": "halt", "halted": "halt", "halting": "halt", "shuts": "halt", "shut": "halt", "shutting": "halt",
+    "pauses": "halt", "paused": "halt", "suspends": "halt", "suspended": "halt",
+    "experimental": "experiment", "experiments": "experiment",
+    "began": "begin", "begins": "begin", "beginning": "begin",
+    "acquires": "acquire", "acquired": "acquire", "acquiring": "acquire", "acquisition": "acquire",
+    "launches": "launch", "launched": "launch", "unveils": "launch", "unveiled": "launch",
+    "releases": "launch", "released": "launch", "debuts": "launch",
+    "approves": "approve", "approved": "approve", "approval": "approve",
+    "confirms": "confirm", "confirmed": "confirm", "confirmation": "confirm",
+    "rejects": "reject", "rejected": "reject", "defeats": "reject", "defeated": "reject",
+    "collapses": "collapse", "collapsed": "collapse", "collapsing": "collapse",
+    "chips": "chip", "models": "model", "agents": "agent", "goals": "goal",
+    "bills": "bill", "acts": "bill", "cuts": "cut", "cutting": "cut",
+    "raises": "raise", "raised": "raise", "delays": "delay", "delayed": "delay",
+    "sues": "sue", "sued": "sue", "lawsuit": "sue", "bans": "ban", "banned": "ban",
+    "fines": "fine", "fined": "fine", "senators": "senate", "billions": "billion",
+}
+
+
 def title_tokens(text: str) -> frozenset[str]:
     words = WORD.findall(clean_title(text).lower().replace("’", "'"))
-    return frozenset(w.strip(".") for w in words if len(w.strip(".")) >= 3 and w.strip(".") not in STOPWORDS)
+    tokens = set()
+    for raw in words:
+        w = raw.strip(".")
+        if len(w) < 3 or w in STOPWORDS:
+            continue
+        tokens.add(_TOKEN_SYNONYMS.get(w, w))
+    return frozenset(tokens)
 
 
 def similar(left: frozenset[str], right: frozenset[str]) -> bool:
@@ -180,6 +207,35 @@ def similar(left: frozenset[str], right: frozenset[str]) -> bool:
     if shared / len(left | right) >= 0.5:
         return True
     return shared >= 4 and shared / min(len(left), len(right)) >= 0.75
+
+
+def _non_entity_tokens(tokens: frozenset[str], entity: str) -> frozenset[str]:
+    if not entity:
+        return tokens
+    ent_toks = title_tokens(entity)
+    canon = _canonical_entity(entity)
+    if canon:
+        ent_toks = ent_toks | title_tokens(canon)
+    return tokens - ent_toks
+
+
+def same_event(
+    left: frozenset[str],
+    right: frozenset[str],
+    left_entity: str = "",
+    right_entity: str = "",
+) -> bool:
+    """True when two headlines describe the same underlying event, even with reworded verbs/phrasing."""
+    if similar(left, right):
+        return True
+    if not (left and right and left_entity and right_entity and _same_entity(left_entity, right_entity)):
+        return False
+    l_core = _non_entity_tokens(left, left_entity)
+    r_core = _non_entity_tokens(right, right_entity)
+    if not (l_core and r_core):
+        return False
+    shared = len(l_core & r_core)
+    return shared >= 3 and shared / min(len(l_core), len(r_core)) >= 0.45
 
 
 NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
@@ -398,11 +454,13 @@ class NewsMemory:
             self.db.execute("DELETE FROM editor_meta WHERE key = ?", (key,))
 
 
-def seed_from_ntfy(memory: NewsMemory, topic_url: str, token: str, now: datetime, timeout: float = 15) -> int:
-    """Read the topic's cached messages (no notification is sent) so a fresh memory knows recent alerts."""
+def seed_from_ntfy(
+    memory: NewsMemory, topic_url: str, token: str, now: datetime, timeout: float = 15, *, since: str = "48h",
+) -> int:
+    """Read the topic's cached messages (no notification is sent) so memory knows recent alerts."""
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
-        response = requests.get(topic_url.rstrip("/") + "/json", params={"poll": "1", "since": "48h"},
+        response = requests.get(topic_url.rstrip("/") + "/json", params={"poll": "1", "since": since},
                                 headers=headers, timeout=timeout)
         if response.status_code != 200:
             return 0
@@ -419,6 +477,9 @@ def seed_from_ntfy(memory: NewsMemory, topic_url: str, token: str, now: datetime
         body = str(message.get("message") or "")
         if body.startswith("[TEST]") or "test" in (message.get("tags") or []):
             continue
+        click_url = str(message.get("click") or "")
+        if memory.knows(url_key(click_url) if click_url else "", title_key(body)):
+            continue
         title = str(message.get("title") or "")
         try:
             title = str(make_header(decode_header(title)))
@@ -427,7 +488,7 @@ def seed_from_ntfy(memory: NewsMemory, topic_url: str, token: str, now: datetime
         entity = title.split("·")[0].strip()
         stamp = message.get("time")
         sent_at = datetime.fromtimestamp(stamp, timezone.utc) if isinstance(stamp, (int, float)) else now
-        memory.seed(body, entity, str(message.get("click") or ""), sent_at)
+        memory.seed(body, entity, click_url, sent_at)
         seeded += 1
     return seeded
 
@@ -440,8 +501,27 @@ def candidate_keys(candidate: Candidate) -> tuple[str, str]:
     return url_key(candidate.url), title_key(candidate.title)
 
 
+def is_official_reset_notice(candidate: Candidate) -> bool:
+    """A verified lab post, or a NextReset usage notice, that announces or confirms a reset."""
+    if not official_usage_reset(f"{candidate.title} {candidate.summary or ''}"):
+        return False
+    source = (candidate.source or "").casefold()
+    if "usage notices" in source or "nextreset" in source:
+        return True
+    return candidate.kind == "social" and bool(candidate.verified)
+
+
+def _reset_phase(candidate: Candidate) -> str:
+    text = f"{candidate.title} {candidate.summary or ''}"
+    if re.search(r"\b(?:landed|is done|complete(?:d)?)\b", text, re.I):
+        return "landed"
+    return "scheduled"
+
+
 def _source_authority(candidate: Candidate) -> int:
     source = candidate.source or ""
+    if is_official_reset_notice(candidate):
+        return 4
     if candidate.kind == "social" or LOW_TIER.search(source):
         return 0
     if candidate.verified or candidate.kind in {"filing", "macro", "regulator", "status"}:
@@ -516,7 +596,7 @@ def fresh_candidates(
                 rejected.append(candidate)
             continue
         tokens = title_tokens(title)
-        overlap = [story for story in sent if similar(tokens, story.tokens)]
+        overlap = [story for story in sent if same_event(tokens, story.tokens, candidate.entity, story.entity)]
         if url_story is not None and any(story.row_id == url_story.row_id for story in sent):
             overlap = [url_story] + [story for story in overlap if story.row_id != url_story.row_id]
         if overlap:
@@ -532,7 +612,10 @@ def fresh_candidates(
                 continue
             if story.row_id in prompt_sent_ids:
                 possible_updates[candidate] = (story.row_id, facts)
-        matched_cluster = next((cluster for cluster in clusters if similar(tokens, cluster[1])), None)
+        matched_cluster = next(
+            (cluster for cluster in clusters if same_event(tokens, cluster[1], candidate.entity, cluster[0][0].entity)),
+            None,
+        )
         if matched_cluster is not None:
             matched_cluster[0].append(candidate)
             continue
@@ -568,16 +651,31 @@ def fresh_candidates(
             ))
             if len(distinct_sources) >= 2:
                 corroboration[best] = distinct_sources
-        if fused_summaries is not None and siblings and not _strip_overlapping_lead(clean_title(best.title), best.summary):
+        if fused_summaries is not None and siblings:
+            best_title = clean_title(best.title)
+            base_summary = _strip_overlapping_lead(best_title, best.summary)
+            parts = [base_summary] if base_summary else []
+            seen_toks = [title_tokens(best_title), *(title_tokens(p) for p in parts)]
             for sib in sorted(siblings, key=lambda m: len(m.summary or ""), reverse=True):
-                extra = _strip_overlapping_lead(clean_title(best.title), sib.summary)
-                if extra:
-                    fused_summaries[best] = extra
+                extra = _strip_overlapping_lead(best_title, sib.summary)
+                if not extra:
+                    continue
+                extra_toks = title_tokens(extra)
+                if any(similar(extra_toks, prev) for prev in seen_toks):
+                    continue
+                parts.append(extra)
+                seen_toks.append(extra_toks)
+                if sum(len(p) for p in parts) >= 650:
                     break
+            if len(parts) > (1 if base_summary else 0):
+                fused_summaries[best] = " ".join(parts)[:650]
 
     selected = picked
     if recent_hours is not None and len(picked) > MAX_PROMPT_ITEMS:
         selected = _prompt_slate(selected, now, recent_hours)
+    # A reset post is short and social, so the 90-seat slate can drop it. Keep every one.
+    seen = {id(item) for item in selected}
+    selected.extend(item for item in picked if is_official_reset_notice(item) and id(item) not in seen)
     if collapsed is not None:
         selected_ids = {id(item) for item in selected}
         for item_id in selected_ids:
@@ -595,9 +693,10 @@ class ModelUnavailable(RuntimeError):
 
 SYSTEM_PROMPT = f"""You are the news editor for one reader's desktop News Wire. The reader is a finance student and
 investor in India who follows global technology and financial markets. He wants a steady wire of important,
-concrete tech or finance news: about one substantive alert each hour, and up to three distinct breaking
+concrete tech or finance news: one substantive alert each clock hour, and up to three distinct breaking
 stories in an hour when several land, roughly 24 to 36 on an active day. Skip weak chatter, opinion, and
 repeats, but do not skip a real, concrete development just because a louder story already ran today.
+An hour with no alert is a miss whenever an unused concrete fact is still available.
 
 What he follows most:
 - His watchlist: Amazon (AMZN), SanDisk (SNDK), Micron (MU), Marksans Pharma (India). Hard news about these
@@ -638,9 +737,16 @@ REJECT (score 1-5), however big the name in it:
   discounts, sponsored or promotional content, crypto token shilling and price predictions, celebrity, net
   worth, lifestyle, sport, local politics, and non-tech consumer-goods M&A (tobacco, food, beverage, apparel,
   retail, hospitality) unless directly tied to AI, chips, tech, or macro policy.
+- US domestic politics and routine agency personnel votes: Senate/House confirmations, nominee rejections,
+  committee hearings, partisan floor fights, or leadership vacancies at US agencies (FTC, SEC, CFPB, CFTC, FCC)
+  UNLESS the action directly enacts a concrete rule, export control, tariff, antitrust order, or market-moving
+  policy affecting global tech, chips, AI, or financial markets.
 - Minor product updates: trivial app/UI tweaks, "now available in X more countries", small partnerships,
   awards, hires below CEO level.
 - Stale news: anything that happened more than a day before the current time, or an anniversary or recap.
+- An official developer post that a Codex, Gemini, Claude, or Antigravity usage reset is scheduled or has
+  landed scores 9, even when the post is casual or the reset time is later the same day. A later post that
+  the reset landed is an update, not a repeat.
 
 Score each item 1-10:
 - 10: market-moving or industry-defining and already happened. Fed / RBI decision, CPI print, flagship
@@ -670,25 +776,32 @@ Rules:
   decision words. If they are a material new fact by the rule above, set "sent_id": "S12" and "update": true;
   if it is only a rewrite, a share move or a re-report of the same fact, leave it out.
 
-Write a two-sentence wire brief. The dashboard shows sentence one as the headline and sentence two
-as the "why it matters" line:
+Write a self-sufficient, concise two-sentence wire brief (headline + 1-2 short context sentences) so the
+reader understands the entire story without clicking the source link. The dashboard shows "headline" as the
+bold title and "why" as the compact brief below it:
 - "headline": one factual sentence, at most 140 characters, naming the actor and the key number or decision.
   Copy every number exactly as the item states it (rounding is fine, changing is not). No publisher names,
   no clickbait, no emojis.
-- "why": one concrete sentence, at most 150 characters, starting with a capital letter, adding a specific fact,
-  benchmark, rival, timeline, mechanism, or direct consequence grounded in the item that the headline does not
-  state. NEVER write generic textbook definitions ("central bank rate changes alter borrowing costs",
-  "bilateral trade pacts redefine tariffs", "spot prices impact component margins", "sets a regulatory
-  precedent", "targets advanced reasoning to maintain competitive edge"). Add no number the item does not
-  state. Use "" only when the item text has no concrete fact beyond the headline. If it does, why must
-  carry that fact.
+- "why": one or two tight, high-signal sentences (at most 320 characters total — concise, never a bloated
+  paragraph), starting with a capital letter, that make the alert self-sufficient:
+  1) Context & relationships: if the story involves a lesser-known partner, supplier, data-center builder,
+     chip startup, or named bill/act (e.g., Nscale, Etched, AI Overwatch Act), briefly state who/what it is
+     and how it relates to the main company or sector, plus HOW/why the event happened from the item text.
+  2) Concrete impact for a non-US (India-based) tech & finance reader: explain what the bill, deal, outage,
+     price move, or decision actually changes for global AI compute, chip/memory supply, markets, or users.
+  NEVER restate the headline or write generic textbook filler ("central bank rate changes alter borrowing
+  costs", "reflects ongoing pricing adjustments", "amid ongoing efforts to evaluate", "sets a regulatory
+  precedent", "maintains competitive edge", "fill persistent vacancies"). Do not invent any number, date,
+  or unstated event claim not in the item. Use "" only when the item truly has nothing beyond the headline.
 - "entity": the main company, lab or topic (e.g. "Nvidia", "Fed", "OpenAI").
 - "category": one of {", ".join(CATEGORIES)}.
 
 Reply with JSON only:
 {{"picks": [{{"id": "N3", "score": 9, "entity": "...", "category": "...", "headline": "...", "why": "...",
 "sent_id": null, "update": false}}]}}
-List only items scoring 7 or more, best first, at most 8. Use {{"picks": []}} when nothing qualifies."""
+List only items scoring 7 or more, best first, at most 8. If this hour has no alert yet, return the
+best unused concrete item at 7 or higher. Use {{"picks": []}} only when every remaining item is a
+repeat, junk, or has no concrete fact."""
 
 
 def build_user_prompt(
@@ -711,7 +824,7 @@ def build_user_prompt(
         summary = (fused_summaries or {}).get(item) or _strip_overlapping_lead(title, item.summary)
         extra = ""
         if summary:
-            extra = f" | {summary[:340]}"
+            extra = f" | {summary[:650]}"
         outlets = (corroboration or {}).get(item)
         if outlets and len(outlets) >= 2:
             extra += f" [{len(outlets)} sources: {', '.join(outlets[:3])}]"
@@ -985,15 +1098,29 @@ def choose(
         headline = _short(entry.get("headline") or clean_title(candidate.title), HEADLINE_MAX_CHARS)
         if len(headline) < 15:
             headline = _short(clean_title(candidate.title), HEADLINE_MAX_CHARS)
-        tokens = title_tokens(headline) | title_tokens(candidate.title)
-        if not update and any(similar(tokens, story.tokens) for story in sent):
-            continue
-        if any(similar(tokens, title_tokens(p.headline) | title_tokens(p.candidate.title)) for p in picks):
-            continue
         category = str(entry.get("category") or "").strip()
         category = next((c for c in CATEGORIES if c.lower() == category.lower()), "News")
         entity = _short(entry.get("entity") or candidate.entity or category, 40)
         named = bool(str(entry.get("entity") or candidate.entity or "").strip())
+        tokens = title_tokens(headline) | title_tokens(candidate.title)
+        if not update and any(same_event(tokens, story.tokens, entity, story.entity) for story in sent):
+            continue
+        if any(
+            same_event(tokens, title_tokens(p.headline) | title_tokens(p.candidate.title), entity, p.entity)
+            for p in picks
+        ):
+            continue
+        # Never send two non-update alerts for the same entity in a single poll unless the second
+        # is a completely unrelated 10/10 blockbuster.
+        if named and not update and any(_same_entity(entity, p.entity) for p in picks):
+            same_ent_picks = [p for p in picks if _same_entity(entity, p.entity)]
+            l_core = _non_entity_tokens(tokens, entity)
+            overlapping_same_poll = any(
+                len(l_core & _non_entity_tokens(title_tokens(p.headline) | title_tokens(p.candidate.title), p.entity)) >= 2
+                for p in same_ent_picks
+            )
+            if score < 10 or overlapping_same_poll:
+                continue
         if (
             named and not update and score < config.entity_repeat_score
             and _entity_recently_alerted(entity, sent, picks, cutoff)
@@ -1042,6 +1169,71 @@ def _cap_wire_picks(
         overflow = [p for p in picks if p.score >= 10 and id(p.candidate) not in seen]
         kept += overflow[:extra]
     return kept
+
+
+def _carry_official_resets(items: list[Candidate], picks: list[Pick], sent: list[SentStory]) -> list[Pick]:
+    """Send an official usage-reset post even when the model treats the casual wording as chatter."""
+    carried = list(picks)
+    for item in items:
+        if not is_official_reset_notice(item):
+            continue
+        phase = _reset_phase(item)
+        tokens = title_tokens(item.title)
+        if any(
+            similar(tokens, title_tokens(pick.candidate.title)) and _reset_phase(pick.candidate) == phase
+            for pick in carried
+        ):
+            continue
+        if any(
+            similar(tokens, story.tokens) and _reset_phase_text(story) == phase
+            for story in sent
+        ):
+            continue
+        sentence = official_usage_reset(f"{item.title} {item.summary or ''}") or clean_title(item.title)
+        headline = _short(sentence, HEADLINE_MAX_CHARS)
+        rest = [
+            part.strip() for part in re.split(r"(?<=[.!?])\s+", clean_title(item.title))
+            if part.strip() and part.strip() != sentence and not part.strip().lower().startswith("merry ")
+        ]
+        why = _short(rest[0], WHY_MAX_CHARS) if rest else ""
+        entity = item.entity or "OpenAI"
+        if entity == "Alphabet / Google":
+            entity = "Google"
+        carried.append(Pick(item, 9, entity, "AI", headline, why, False))
+    carried.sort(key=lambda pick: pick.score, reverse=True)
+    return carried
+
+
+def _reset_phase_text(story: SentStory) -> str:
+    if re.search(r"\b(?:landed|is done|complete(?:d)?)\b", story.headline, re.I):
+        return "landed"
+    return "scheduled"
+
+
+def _keep_official_resets(
+    items: list[Candidate],
+    picks: list[Pick],
+    sent: list[SentStory],
+    config: EditorConfig,
+    room: int,
+    sent_this_hour: int,
+    floor_score: int,
+    eligible: list[Pick] | None = None,
+) -> list[Pick]:
+    """Keep an official reset on the wire even when the hour is already full."""
+    carried = _carry_official_resets(items, picks, sent)
+    if eligible is not None:
+        eligible.extend(
+            pick for pick in carried
+            if is_official_reset_notice(pick.candidate) and pick not in eligible
+        )
+    kept = _cap_wire_picks(carried, config, room, sent_this_hour, floor_score)
+    kept_ids = {id(pick.candidate) for pick in kept}
+    extra = [
+        pick for pick in carried
+        if is_official_reset_notice(pick.candidate) and id(pick.candidate) not in kept_ids
+    ]
+    return kept + extra[:1]
 
 
 def _concrete_floor(pick: Pick) -> bool:
@@ -1097,7 +1289,12 @@ _TEXTBOOK_WHY_FILLER = re.compile(
     r"expands? (?:foreign )?semiconductor manufacturing footprint|"
     r"signals? (?:growing|increasing|rising) (?:demand|pressure|competition)|"
     r"highlights? (?:growing|increasing|rising) (?:demand|pressure|concerns|scrutiny)|"
-    r"underscores? (?:broader|growing) (?:concerns|demand|momentum))\b",
+    r"underscores? (?:broader|growing) (?:concerns|demand|momentum)|"
+    r"reflects? ongoing pricing adjustments|"
+    r"amid ongoing efforts to evaluate|"
+    r"fill(?:s|ing)? persistent vacancies|"
+    r"stalls? the administration['’]s leadership transition|"
+    r"reflects? tax obligations settled)\b",
     re.I,
 )
 
@@ -1118,23 +1315,32 @@ def _clean_why(headline: str, why: str) -> str:
 
 
 def _fallback_why(headline: str, summary: str) -> str:
-    """One source sentence the headline does not already say, or nothing."""
+    """One or two distinct source sentences the headline does not already say, or nothing."""
     extra = _strip_overlapping_lead(headline, summary)
     if not extra:
         return ""
-    sentence = re.split(r"(?<=[.!?])\s+", extra, maxsplit=1)[0].strip()
-    if len(sentence) < 40:
+    raw_sentences = re.split(r"(?<=[.!?])\s+", extra)
+    kept: list[str] = []
+    source_probe = f"{headline} {summary}"
+    for part in raw_sentences:
+        sentence = part.strip()
+        if len(sentence) < 35:
+            continue
+        if _TEXTBOOK_WHY_FILLER.search(sentence) and not _numbers(sentence):
+            continue
+        if not numbers_grounded(sentence, source_probe):
+            continue
+        kept.append(sentence)
+        if len(kept) >= 2 or sum(len(s) for s in kept) >= WHY_MAX_CHARS - 20:
+            break
+    if not kept:
         return ""
-    if _TEXTBOOK_WHY_FILLER.search(sentence) and not _numbers(sentence):
-        return ""
-    if not numbers_grounded(sentence, f"{headline} {summary}"):
-        return ""
-    sentence = _short(sentence, WHY_MAX_CHARS)
-    if sentence and sentence[0].islower():
-        sentence = sentence[0].upper() + sentence[1:]
-    if sentence and sentence[-1] not in ".!?…":
-        sentence += "."
-    return sentence
+    combined = _short(" ".join(kept), WHY_MAX_CHARS)
+    if combined and combined[0].islower():
+        combined = combined[0].upper() + combined[1:]
+    if combined and combined[-1] not in ".!?…":
+        combined += "."
+    return combined
 
 
 def _grounded(pick: Pick) -> Pick:
@@ -1235,6 +1441,8 @@ def rule_score(item: Candidate) -> tuple[int, str]:
         return 1, ""
     entity = next((name for name, pattern in RULE_ENTITIES.items() if pattern.search(title)), "")
     score = 4
+    if is_official_reset_notice(item):
+        return 9, item.entity or entity or "OpenAI"
     if entity:
         score += 2
     else:
@@ -1335,7 +1543,7 @@ def rule_picks(
         score, entity = rule_score(item)
         if score < min_score:
             continue
-        if item.kind == "social" or editor_junk_reason(item):
+        if (item.kind == "social" and not is_official_reset_notice(item)) or editor_junk_reason(item):
             continue
         if _launch_only(clean_title(item.title)) and not (
             entity in RULE_LAUNCH_ENTITIES and TIER1.search(item.source) and RULE_FLAGSHIP.search(item.title)
@@ -1348,9 +1556,13 @@ def rule_picks(
         if any(similar(tokens, title_tokens(p.headline)) for p in picks):
             continue
         # Without a model to tell events apart, allow one alert per company or topic a day.
-        if any(_same_entity(entity, other) for other in recent_entities | {p.entity for p in picks}):
+        # An official usage reset is not blocked by an earlier alert about the same lab.
+        if not is_official_reset_notice(item) and any(
+            _same_entity(entity, other) for other in recent_entities | {p.entity for p in picks}
+        ):
             continue
-        picks.append(Pick(item, score, entity, rule_category(title), title, "", False))
+        category = "AI" if is_official_reset_notice(item) else rule_category(title)
+        picks.append(Pick(item, score, entity, category, title, "", False))
     picks.sort(key=lambda p: p.score, reverse=True)
     # One a run: an hourly poll during a long outage must not turn into a stream of keyword matches.
     return picks[: max(0, min(1, config.max_per_run, room))]
@@ -1380,9 +1592,11 @@ def _fallback_picks(
     used = _fallback_sent(memory, now)
     room = min(room, max(0, config.fallback_max_per_day - len(used)))
     picks = rule_picks(items, sent, config, room, now)
-    # A second poll in the same hour stays quiet unless the keyword scorer found a 10.
+    picks = _carry_official_resets(items, picks, sent)
+    # A second poll in the same hour stays quiet unless the keyword scorer found a 10
+    # or an official developer posted a usage reset.
     if sent_this_hour:
-        picks = [pick for pick in picks if pick.score >= 10]
+        picks = [pick for pick in picks if pick.score >= 10 or is_official_reset_notice(pick.candidate)]
     if picks:
         memory.set_meta(FALLBACK_META, json.dumps(used + [now.isoformat()] * len(picks)))
     return picks
@@ -1430,7 +1644,9 @@ def _prompt_signal(candidate: Candidate) -> int:
         score += 3
     elif TIER1.search(source):
         score += 2
-    if LOW_TIER.search(source) or candidate.kind == "social":
+    if is_official_reset_notice(candidate):
+        score += 10
+    elif LOW_TIER.search(source) or candidate.kind == "social":
         score -= 4
     return score
 
@@ -1478,6 +1694,108 @@ def _prompt_slate(items: list[Candidate], now: datetime, recent_hours: float) ->
     return sorted(chosen_recent + chosen_older, key=lambda item: item.published_at, reverse=True)
 
 
+def _hourly_fill_ok(
+    item: Candidate,
+    sent: list[SentStory],
+    already_sent: Callable[[Candidate], bool] | None,
+    *,
+    memory: NewsMemory | None = None,
+    cutoff: datetime | None = None,
+) -> bool:
+    """A quiet hour may carry this story only when it is unused, concrete, and not junk."""
+    if item.published_at is None or item.published_at.utcoffset() is None:
+        return False
+    title = clean_title(item.title)
+    if len(title) < 20:
+        return False
+    if item.kind == "social" and not is_official_reset_notice(item):
+        return False
+    if editor_junk_reason(item) or RULE_JUNK.search(title):
+        return False
+    if already_sent and already_sent(item):
+        return False
+    if memory is not None and memory.sent_at_url(url_key(item.url)) is not None:
+        return False
+    if RULE_WEAK.search(title) and not has_hard_facts(title):
+        return False
+    score, entity = rule_score(item)
+    resolved_entity = item.entity or entity
+    if _launch_only(title) and not (
+        entity in RULE_LAUNCH_ENTITIES and TIER1.search(item.source) and RULE_FLAGSHIP.search(item.title)
+    ):
+        return False
+    probe = f"{title} {(item.summary or '')[:300]}"
+    if not (
+        has_hard_facts(title)
+        or RULE_EVENT.search(title)
+        or has_hard_facts(probe)
+        or is_official_reset_notice(item)
+    ):
+        return False
+    tokens = title_tokens(title)
+    if any(same_event(tokens, story.tokens, resolved_entity, story.entity) for story in sent):
+        return False
+    if cutoff is not None and resolved_entity and _entity_recently_alerted(resolved_entity, sent, [], cutoff):
+        return False
+    return score >= 1
+
+
+def _hourly_fill(
+    news: list[Candidate],
+    sent: list[SentStory],
+    config: EditorConfig,
+    now: datetime,
+    already_sent: Callable[[Candidate], bool] | None = None,
+    *,
+    memory: NewsMemory | None = None,
+) -> Pick | None:
+    """Best unused concrete story for an hour that would otherwise stay silent."""
+    since = now - timedelta(hours=config.max_window_hours)
+    cutoff = None if config.entity_cooldown_hours <= 0 else now - timedelta(hours=config.entity_cooldown_hours)
+    pool = [
+        item for item in news
+        if item.published_at is not None
+        and item.published_at.utcoffset() is not None
+        and since <= item.published_at <= now + timedelta(minutes=10)
+        and _hourly_fill_ok(item, sent, already_sent, memory=memory, cutoff=cutoff)
+    ]
+    if not pool:
+        return None
+    pool.sort(key=lambda item: (_prompt_signal(item), _source_authority(item), item.published_at), reverse=True)
+    item = pool[0]
+    title = clean_title(item.title)
+    headline = _short(title, HEADLINE_MAX_CHARS)
+    why = _fallback_why(headline, item.summary or "")
+    _score, entity = rule_score(item)
+    entity = item.entity or entity or "Markets"
+    if entity == "Alphabet / Google":
+        entity = "Google"
+    category = "AI" if is_official_reset_notice(item) else rule_category(title)
+    return Pick(item, WIRE_FLOOR_SCORE, entity, category, headline, why, False)
+
+
+def _apply_hourly_fill(
+    result: EditorResult,
+    news: list[Candidate],
+    memory: NewsMemory,
+    config: EditorConfig,
+    now: datetime,
+    already_sent: Callable[[Candidate], bool] | None = None,
+) -> None:
+    """If this clock hour has sent nothing, put one concrete unused story on the wire."""
+    if not config.token or result.fallback or result.picks:
+        return
+    sent_this_hour = memory.sent_since(now.replace(minute=0, second=0, microsecond=0))
+    if sent_this_hour:
+        return
+    pick = _hourly_fill(news, memory.recent(now, PROMPT_SENT_HOURS), config, now, already_sent, memory=memory)
+    if pick is None:
+        return
+    result.picks = [pick]
+    if all(id(item) != id(pick.candidate) for item in result.judged):
+        result.judged.append(pick.candidate)
+
+
 def review(
     news: list[Candidate],
     memory: NewsMemory,
@@ -1509,12 +1827,16 @@ def review(
     result = EditorResult(considered=len(items), judged=items + collapsed + rejected)
     if not items:
         result.note = "no fresh headlines"
+        _apply_hourly_fill(result, news, memory, config, now, already_sent)
         return result, items
     sent = memory.recent(now, PROMPT_SENT_HOURS)
     room = max(0, config.max_per_day - memory.sent_count(now))
     sent_this_hour = memory.sent_since(now.replace(minute=0, second=0, microsecond=0))
     if not config.token:
-        result.picks = _fallback_picks(items, sent, config, room, now, memory, sent_this_hour=sent_this_hour)
+        result.picks = _keep_official_resets(
+            items, _fallback_picks(items, sent, config, room, now, memory, sent_this_hour=sent_this_hour),
+            sent, config, room, sent_this_hour, WIRE_FLOOR_SCORE,
+        )
         return result, items
     def recently_failed(model: str) -> bool:
         stamp = memory.get_meta(f"model_failed:{model}")
@@ -1540,7 +1862,10 @@ def review(
         # Only clear-cut big news goes out while the model is down.
         result.fallback = True
         result.note = str(error)
-        result.picks = _fallback_picks(items, sent, config, room, now, memory, sent_this_hour=sent_this_hour)
+        result.picks = _keep_official_resets(
+            items, _fallback_picks(items, sent, config, room, now, memory, sent_this_hour=sent_this_hour),
+            sent, config, room, sent_this_hour, WIRE_FLOOR_SCORE,
+        )
         return result, items
     memory.delete_meta(f"model_failed:{model}")
     result.model = model
@@ -1577,6 +1902,13 @@ def review(
                 sc >= base_min_score or has_hard_facts(clean_title(cand.title)) or bool(RULE_EVENT.search(clean_title(cand.title)))
             ):
                 held_ids.add(id(cand))
+    lite_held = set(held_ids)
+    result.picks = _keep_official_resets(
+        items, result.picks, sent, config, room, sent_this_hour, floor_score, eligible,
+    )
+    kept_ids = {id(pick.candidate) for pick in result.picks}
+    held_ids = lite_held | {id(pick.candidate) for pick in eligible if id(pick.candidate) not in kept_ids}
     if held_ids:
         result.judged = [item for item in result.judged if id(item) not in held_ids]
+    _apply_hourly_fill(result, news, memory, config, now, already_sent)
     return result, items

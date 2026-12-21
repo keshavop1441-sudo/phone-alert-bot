@@ -8,7 +8,7 @@ Every poll, `editor.py` takes the fresh headlines from all sources and decides w
 
 1. **Skip what it has already seen.** It remembers the real headline of every alert it sent for 14 days, and every headline it has already judged for 4 days. Rewrites of a sent story by another outlet are dropped before any scoring.
 2. **Judge importance.** With a free Gemini API key in the `LLM_API_KEY` secret, a Gemini Flash model scores each headline 1–10 against a strict "important, concrete, tech or finance" bar and sees the list of alerts already sent. It drops previews, opinion, interviews, market chatter and rumours, picks one item per event, and only lets a repeat through as an `Update:` with a materially new fact. Without a key, or while the model is down, a strict built-in scorer sends only clear-cut big news (score 9+), at most one alert per company a day.
-3. **Send only what clears the bar.** Score 8+ with the model (9+ for the built-in scorer), at most 3 per poll and 12 a day. There is no quota to fill, so a quiet day stays quiet. A 10 (a Fed decision, a CPI print, a flagship model launch) goes out at top priority even when the day is full.
+3. **Send a real update every hour.** Score 8+ with the model, at most 3 an hour. If that hour is still empty, the editor sends one unused concrete story from the last 12 hours, including a story the model already saw and skipped. Junk, repeats, opinion, and minor launches stay out. The built-in scorer still sends only clear-cut big news, at most 3 a day. A 10 (a Fed decision, a CPI print, a flagship model launch) goes out at top priority even when the day is full.
 
 The phone line is one sentence of what happened plus a short reason it matters, e.g. `Samsung · DEAL — Samsung agrees to buy Modexus for $14.5B. Pushes the memory-chip maker into AI data-center cooling.`
 
@@ -106,7 +106,7 @@ Dedicated policy monitoring covers enacted or officially ordered restrictions on
 
 The optional Cloudflare Workers Free timer in `scheduler/` calls the existing private GitHub workflow. It checks recent runs, cancels an unfinished run older than 20 minutes, and then dispatches. It has no public HTTP route. A repository-scoped GitHub token with Actions write access is supplied as the Worker secret `GITHUB_ACTIONS_TOKEN`.
 
-The Worker polls hourly and adds a half-hour poll from 14:00 to 19:59 UTC on weekdays. The maximum 31-day calendar has 882 timer slots. At the two-minute external job limit, they reserve 1,764 standard Linux minutes. Review total account usage if other private repositories also use Actions.
+The Worker starts the hourly poll at minute 28 UTC, so the update lands around the top of the next India hour, and adds a catch-up poll at minute 58 from 14:00 to 19:59 UTC on weekdays. The maximum 31-day calendar has 882 timer slots. At the two-minute external job limit, they reserve 1,764 standard Linux minutes. Review total account usage if other private repositories also use Actions.
 
 After the Worker produces a successful hosted poll, set the repository variable `EXTERNAL_POLL_ENABLED=true` to skip GitHub's hosted cron jobs. Set the variable to `false` to resume native hosted scheduling.
 
@@ -132,7 +132,7 @@ For a timestamp published by investor relations, create `earnings_schedule.json`
 
 ### X and Truth Social posts
 
-Built-in `$0` X and Truth Social monitoring uses Google News RSS queries for tracked accounts. A targeted search covers changes to AI tool quotas and usage limits. For Antigravity and Codex, NextReset discovers announcement links and FxTwitter supplies the public post text. These alerts link to the original post.
+Built-in `$0` X and Truth Social monitoring uses Google News RSS queries for tracked accounts. A targeted search covers changes to AI tool quotas and usage limits. For Antigravity and Codex, NextReset discovers announcement links, including a reset that is scheduled but not yet landed, and FxTwitter supplies the public post text. An official developer post that a usage reset is scheduled or has landed is sent even when the wording is casual. These alerts link to the original post.
 
 If you also want direct first-party social polling:
 

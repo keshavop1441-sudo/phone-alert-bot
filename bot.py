@@ -1940,10 +1940,18 @@ def run_editor(
     channels = settings.notification_channels
     with AlertState(state_path) as old_state, _editor.NewsMemory(state_path) as memory:
         memory.prune(now)
-        if memory.is_empty() and "ntfy" in channels and settings.ntfy_url:
-            seeded = _editor.seed_from_ntfy(memory, settings.ntfy_url, settings.ntfy_token, now)
-            if seeded:
-                LOG.info("Editor memory was empty; loaded %d recent alerts from ntfy.", seeded)
+        if "ntfy" in channels and settings.ntfy_url:
+            if memory.is_empty():
+                seeded = _editor.seed_from_ntfy(memory, settings.ntfy_url, settings.ntfy_token, now)
+                if seeded:
+                    LOG.info("Editor memory was empty; loaded %d recent alerts from ntfy.", seeded)
+            elif not dry_run:
+                # Reconcile against live ntfy history (12h) so a stale cache never re-sends a recent alert.
+                synced = _editor.seed_from_ntfy(
+                    memory, settings.ntfy_url, settings.ntfy_token, now, timeout=6, since="12h",
+                )
+                if synced:
+                    LOG.info("Synced %d recent alerts from ntfy into editor memory.", synced)
 
         def old_bot_sent(candidate: Candidate) -> bool:
             key = f"url:{_digest(_clean_url(candidate.url))}"
@@ -1977,6 +1985,59 @@ def run_editor(
                         item = replace(item, summary=combined[:3000])
                 enriched_news.append(item)
             news = enriched_news
+
+        # Enrich up to 8 highest-signal thin-summary articles in parallel so the editor has
+        # real lead context (how it happened, who is who, mechanism) instead of a bare RSS title.
+        if config.token and hasattr(_sources, "fetch_article_context"):
+            ctx_since = now - timedelta(hours=config.max_window_hours)
+            thin_indices: list[tuple[int, int]] = []
+            for idx, item in enumerate(news):
+                if (
+                    item.kind == "news"
+                    and item.published_at is not None
+                    and item.published_at.utcoffset() is not None
+                    and ctx_since <= item.published_at <= now + timedelta(minutes=10)
+                    and len((item.summary or "").strip()) < 180
+                    and not memory.knows(*_editor.candidate_keys(item))
+                    and not _editor.editor_junk_reason(item)
+                ):
+                    sig = _editor._prompt_signal(item)
+                    if sig >= 6:
+                        thin_indices.append((sig, idx))
+            if thin_indices:
+                thin_indices.sort(key=lambda pair: (pair[0], news[pair[1]].published_at), reverse=True)
+                target_indices = [idx for _, idx in thin_indices[:8]]
+                raw_timeout = settings.http_timeout if isinstance(settings.http_timeout, (int, float)) else 4.0
+                ctx_timeout = min(float(raw_timeout), 4.0)
+                enriched_map: dict[int, str] = {}
+                pool = ThreadPoolExecutor(max_workers=min(4, len(target_indices)))
+                try:
+                    futures = {
+                        pool.submit(_sources.fetch_article_context, news[idx].url, ctx_timeout): idx
+                        for idx in target_indices
+                    }
+                    try:
+                        for future in as_completed(futures, timeout=8.0):
+                            idx = futures[future]
+                            try:
+                                text = future.result()
+                            except Exception:
+                                text = ""
+                            if text:
+                                enriched_map[idx] = text
+                    except TimeoutError:
+                        pass
+                finally:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                if enriched_map:
+                    news = [
+                        replace(
+                            item,
+                            summary=(f"{item.summary} — {enriched_map[i]}" if item.summary else enriched_map[i])[:1200],
+                        )
+                        if i in enriched_map else item
+                        for i, item in enumerate(news)
+                    ]
 
         result, items = _editor.review(news, memory, config, now, already_sent=old_bot_sent)
         picks = result.picks

@@ -227,6 +227,34 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(alerts, [])
         self.assertEqual(get.call_count, 1)
 
+    def test_usage_tracker_reads_a_scheduled_reset_announcement(self):
+        account = "thsottiaux"
+        post_id = "2134162240869916889"
+        stamp = "2026-12-19T05:41:43Z"
+        url = f"https://x.com/{account}/status/{post_id}"
+        body = "OK fine. Reset landing tomorrow by 4pm PST. Merry GPT-6.3 Astra."
+        event = {"lifecycle": "scheduled", "evidence": [{"sourceUrl": url, "publishedAt": stamp}]}
+        skipped = {"lifecycle": "expired_unconfirmed", "evidence": [{
+            "sourceUrl": f"https://x.com/{account}/status/2131602423676641488",
+            "publishedAt": stamp,
+        }]}
+        post = {"id": post_id, "url": url, "author": {"screen_name": account}, "text": body}
+        now = datetime(2026, 12, 19, 9, 11, tzinfo=UTC)
+        with (
+            patch("sources._usage_tracker_cache", {}),
+            patch("sources._get", side_effect=[
+                json_response({"events": [event, skipped]}), json_response({"tweet": post}),
+            ]) as get,
+        ):
+            alerts = fetch_usage_announcements(
+                now, name="Codex usage notices", url="https://nextreset.org/api/v1/events.json",
+                account=account, timeout=10, window_minutes=360,
+            )
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0].title, body)
+        self.assertEqual(alerts[0].url, url)
+
     def test_x_api_uses_verified_author_and_long_post_text(self):
         payload = {"data": [
             {"author_id": "1", "id": "123", "created_at": "2026-11-24T11:30:00Z",
