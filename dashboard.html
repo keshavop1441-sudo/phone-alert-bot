@@ -687,7 +687,7 @@
     }
 
     .card-subcopy a:hover {
-      color: var(--text-primary);
+      color: var(--text);
     }
 
     .card-footer {
@@ -725,7 +725,7 @@
     }
 
     a.source-domain:hover {
-      color: var(--text-primary);
+      color: var(--text);
       text-decoration: underline;
     }
 
@@ -1112,19 +1112,22 @@
           return { headline: lines[0], detail: lines.slice(1).join("\n") };
         }
         const single = lines[0];
-        const dash = single.match(/^(.{12,}?)\s+[—–]\s+(\S.+)$/);
-        if (dash) return { headline: dash[1].trim(), detail: dash[2].trim() };
         const abbrevRe = /^(?:[A-Z]\.|U\.S\.(?:A\.)?|U\.K\.|E\.U\.|S\.E\.C\.|Inc\.|Corp\.|Ltd\.|Co\.|Mr\.|Mrs\.|Ms\.|Dr\.|Sen\.|Rep\.|Gov\.|Pres\.|Jan\.|Feb\.|Mar\.|Apr\.|Jun\.|Jul\.|Aug\.|Sep\.|Sept\.|Oct\.|Nov\.|Dec\.|St\.|No\.|vs\.)$/i;
         for (let i = 16; i < single.length - 2; i++) {
           const ch = single[i];
           if (ch !== "." && ch !== "!" && ch !== "?") continue;
-          if (single[i + 1] !== " ") continue;
-          const rest = single.slice(i + 2);
+          let end = i + 1;
+          while (end < single.length && /["”’')\]]/.test(single[end])) end++;
+          if (single[end] !== " ") continue;
+          const rest = single.slice(end + 1);
           if (!/^(?:[A-Z](?:[A-Za-z.]|\s)|["“'\d$€£₹])/.test(rest)) continue;
-          const token = single.slice(0, i + 1).trim().split(/\s+/).pop() || "";
+          const rawToken = single.slice(0, i + 1).trim().split(/\s+/).pop() || "";
+          const token = rawToken.replace(/^["“‘'(\[]+/, "");
           if (abbrevRe.test(token)) continue;
-          return { headline: single.slice(0, i + 1).trim(), detail: rest.trim() };
+          return { headline: single.slice(0, end).trim(), detail: rest.trim() };
         }
+        const dash = single.match(/^(.{12,}?)\s+[—–]\s+(\S.+)$/);
+        if (dash) return { headline: dash[1].trim(), detail: dash[2].trim() };
         return { headline: single, detail: "" };
       }
 
@@ -1531,9 +1534,13 @@
           await loadAlerts();
           if (res.ids && res.ids.length > 0) {
             showToast(`Cleared ${res.ids.length} alert${res.ids.length === 1 ? "" : "s"}`, async () => {
-              await postJson("/api/alerts/restore", { ids: res.ids });
-              await loadAlerts();
-              showToast("Restored alerts");
+              try {
+                await postJson("/api/alerts/restore", { ids: res.ids });
+                await loadAlerts();
+                showToast("Restored alerts");
+              } catch {
+                showToast("Could not restore alerts.");
+              }
             });
           }
         } catch {
@@ -1650,6 +1657,7 @@
       });
 
       document.addEventListener("keydown", (ev) => {
+        if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
         const tag = (ev.target && ev.target.tagName) || "";
         if (tag === "INPUT" || tag === "TEXTAREA") {
           if (ev.key === "Escape") {
@@ -1673,7 +1681,7 @@
           cards[next].focus();
         } else if (ev.key === "k" && cards.length) {
           ev.preventDefault();
-          const prev = Math.max(0, state.focusedIndex - 1);
+          const prev = Math.min(cards.length - 1, Math.max(0, state.focusedIndex - 1));
           cards[prev].focus();
         } else if (ev.key === "d" && cards[state.focusedIndex]) {
           ev.preventDefault();
@@ -1681,7 +1689,7 @@
           const item = filteredAlerts()[state.focusedIndex];
           if (state.view === "cleared" && item && item.deleted_remotely) return;
           markDone(card.dataset.id, state.view === "cleared", card, state.view === "cleared" ? "Restored to inbox" : "Marked done");
-        } else if ((ev.key === "o" || ev.key === "Enter") && cards[state.focusedIndex]) {
+        } else if ((ev.key === "o" || (ev.key === "Enter" && ev.target && ev.target.matches && ev.target.matches("article.card"))) && cards[state.focusedIndex]) {
           const link = cards[state.focusedIndex].querySelector("a.link-btn");
           if (link) {
             ev.preventDefault();

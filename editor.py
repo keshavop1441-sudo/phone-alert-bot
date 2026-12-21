@@ -125,9 +125,14 @@ class EditorConfig:
         if not raw_api_url:
             api_url = DEFAULT_API_URL
         else:
-            parsed_url = urlsplit(raw_api_url)
+            try:
+                parsed_url = urlsplit(raw_api_url)
+                _ = parsed_url.port
+            except ValueError:
+                parsed_url = None
             safe_url = bool(
-                parsed_url.hostname
+                parsed_url is not None
+                and parsed_url.hostname
                 and not parsed_url.username
                 and not parsed_url.password
                 and (
@@ -475,20 +480,26 @@ def seed_from_ntfy(
         if not isinstance(message, dict) or message.get("event") != "message":
             continue
         body = str(message.get("message") or "")
-        if body.startswith("[TEST]") or "test" in (message.get("tags") or []):
-            continue
-        click_url = str(message.get("click") or "")
-        if memory.knows(url_key(click_url) if click_url else "", title_key(body)):
-            continue
         title = str(message.get("title") or "")
         try:
             title = str(make_header(decode_header(title)))
         except (ValueError, LookupError):
             pass
+        if (
+            body.startswith("[TEST]")
+            or "test" in (message.get("tags") or [])
+            or title.rstrip().upper().endswith("· TEST")
+            or "this is a test notification" in body.lower()
+        ):
+            continue
+        click_url = str(message.get("click") or "")
+        headline_part = re.split(r"(?<=[.!?])\s+(?=[A-Z\"“'\d])", " ".join(body.split()), maxsplit=1)[0]
+        if memory.knows(url_key(click_url) if click_url else "", title_key(headline_part), title_key(body)):
+            continue
         entity = title.split("·")[0].strip()
         stamp = message.get("time")
         sent_at = datetime.fromtimestamp(stamp, timezone.utc) if isinstance(stamp, (int, float)) else now
-        memory.seed(body, entity, click_url, sent_at)
+        memory.seed(headline_part, entity, click_url, sent_at)
         seeded += 1
     return seeded
 
@@ -568,7 +579,7 @@ def fresh_candidates(
     since = now - timedelta(hours=window_hours)
     sent = memory.recent(now, PROMPT_SENT_HOURS)
     prompt_sent_ids = {story.row_id for story in sent[:MAX_PROMPT_SENT]}
-    clusters: list[tuple[list[Candidate], frozenset[str]]] = []
+    clusters: list[tuple[list[Candidate], frozenset[str], str]] = []
     aware_news = [c for c in news if c.published_at is not None and c.published_at.utcoffset() is not None]
     for candidate in sorted(aware_news, key=lambda c: c.published_at, reverse=True):
         if not (since <= candidate.published_at <= now + timedelta(minutes=10)):
@@ -596,7 +607,8 @@ def fresh_candidates(
                 rejected.append(candidate)
             continue
         tokens = title_tokens(title)
-        overlap = [story for story in sent if same_event(tokens, story.tokens, candidate.entity, story.entity)]
+        cand_entity = candidate.entity or next((n for n, p in RULE_ENTITIES.items() if p.search(title)), "")
+        overlap = [story for story in sent if same_event(tokens, story.tokens, cand_entity, story.entity)]
         if url_story is not None and any(story.row_id == url_story.row_id for story in sent):
             overlap = [url_story] + [story for story in overlap if story.row_id != url_story.row_id]
         if overlap:
@@ -613,13 +625,13 @@ def fresh_candidates(
             if story.row_id in prompt_sent_ids:
                 possible_updates[candidate] = (story.row_id, facts)
         matched_cluster = next(
-            (cluster for cluster in clusters if same_event(tokens, cluster[1], candidate.entity, cluster[0][0].entity)),
+            (cluster for cluster in clusters if same_event(tokens, cluster[1], cand_entity, cluster[2])),
             None,
         )
         if matched_cluster is not None:
             matched_cluster[0].append(candidate)
             continue
-        clusters.append(([candidate], tokens))
+        clusters.append(([candidate], tokens, cand_entity))
         # A caller that does not ask for a ranked slate keeps the historical newest-90 cut.
         if recent_hours is None and len(clusters) >= MAX_PROMPT_ITEMS:
             break
@@ -635,7 +647,7 @@ def fresh_candidates(
 
     picked: list[Candidate] = []
     cluster_siblings: dict[int, list[Candidate]] = {}
-    for members, _ in clusters:
+    for members, _, _ in clusters:
         best = max(members, key=_rep_rank)
         siblings = [m for m in members if m is not best]
         picked.append(best)
@@ -867,7 +879,8 @@ def _listed_models(config: EditorConfig) -> list[str]:
         name = model_id.split("/", 1)[1] if model_id.startswith("models/") else model_id
         match = re.fullmatch(r"gemini-(\d+(?:\.\d+)?)-flash(-lite)?", name)
         if match:
-            ranked.append((match.group(2) is None, float(match.group(1)), name))
+            version = tuple(int(part) for part in match.group(1).split("."))
+            ranked.append((match.group(2) is None, version, name))
     ranked.sort(reverse=True)
     return [name for *_rest, name in ranked[:3]]
 
@@ -1030,6 +1043,7 @@ class Pick:
     headline: str
     why: str
     update: bool
+    source_summary: str = ""
 
 
 def _short(text: str, limit: int) -> str:
@@ -1069,6 +1083,7 @@ def choose(
     sent_this_hour: int = 0,
     floor_score: int = WIRE_FLOOR_SCORE,
     eligible_out: list | None = None,
+    fused_summaries: dict[Candidate, str] | None = None,
 ) -> list[Pick]:
     by_id = {f"N{index}": item for index, item in enumerate(items, 1)}
     sent_ids = {f"S{story.row_id}" for story in sent}
@@ -1076,14 +1091,18 @@ def choose(
     cutoff = None if config.entity_cooldown_hours <= 0 else now - timedelta(hours=config.entity_cooldown_hours)
     picks: list[Pick] = []
     raw = reply.get("picks") if isinstance(reply, dict) else None
-    for entry in raw if isinstance(raw, list) else []:
+    scored_entries: list[tuple[int, int, dict]] = []
+    for idx, entry in enumerate(raw if isinstance(raw, list) else []):
         if not isinstance(entry, dict):
             continue
-        candidate = by_id.get(str(entry.get("id", "")).strip().upper())
         try:
-            score = int(float(entry.get("score", 0)))
+            sc = int(float(entry.get("score", 0)))
         except (TypeError, ValueError, OverflowError):
             continue
+        scored_entries.append((sc, -idx, entry))
+    scored_entries.sort(reverse=True)
+    for score, _neg_idx, entry in scored_entries:
+        candidate = by_id.get(str(entry.get("id", "")).strip().upper())
         if candidate is None or score < min(config.min_score, floor_score):
             continue
         sent_id = _sent_ref(entry.get("sent_id"))
@@ -1134,6 +1153,7 @@ def choose(
             headline=("Update: " + headline) if update and not headline.lower().startswith("update") else headline,
             why=_short(entry.get("why"), WHY_MAX_CHARS),
             update=update,
+            source_summary=(fused_summaries or {}).get(candidate, ""),
         ))
     picks.sort(key=lambda p: p.score, reverse=True)
     if eligible_out is not None:
@@ -1196,7 +1216,8 @@ def _carry_official_resets(items: list[Candidate], picks: list[Pick], sent: list
             if part.strip() and part.strip() != sentence and not part.strip().lower().startswith("merry ")
         ]
         why = _short(rest[0], WHY_MAX_CHARS) if rest else ""
-        entity = item.entity or "OpenAI"
+        inferred = next((name for name, pat in RULE_ENTITIES.items() if pat.search(f"{item.title} {item.source}")), "")
+        entity = item.entity or inferred or "OpenAI"
         if entity == "Alphabet / Google":
             entity = "Google"
         carried.append(Pick(item, 9, entity, "AI", headline, why, False))
@@ -1344,7 +1365,8 @@ def _fallback_why(headline: str, summary: str) -> str:
 
 
 def _grounded(pick: Pick) -> Pick:
-    source = f"{pick.candidate.title} {pick.candidate.summary}"
+    extra_summary = pick.source_summary or ""
+    source = f"{pick.candidate.title} {pick.candidate.summary} {extra_summary}"
     headline, why = pick.headline, _clean_why(pick.headline, pick.why)
     body = headline[len("Update: "):] if pick.update and headline.startswith("Update: ") else headline
     if not numbers_grounded(body, source):
@@ -1354,8 +1376,9 @@ def _grounded(pick: Pick) -> Pick:
     if why and not numbers_grounded(why, source):
         why = ""
     if not why:
-        why = _fallback_why(headline, pick.candidate.summary or "")
-    return Pick(pick.candidate, pick.score, pick.entity, pick.category, headline, why, pick.update)
+        combined_summary = f"{pick.candidate.summary or ''} {extra_summary}".strip()
+        why = _fallback_why(headline, combined_summary)
+    return Pick(pick.candidate, pick.score, pick.entity, pick.category, headline, why, pick.update, extra_summary)
 
 
 def to_alert(pick: Pick, url: str) -> Alert:
@@ -1785,6 +1808,8 @@ def _apply_hourly_fill(
     """If this clock hour has sent nothing, put one concrete unused story on the wire."""
     if not config.token or result.fallback or result.picks:
         return
+    if memory.sent_count(now) >= config.max_per_day:
+        return
     sent_this_hour = memory.sent_since(now.replace(minute=0, second=0, microsecond=0))
     if sent_this_hour:
         return
@@ -1883,6 +1908,7 @@ def review(
     result.picks = choose(
         reply, items, sent, config, room, now,
         sent_this_hour=sent_this_hour, floor_score=floor_score, eligible_out=eligible,
+        fused_summaries=fused_summaries,
     )
     kept_ids = {id(pick.candidate) for pick in result.picks}
     # Stories that cleared the bar but lost the hourly or daily cap stay eligible next poll.

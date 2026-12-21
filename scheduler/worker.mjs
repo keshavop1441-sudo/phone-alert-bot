@@ -3,7 +3,7 @@ const workflow = "/repos/keshavop1441-sudo/phone-alert-bot/actions/workflows/ale
 const recentWindowMs = 20 * 60 * 1000;
 const requestLimitMs = 8000;
 const dispatchTitle = "Phone alerts (external timer)";
-const stuckStatuses = ["in_progress", "queued", "pending"];
+const stuckStatuses = ["in_progress", "queued", "pending", "waiting"];
 
 export async function dispatchPoll(env, now = Date.now(), send = fetch) {
   const token = env.GITHUB_ACTIONS_TOKEN;

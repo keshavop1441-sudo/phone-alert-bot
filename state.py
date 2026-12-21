@@ -93,6 +93,7 @@ class AlertState:
             """
         )
         self.db.execute("CREATE INDEX IF NOT EXISTS deliveries_claim ON deliveries(claim_id)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS deliveries_expires ON deliveries(expires_at)")
         self.db.commit()
 
     def __enter__(self):

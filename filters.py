@@ -859,10 +859,10 @@ AI_ACCESS_NOISE = re.compile(
 OFFICIAL_USAGE_RESET = re.compile(
     r"\b(?:"
     r"reset\s+(?:is\s+)?(?:landing|lands|landed|incoming|scheduled|done|complete(?:d)?|online)|"
-    r"(?:global|usage|quota|codex|gemini)\s+resets?|"
+    r"(?:global|usage|quota|codex|gemini|claude|antigravity)\s+resets?|"
     r"banked\s+resets?|"
-    r"(?:we(?:['’]re|\s+are)?|i)\s+(?:will\s+)?reset(?:ting)?|"
-    r"resetting\s+(?:(?:gemini|codex|usage)\s+)?(?:quotas?|limits?|usage)|"
+    r"(?:we(?:['’](?:re|ve)|\s+(?:are|have))?|i)\s+(?:will\s+)?reset(?:ting)?\b.{0,40}\b(?:quotas?|limits?|usage|caps?|credits?|allowances?|plans?|codex|gemini|claude|antigravity)|"
+    r"resetting\s+(?:(?:gemini|codex|claude|antigravity|usage)\s+)?(?:quotas?|limits?|usage)|"
     r"(?:usage\s+)?limits?\s+(?:have\s+been\s+|were\s+|are\s+)?reset"
     r")\b",
     re.I,
@@ -1515,6 +1515,11 @@ def _is_cramer_trusted_publisher(source: str) -> bool:
     return norm.startswith(CRAMER_TRUSTED_PREFIXES)
 
 
+_LOW_QUALITY_PREFIXES = tuple(
+    f"{pub}{sep}" for pub in LOW_QUALITY_PUBLISHERS for sep in (" ", ".", " -")
+)
+
+
 def _is_low_quality_publisher(source: str) -> bool:
     norm = " ".join(_clean(source).casefold().split()).strip(" .").removeprefix("www.")
     if not norm:
@@ -1522,10 +1527,7 @@ def _is_low_quality_publisher(source: str) -> bool:
     base = norm.removesuffix(".com").strip(" .")
     if norm in LOW_QUALITY_PUBLISHERS or base in LOW_QUALITY_PUBLISHERS:
         return True
-    return any(
-        norm.startswith(f"{pub} ") or norm.startswith(f"{pub}.") or norm.startswith(f"{pub} -")
-        for pub in LOW_QUALITY_PUBLISHERS
-    )
+    return norm.startswith(_LOW_QUALITY_PREFIXES)
 
 
 def _issuer(
@@ -3930,6 +3932,10 @@ _EDITOR_JUNK_PATTERNS = (
     )),
 )
 _EDITOR_CREDIT_RATING = re.compile(r"\b(?:moody['’]?s|fitch|s&p global ratings|credit rating|sovereign)\b", re.I)
+_EDITOR_MACRO_CONFIRMATION = re.compile(
+    r"\b(?:federal reserve|fed\s+chair|fomc|treasury\s+secretary|commerce\s+secretary|trade\s+representative|\bustr\b)\b",
+    re.I,
+)
 # A hard number (8%, 25 bps, $5.5 billion) means a reported fact, not a preview or explainer.
 _EDITOR_HARD_FACT = re.compile(
     r"\d[\d.,]*\s*(?:%|(?:percent|bps|basis points|billion|million|trillion|crore)\b)|[$€£₹]\s?\d", re.I,
@@ -3959,7 +3965,7 @@ def editor_junk_reason(candidate: Candidate) -> str:
     if len(title) < 20:
         title = raw
     if _EDITOR_JUNK_PREFIX.search(title) or _EDITOR_WIRE_FEATURE.search(title) or _EDITOR_JUNK_SUFFIX.search(raw):
-        if not (re.match(r"(?:live|watch|video|insight)\s*[:|-]", title, re.I) and _EDITOR_HARD_FACT.search(title)):
+        if not (re.match(r"(?:live|watch|video|insight)\s*[:|–—-]", title, re.I) and _EDITOR_HARD_FACT.search(title)):
             return "opinion or format piece"
     if candidate.kind != "social" and title.rstrip(" .\"'’”").endswith("?"):
         return "question headline"
@@ -3967,6 +3973,8 @@ def editor_junk_reason(candidate: Candidate) -> str:
         if pattern.search(title):
             if reason == "analyst chatter" and _EDITOR_CREDIT_RATING.search(title):
                 continue  # a sovereign or credit-rating action is real news
+            if reason == "us domestic personnel" and _EDITOR_MACRO_CONFIRMATION.search(title):
+                continue  # Fed Chair / Treasury / Commerce / USTR moves global markets & tech trade
             if reason == "preview" and (_EDITOR_HARD_FACT.search(title) or (
                     _EDITOR_SAID.search(title) and not _EDITOR_REAL_PREVIEW.search(title))):
                 continue  # "shares slide 8% ahead of earnings", "Powell says ... ahead of meeting"

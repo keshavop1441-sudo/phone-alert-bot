@@ -439,6 +439,7 @@ def clear_runtime_caches() -> None:
         _article_summary_cache.clear()
         _entity_gloss_cache.clear()
         _sec_brief_cache.clear()
+        _article_context_cache.clear()
         _usage_tracker_cache.clear()
 
 
@@ -1996,7 +1997,8 @@ def fetch_sec_filing_brief(url: str, timeout: float = 8.0, user_agent: str = "")
         plain = _plain(html)
         if not re.search(r"ITEM\s+\d+\.\d+[\s\S]{0,120}\bOn\s+[A-Z]", plain, re.I):
             document_url = _sec_primary_document_url(url, html)
-            if document_url and document_url != url:
+            doc_host = (urlsplit(document_url).hostname or "").lower().rstrip(".") if document_url else ""
+            if document_url and document_url != url and doc_host in {"sec.gov", "www.sec.gov"}:
                 document = _get(document_url, timeout, headers={"User-Agent": user_agent}, sec=True)
                 plain = _plain((document.text or "")[:500_000])
         brief = sec_filing_narrative(plain)
@@ -2006,16 +2008,25 @@ def fetch_sec_filing_brief(url: str, timeout: float = 8.0, user_agent: str = "")
     return brief
 
 
-_article_context_cache: dict[str, tuple[float, str]] = {}
+_article_context_cache: OrderedDict[str, str] = OrderedDict()
 _ARTICLE_SKIP_HOSTS = frozenset({
     "news.google.com", "x.com", "twitter.com", "mobile.twitter.com", "truthsocial.com",
     "youtube.com", "youtu.be", "reddit.com", "old.reddit.com", "sec.gov", "www.sec.gov",
     "example.com", "www.example.com", "example.org", "example.net", "localhost", "127.0.0.1",
 })
-_META_DESC_RE = re.compile(
-    r'<meta\b[^>]*(?:name|property)=["\'](?:og:description|twitter:description|description)["\'][^>]*content=["\']([^"\']{35,600})["\']|'
-    r'<meta\b[^>]*content=["\']([^"\']{35,600})["\'][^>]*(?:name|property)=["\'](?:og:description|twitter:description|description)["\']',
+_META_DESC_DQ_RE = re.compile(
+    r'<meta\b[^>]*(?:name|property)=["\'](?:og:description|twitter:description|description)["\'][^>]*content="([^"]{35,600})"|'
+    r'<meta\b[^>]*content="([^"]{35,600})"[^>]*(?:name|property)=["\'](?:og:description|twitter:description|description)["\']',
     re.I,
+)
+_META_DESC_SQ_RE = re.compile(
+    r"<meta\b[^>]*(?:name|property)=[\"'](?:og:description|twitter:description|description)[\"'][^>]*content='([^']{35,600})'|"
+    r"<meta\b[^>]*content='([^']{35,600})'[^>]*(?:name|property)=[\"'](?:og:description|twitter:description|description)[\"']",
+    re.I,
+)
+_NON_BODY_BLOCKS_RE = re.compile(
+    r"<(script|style|noscript|nav|header|footer|aside|template)\b[^>]*>.*?</\1>",
+    re.I | re.S,
 )
 _P_TAG_RE = re.compile(r"<p\b[^>]*>(.*?)</p>", re.I | re.S)
 _BOILERPLATE_PARA_RE = re.compile(
@@ -2024,6 +2035,41 @@ _BOILERPLATE_PARA_RE = re.compile(
     r"continue reading|enable javascript|access to this page has been denied)\b",
     re.I,
 )
+
+
+def _is_public_article_url(url: str) -> bool:
+    """Validate that url is HTTP(S), not on a skipped host, and resolves only to global public IPs."""
+    if not isinstance(url, str) or not _http_url(url):
+        return False
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if (
+        not host
+        or host in _ARTICLE_SKIP_HOSTS
+        or host.endswith((".localhost", ".local", ".internal", ".invalid", ".test"))
+    ):
+        return False
+    import ipaddress
+    import socket
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_global and not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified)
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for _fam, _type, _proto, _canon, sockaddr in infos:
+        try:
+            ip = ipaddress.ip_address(sockaddr[0])
+        except ValueError:
+            return False
+        if not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            return False
+    return True
 
 
 def fetch_article_context(url: str, timeout: float = 4.0) -> str:
@@ -2042,37 +2088,60 @@ def fetch_article_context(url: str, timeout: float = 4.0) -> str:
         return cached if isinstance(cached, str) else ""
     excerpt = ""
     try:
-        response = _get(
-            url,
-            timeout,
-            headers={
-                "User-Agent": "Mozilla/5.0 (compatible; PhoneAlertBot/1.0; +https://github.com/keshavop1441-sudo/phone-alert-bot)",
-                "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
-            },
-        )
-        ctype = (response.headers.get("Content-Type") or "").lower()
-        if ctype and "html" not in ctype and "xml" not in ctype:
-            _cache_set(_article_context_cache, url, "")
-            return ""
-        html = (response.text or "")[:180_000]
-        parts: list[str] = []
-        meta_match = _META_DESC_RE.search(html[:40_000])
-        if meta_match:
-            desc = _plain(meta_match.group(1) or meta_match.group(2) or "")
-            if len(desc) >= 40 and not _BOILERPLATE_PARA_RE.search(desc):
-                parts.append(desc)
-        for p_match in _P_TAG_RE.finditer(html):
-            para = _plain(p_match.group(1))
-            if len(para) < 50 or len(para) > 650:
-                continue
-            if _BOILERPLATE_PARA_RE.search(para):
-                continue
-            if any(para[:60].lower() in existing.lower() or existing[:60].lower() in para.lower() for existing in parts):
-                continue
-            parts.append(para)
-            if len(parts) >= 3 or sum(len(p) for p in parts) >= 750:
+        from urllib.parse import urljoin
+        current = url
+        headers = {
+            "User-Agent": "Mozilla/5.0 (compatible; PhoneAlertBot/1.0; +https://github.com/keshavop1441-sudo/phone-alert-bot)",
+            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+        }
+        html = ""
+        for _hop in range(4):
+            if not _is_public_article_url(current):
                 break
-        excerpt = " ".join(parts)[:900].strip()
+            resp = _session().get(current, timeout=timeout, headers=headers, allow_redirects=False, stream=True)
+            try:
+                if resp.is_redirect and resp.headers.get("Location"):
+                    current = urljoin(current, resp.headers["Location"])
+                    continue
+                if resp.status_code != 200:
+                    break
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if ctype and "html" not in ctype and "xml" not in ctype:
+                    break
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=16_384):
+                    if not chunk:
+                        continue
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total >= 220_000:
+                        break
+                html = b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")[:220_000]
+                break
+            finally:
+                resp.close()
+        if html:
+            parts: list[str] = []
+            head_slice = html[:40_000]
+            meta_match = _META_DESC_DQ_RE.search(head_slice) or _META_DESC_SQ_RE.search(head_slice)
+            if meta_match:
+                desc = _plain(meta_match.group(1) or meta_match.group(2) or "")
+                if len(desc) >= 40 and not _BOILERPLATE_PARA_RE.search(desc):
+                    parts.append(desc)
+            cleaned_html = _NON_BODY_BLOCKS_RE.sub(" ", html)
+            for p_match in _P_TAG_RE.finditer(cleaned_html):
+                para = _plain(p_match.group(1))
+                if len(para) < 50 or len(para) > 650:
+                    continue
+                if _BOILERPLATE_PARA_RE.search(para):
+                    continue
+                if any(para[:60].lower() in existing.lower() or existing[:60].lower() in para.lower() for existing in parts):
+                    continue
+                parts.append(para)
+                if len(parts) >= 3 or sum(len(p) for p in parts) >= 750:
+                    break
+            excerpt = " ".join(parts)[:900].strip()
     except Exception:
         excerpt = ""
     _cache_set(_article_context_cache, url, excerpt)

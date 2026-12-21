@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import socket
 import sqlite3
 import sys
 import threading
@@ -664,6 +665,10 @@ class NtfySubscriber:
             except requests.RequestException:
                 if not self._stop.is_set():
                     self._set_status("reconnecting", error="Connection paused; retrying automatically.")
+            except Exception as exc:
+                LOG.warning("Dashboard stream loop hit unexpected %s; reconnecting.", type(exc).__name__)
+                if not self._stop.is_set():
+                    self._set_status("reconnecting", error="Temporary stream error; retrying automatically.")
             finally:
                 with self._lock:
                     self._active_response = None
@@ -674,8 +679,13 @@ class NtfySubscriber:
 
 
 class DashboardServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
     daemon_threads = True
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def __init__(
         self,
@@ -794,6 +804,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _handle_sse(self) -> None:
+        self.close_connection = True
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache, no-store")
@@ -942,12 +953,17 @@ def main(argv: list[str] | None = None) -> int:
         ntfy_url=cfg["ntfy_url"],
         ntfy_token=cfg["ntfy_token"],
     )
-    server = DashboardServer(
-        (DEFAULT_HOST, port),
-        store=store,
-        broker=broker,
-        subscriber=subscriber,
-    )
+    try:
+        server = DashboardServer(
+            (DEFAULT_HOST, port),
+            store=store,
+            broker=broker,
+            subscriber=subscriber,
+        )
+    except OSError as exc:
+        LOG.info("Dashboard already running on http://%s:%d (%s); exiting.", DEFAULT_HOST, port, exc)
+        store.close()
+        return 0
 
     LOG.info("Starting News Alert Dashboard on http://%s:%d (keep_hours=%.1f)", DEFAULT_HOST, port, keep_hours)
     subscriber.start()

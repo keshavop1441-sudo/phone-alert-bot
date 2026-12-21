@@ -1058,6 +1058,56 @@ class WirePaceTests(MemoryCase):
         self.assertEqual(first, 1)
         self.assertEqual(second, 0)
 
+    def test_grounded_uses_fused_source_summary_and_hourly_fill_respects_daily_cap(self):
+        item = news(
+            "Nscale data center for Anthropic halted after collapse",
+            summary="Work paused in West Virginia.",
+            source="Reuters",
+        )
+        pick = editor.Pick(
+            item, 9, "Anthropic", "Big Tech",
+            "Nscale's $45B data center for Anthropic halted after partial collapse",
+            "Nscale, a UK AI cloud builder, paused work on the $45B site.",
+            False,
+            source_summary="FT reports the $45B West Virginia project faced structural and financing troubles.",
+        )
+        alert = editor.to_alert(pick, item.url)
+        self.assertIn("$45B", alert.title)
+        self.assertIn("$45B", alert.summary)
+
+        # Daily cap exhausted -> hourly fill must stay quiet.
+        tight = editor.EditorConfig(token="k", max_per_day=1)
+        self.send("Nvidia reports $50B quarterly revenue", hours_ago=2)
+        filler_item = news("ASML posts quarterly bookings of 7.2 billion euros")
+        with patch.object(editor, "ask_model", return_value=("gemini-3.6-flash", {"picks": []})):
+            result, _shown = editor.review([filler_item], self.memory, tight, NOW)
+        self.assertEqual(result.picks, [])
+
+    def test_ntfy_editorial_body_preserves_full_two_sentence_brief(self):
+        import notifier
+        from models import Alert
+
+        headline = "Nscale's $45B data center for Anthropic suffered partial collapse before work halt."
+        why = (
+            "Nscale, a UK AI cloud builder developing Anthropic's West Virginia campus, halted site work "
+            "after structural, financing, and environmental setbacks. Delays at the $45B site could tighten "
+            "Anthropic's 2027 AI compute capacity."
+        )
+        alert = Alert(
+            title=f"{headline} {why}",
+            url="https://ft.com/content/nscale-1",
+            entity="Anthropic",
+            category="BIG TECH",
+            urgency="HIGH",
+            source="Financial Times",
+            keys=("k1",),
+            published_at=NOW,
+            summary=why,
+            editorial=True,
+        )
+        body = notifier._ntfy_body(alert)
+        self.assertIn("tighten Anthropic's 2027 AI compute capacity", body)
+
 
 if __name__ == "__main__":
     unittest.main()

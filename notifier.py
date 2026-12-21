@@ -1662,11 +1662,14 @@ def _synthesize_elaborate_heading(alert: Alert) -> str:
     return f"{headline_join} — {detail}"
 
 
+NTFY_EDITORIAL_BODY_MAX_CHARS = 500
+
+
 def _ntfy_body(alert: Alert) -> str:
     if getattr(alert, "editorial", False):
         editorial = _clean_editorial_heading(alert.title)
         if editorial:
-            return _trim_at_boundary(editorial, NTFY_BODY_MAX_CHARS)
+            return _trim_at_boundary(editorial, NTFY_EDITORIAL_BODY_MAX_CHARS)
     return _synthesize_elaborate_heading(alert)
 
 
@@ -2083,7 +2086,8 @@ class Notifier:
             delete_url.encode("ascii")
             headers["X-Sequence-ID"] = seq_id
             headers["X-Actions"] = _ntfy_actions(delete_url, self.settings.ntfy_token)
-            body_text = _ntfy_body(alert).strip() or _one_line(alert.title, NTFY_BODY_MAX_CHARS)
+            fallback_limit = NTFY_EDITORIAL_BODY_MAX_CHARS if getattr(alert, "editorial", False) else NTFY_BODY_MAX_CHARS
+            body_text = _ntfy_body(alert).strip() or _one_line(alert.title, fallback_limit)
             body = body_text.encode("utf-8")
         except (UnicodeEncodeError, ValueError):
             raise DeliveryError("ntfy alert could not be formatted.", uncertain=False, per_alert=True) from None
@@ -2165,6 +2169,13 @@ class Notifier:
                         )
                     except requests.exceptions.ConnectTimeout:
                         state.reject_ntfy_attempt(attempt)
+                        failed += 1
+                        break
+                    except requests.exceptions.ConnectionError as err:
+                        if "NewConnectionError" in repr(err):
+                            state.reject_ntfy_attempt(attempt)
+                            failed += 1
+                            break
                         failed += 1
                         continue
                     except requests.exceptions.RequestException:

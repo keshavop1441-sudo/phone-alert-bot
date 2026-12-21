@@ -1959,17 +1959,19 @@ def run_editor(
 
         if settings.sec_user_agent and hasattr(_sources, "fetch_sec_filing_brief"):
             sec_since = now - timedelta(hours=config.max_window_hours)
+            sec_deadline = monotonic() + 12.0
             enriched_news: list[Candidate] = []
             sec_enriched = 0
             for item in news:
                 if (
                     sec_enriched < 6
+                    and monotonic() < sec_deadline
                     and item.kind == "filing"
                     and item.published_at is not None
                     and item.published_at.utcoffset() is not None
                     and sec_since <= item.published_at <= now + timedelta(minutes=10)
                     and len((item.summary or "").strip()) < 100
-                    and not memory.knows(_editor.candidate_keys(item)[0])
+                    and not memory.knows(*_editor.candidate_keys(item))
                 ):
                     sec_enriched += 1
                     try:
@@ -1990,10 +1992,15 @@ def run_editor(
         # real lead context (how it happened, who is who, mechanism) instead of a bare RSS title.
         if config.token and hasattr(_sources, "fetch_article_context"):
             ctx_since = now - timedelta(hours=config.max_window_hours)
+            skip_hosts = getattr(_sources, "_ARTICLE_SKIP_HOSTS", frozenset())
             thin_indices: list[tuple[int, int]] = []
             for idx, item in enumerate(news):
+                host = (urlsplit(item.url).hostname or "").lower().rstrip(".")
                 if (
                     item.kind == "news"
+                    and host
+                    and host not in skip_hosts
+                    and not host.endswith((".localhost", ".local", ".internal", ".invalid", ".test"))
                     and item.published_at is not None
                     and item.published_at.utcoffset() is not None
                     and ctx_since <= item.published_at <= now + timedelta(minutes=10)
