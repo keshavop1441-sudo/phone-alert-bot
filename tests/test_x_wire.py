@@ -493,6 +493,18 @@ class FeedReachTests(unittest.TestCase):
         timed = Candidate(title="t", url="u", source="OpenAI News", kind="official", published_at=evening - timedelta(hours=3))
         self.assertIs(sources._with_day_end(timed, evening), timed)
 
+    def test_price_pages_sales_and_previews_cannot_fill_a_quiet_hour(self):
+        def story(title, source="Reuters"):
+            return Candidate(title=title, url="https://a.example/1", source=source, kind="news", published_at=NOW)
+        for title in (
+            "DIREXION DAILY ANTHROPIC BEAR 2X ETF (ANTD.OQ)", "SavvyLong 2X META ETF (METU.TO)",
+            "Amazon is now knocking more than 80 percent off select streaming services",
+            "ECB likely to raise rates again at start of the de Cos era",
+            "What US chip export controls will mean for Nvidia and the world",
+        ):
+            self.assertFalse(editor._hourly_fill_ok(story(title), [], None), title)
+        self.assertTrue(editor._hourly_fill_ok(story("Micron raises revenue guidance to $18.7 billion"), [], None))
+
 
 if __name__ == "__main__":
     unittest.main()

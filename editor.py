@@ -1677,7 +1677,8 @@ RULE_WEAK = _RX(r"\bahead of\b|\bawait|\blooms?\b|\beyes\b|what to (?:expect|kno
 RULE_INTERVIEW = re.compile(r"^(?:\[[^\]]+\]\s*)?[^:]{2,45}:\s")
 RULE_JUNK = _RX(r"deals? and freebies|app deals|price drop|lowest price|discount|\bon sale\b|\bkb\d{6,}|cumulative update|"
                 r"\bdrivers?\b|interesting fact|\bguide\b|takeaways|key facts|newsletter|risk report|stock market news|"
-                r"live updates|\bseries\b|\bpodcast|\bquiz|\bhoroscope|\brecipe|\bdeal of the day")
+                r"live updates|\bseries\b|\bpodcast|\bquiz|\bhoroscope|\brecipe|\bdeal of the day|"
+                r"\betf\b|\([A-Z0-9]{1,6}\.[A-Z]{1,3}\)|\bper ?cent off\b|\d% off\b|^what .+ means?\b")
 RULE_SMALL_MONEY = re.compile(r"\$\s?(\d+(?:\.\d+)?)\s?(?:million|mn|m)\b", re.I)
 RULE_MONEY = re.compile(r"\$\s?(\d+(?:\.\d+)?)\s?(billion|bn|b\b|trillion|tn)", re.I)
 TIER1 = _RX(r"reuters|bloomberg|wall street journal|\bwsj\b|financial times|\bft\b|\bcnbc\b|associated press|\bap news|"
@@ -1988,7 +1989,7 @@ def _prompt_slate(items: list[Candidate], now: datetime, recent_hours: float) ->
 FILL_MIN_SCORE = 7
 _FILL_SKIP_ENTITIES = frozenset({"SEC", "DOJ", "FTC", "FDA", "SpaceX", "Tesla"})
 _FILL_REJECT = _RX(r"\bwall st(?:reet)?\b|\bstocks?\b|\bshares\b|\bfutures\b|\b(?:ex|former)[- ]|\bexpect(?:s|ed)?\b|\bsurvey\b|"
-                   r"\bpoll\b|\bmodders?\b|\bhacked\b|\bnext year\b|\bgift\b|\bsafeguards?\b")
+                   r"\bpoll\b|\bmodders?\b|\bhacked\b|\bnext year\b|\bgift\b|\bsafeguards?\b|\blikely to\b|^scoop\b|\bdavos\b|\bnonprofit\b")
 
 
 def _hourly_fill_ok(
