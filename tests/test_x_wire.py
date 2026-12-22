@@ -257,6 +257,18 @@ class WireTests(unittest.TestCase):
         self.assertEqual(editor._fallback_why("Modder unlocks an NVIDIA A30X", bio), "")
         self.assertEqual(editor._clean_why("Modder unlocks an NVIDIA A30X", bio), "")
 
+    def test_a_blank_brief_for_a_post_uses_clean_sentences(self):
+        item = post(
+            "testingcatalog", "KIMI 🔥: K3.2 Flash is rolling out today in Kimi Work, Kimi Code, and Kimi apps.", role="tracker",
+            summary=("KIMI 🔥: K3.2 Flash is rolling out today in Kimi Work, Kimi Code, and Kimi apps. > It beats DeepSeek-V4.1-Flash "
+                     "on 29 of 33 benchmarks at planned API pricing of $0.30/$1.20 per 1M tokens. We love it so much, try it now! "
+                     "Open weights soon 👀 [quoting @Kimi_Moonshot: Meet Kimi K3.2 Flash]"))
+        pick = editor.Pick(item, 9, "Moonshot AI", "Model", "Moonshot releases Kimi K3.2 Flash", "", False)
+        alert = editor.to_alert(pick, item.url)
+        self.assertIn("It beats DeepSeek-V4.1-Flash on 29 of 33 benchmarks", alert.summary)
+        for unwanted in ("🔥", "👀", "KIMI :", "KIMI:", "quoting", "We love"):
+            self.assertNotIn(unwanted, alert.summary)
+
     def test_a_small_model_is_asked_last_and_keeps_its_turn(self):
         config = EditorConfig(token="k", models=("gemini-flash-lite-latest", "gemini-a", "gemini-b", "gemini-c", "gemini-d"),
                               auto_models=False)
@@ -278,6 +290,24 @@ class WireTests(unittest.TestCase):
         self.assertEqual(model, "gemini-flash-lite-latest")
         self.assertGreaterEqual(len(asked), 4)
         self.assertLess(clock[0], editor.MODEL_TIME_BUDGET)
+
+    def test_a_busy_full_model_is_asked_again_before_the_small_one(self):
+        config = EditorConfig(token="k", models=("gemini-a", "gemini-b", "gemini-flash-lite-latest"), auto_models=False)
+        good = Mock(status_code=200)
+        good.json.return_value = {"candidates": [{"content": {"parts": [{"text": '{"picks": []}'}]}}]}
+        busy = Mock(status_code=503)
+        with patch.object(editor.time, "sleep"), \
+                patch.object(editor.requests, "post", side_effect=[busy, busy, Mock(status_code=429), good]) as post:
+            self.assertEqual(editor.ask_model(config, "s", "u")[0], "gemini-a")
+        self.assertEqual(post.call_count, 4)
+
+    def test_quota_log_names_the_limit_and_nothing_else(self):
+        reply = Mock()
+        reply.json.return_value = {"error": {"message": "secret text", "details": [
+            {"violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier", "quotaValue": "20"}]}]}}
+        self.assertEqual(editor._quota_names(reply), "GenerateRequestsPerDayPerProjectPerModel-FreeTier (limit 20)")
+        reply.json.return_value = {"error": {"message": "secret text"}}
+        self.assertEqual(editor._quota_names(reply), "unnamed limit")
 
     def test_a_spent_gemini_quota_moves_on_without_waiting(self):
         config = EditorConfig(token="k", models=("gemini-a", "gemini-b"), auto_models=False)

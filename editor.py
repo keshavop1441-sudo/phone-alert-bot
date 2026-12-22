@@ -955,6 +955,19 @@ def _listed_models(config: EditorConfig) -> list[str]:
     return full[:MODEL_LIST_LIMIT] + small[:1]
 
 
+def _quota_names(response: requests.Response) -> str:
+    """Which free-tier limit was hit (per minute or per day). Quota names only, never the reply text."""
+    try:
+        details = response.json()["error"]["details"]
+        names = {
+            f"{re.sub(r'[^A-Za-z0-9_-]', '', str(violation.get('quotaId')))[:80]} (limit {int(violation.get('quotaValue') or 0)})"
+            for detail in details for violation in detail.get("violations") or []
+        }
+    except (AttributeError, KeyError, TypeError, ValueError):
+        names = set()
+    return ", ".join(sorted(names)) or "unnamed limit"
+
+
 def _call_gemini(config: EditorConfig, model: str, system: str, user: str) -> tuple[int, str]:
     """Google's native endpoint, which accepts both AIza and newer AQ. keys in x-goog-api-key."""
     body = {
@@ -978,6 +991,8 @@ def _call_gemini(config: EditorConfig, model: str, system: str, user: str) -> tu
         # Older models reject thinkingLevel; ask once more without it.
         body = {**body, "generationConfig": {k: v for k, v in body["generationConfig"].items() if k != "thinkingConfig"}}
         response = post(body)
+    if response.status_code == 429:
+        LOG.info("Gemini quota reached for %s: %s.", model, _quota_names(response))
     if response.status_code != 200:
         return response.status_code, ""
     try:
@@ -1035,7 +1050,10 @@ def ask_model(
         left = deadline - time.monotonic()
         return replace(config, timeout=max(5.0, min(config.timeout, MODEL_CALL_TIMEOUT, left / 2)))
 
-    for model in models:
+    retried: set[str] = set()
+    queue = list(models)
+    while queue:
+        model = queue.pop(0)
         left = deadline - time.monotonic()
         if left < MODEL_LAST_RESORT_SECONDS and _SMALL_MODEL.search(models[-1]) and not _SMALL_MODEL.search(model):
             continue  # keep the rest of the budget for the model that nearly always answers
@@ -1059,6 +1077,10 @@ def ask_model(
         if status != 200:
             last_error = f"{model}: HTTP {status}"
             LOG.warning("Editor model %s returned HTTP %d.", model, status)
+            if status == 503 and model not in retried and not _SMALL_MODEL.search(model) and _SMALL_MODEL.search(models[-1]):
+                # Overload passes in seconds to a minute: come back to it once, just before settling for the small model.
+                retried.add(model)
+                queue.insert(next(i for i, name in enumerate(queue) if _SMALL_MODEL.search(name)), model)
             if status in (401, 403):
                 break  # the key itself was refused; other models will refuse it too
             if on_failure:
@@ -1487,6 +1509,23 @@ def _fallback_why(headline: str, summary: str) -> str:
     return combined
 
 
+_POST_BRACKETS = re.compile(r"\[(?:quoting @|X community note)[^\]]*\]?")
+_POST_SYMBOLS = re.compile(r"[\u2190-\u21ff\u2300-\u27bf\u2900-\u2bff\ufe0f\u200d\U0001f000-\U0001faff]")
+_POST_LABEL = re.compile(r"(?:(?<=^)|(?<=[.!?]\s))(?:[A-Z][A-Z0-9&.-]{2,}\s*){1,3}:\s+")
+_POST_FIRST_PERSON = re.compile(r"\b(?:I|I['’]\w+|my|we|we['’]\w+|our|you|your)\b", re.I)
+
+
+def _post_prose(text: str) -> str:
+    """An X post's plain factual sentences, for the rare brief the model leaves blank."""
+    text = _POST_BRACKETS.sub(" ", text)
+    text = " ".join(_POST_SYMBOLS.sub(" ", text).replace(" > ", " ").split())
+    text = _POST_LABEL.sub("", re.sub(r"\s+([:.,!?])", r"\1", text))
+    return " ".join(
+        part for part in re.split(r"(?<=[.!?])\s+", text)
+        if not _POST_FIRST_PERSON.search(part) and re.search(r"[.!?]$", part)
+    )
+
+
 def _grounded(pick: Pick) -> Pick:
     extra_summary = pick.source_summary or ""
     source = f"{pick.candidate.title} {pick.candidate.summary} {extra_summary}"
@@ -1500,6 +1539,8 @@ def _grounded(pick: Pick) -> Pick:
         why = ""
     if not why:
         combined_summary = f"{pick.candidate.summary or ''} {extra_summary}".strip()
+        if pick.candidate.role:
+            combined_summary = _post_prose(combined_summary)
         why = _fallback_why(headline, combined_summary)
     return Pick(pick.candidate, pick.score, pick.entity, pick.category, headline, why, pick.update, extra_summary)
 
