@@ -340,11 +340,25 @@ def _hash(value: str) -> str:
     return sha256(value.encode("utf-8")).hexdigest()
 
 
+# Query fields that name the page itself ("item?id=5"); every other one is treated as tracking.
+_PAGE_QUERY = re.compile(
+    r"(?:^|&)((?:id|p|v|post|story|story_?id|article|article_?id|news_?id|doc_?id|accession_?number)=[^&]+)", re.I,
+)
+_CHANGELOG_PATH = re.compile(r"release-?notes|changelog|whats-?new", re.I)
+
+
 def url_key(url: str) -> str:
-    url = (url or "").strip()
-    url = re.sub(r"[?#].*$", "", url).rstrip("/").lower()
-    url = re.sub(r"^https?://(www\.)?", "", url)
-    return _hash("u:" + url)
+    raw = (url or "").strip()
+    raw, _, fragment = raw.partition("#")
+    raw, _, query = raw.partition("?")
+    page = re.sub(r"^https?://(www\.)?", "", raw.rstrip("/").lower())
+    fields = sorted(_PAGE_QUERY.findall(query))
+    if fields:
+        page += "?" + "&".join(fields)
+    # One changelog page holds every release note, so its anchor is what tells two entries apart.
+    if fragment and _CHANGELOG_PATH.search(page):
+        page += "#" + fragment.lower()
+    return _hash("u:" + page)
 
 
 def title_key(title: str) -> str:
@@ -597,6 +611,18 @@ def is_official_launch_post(candidate: Candidate) -> bool:
     )
 
 
+# A reset posted this long after the last alert about one is a new reset, however alike the wording.
+RESET_REPEAT_HOURS = 18.0
+
+
+def _is_later_reset(candidate: Candidate, story: SentStory) -> bool:
+    return (
+        is_official_reset_notice(candidate)
+        and candidate.published_at is not None
+        and candidate.published_at - story.sent_at > timedelta(hours=RESET_REPEAT_HOURS)
+    )
+
+
 def _reset_phase(candidate: Candidate) -> str:
     text = f"{candidate.title} {candidate.summary or ''}"
     if re.search(r"\b(?:landed|is done|complete(?:d)?)\b", text, re.I):
@@ -667,7 +693,10 @@ def fresh_candidates(
         if len(title) < 20:
             continue
         link_key, wording_key = candidate_keys(candidate)
-        if memory.knows(wording_key):
+        if memory.knows(wording_key) and not (
+            # Labs announce separate resets in the same words, so a reset post is known by its link alone.
+            is_official_reset_notice(candidate) and not memory.knows(link_key)
+        ):
             continue
         url_story = None
         if memory.knows(link_key):
@@ -687,7 +716,10 @@ def fresh_candidates(
             continue
         tokens = title_tokens(title)
         cand_entity = candidate.entity or next((n for n, p in RULE_ENTITIES.items() if p.search(title)), "")
-        overlap = [story for story in sent if same_event(tokens, story.tokens, cand_entity, story.entity)]
+        overlap = [
+            story for story in sent
+            if same_event(tokens, story.tokens, cand_entity, story.entity) and not _is_later_reset(candidate, story)
+        ]
         if url_story is not None and any(story.row_id == url_story.row_id for story in sent):
             overlap = [url_story] + [story for story in overlap if story.row_id != url_story.row_id]
         if overlap:
@@ -1379,7 +1411,7 @@ def _carry_official_resets(items: list[Candidate], picks: list[Pick], sent: list
         ):
             continue
         if any(
-            not _different_labs(lab, story.entity)
+            not _different_labs(lab, story.entity) and not _is_later_reset(item, story)
             and similar(tokens, story.tokens) and _reset_phase_text(story) == phase
             for story in sent
         ):
@@ -1569,6 +1601,8 @@ def _grounded(pick: Pick) -> Pick:
     if not numbers_grounded(body, source):
         LOG.warning("Editor headline changed a number; using the source headline instead.")
         body = _short(clean_title(pick.candidate.title), HEADLINE_MAX_CHARS)
+        if pick.category == "Leak" and pick.candidate.role != "official" and not re.match(r"leak\b", body, re.I):
+            body = _short("Leak: " + body, HEADLINE_MAX_CHARS)  # unconfirmed news must never lose its label
         headline = ("Update: " + body) if pick.update else body
     if why and not numbers_grounded(why, source):
         why = ""

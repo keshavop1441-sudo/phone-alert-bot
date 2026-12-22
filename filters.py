@@ -861,9 +861,10 @@ OFFICIAL_USAGE_RESET = re.compile(
     r"reset\s+(?:is\s+)?(?:landing|lands|landed|incoming|scheduled|done|complete(?:d)?|online)|"
     r"(?:global|usage|quota|codex|gemini|claude|antigravity)\s+resets?|"
     r"banked\s+resets?|"
-    r"(?:we(?:['’](?:re|ve)|\s+(?:are|have))?|i)\s+(?:will\s+)?reset(?:ting)?\b.{0,40}\b(?:quotas?|limits?|usage|caps?|credits?|allowances?|plans?|codex|gemini|claude|antigravity)|"
+    r"(?:we(?:['’](?:re|ve)|\s+(?:are|have))?|i(?:['’](?:m|ve)|\s+(?:am|have))?)\s+(?:(?:will|just|also|now)\s+)*reset(?:ting)?\b.{0,40}\b(?:quotas?|limits?|usage|caps?|credits?|allowances?|plans?|codex|gemini|claude|antigravity)|"
     r"resetting\s+(?:(?:gemini|codex|claude|antigravity|usage)\s+)?(?:quotas?|limits?|usage)|"
-    r"(?:usage\s+)?limits?\s+(?:have\s+been\s+|were\s+|are\s+)?reset"
+    r"(?:limits?|quotas?|usage)\s+(?:in\s+\w+\s+)?(?:have\s+been|has\s+been|were|was|are\s+now|are)\s+reset|limits?\s+reset|"
+    r"(?:hit|hitting|pressed|pressing)\s+(?:the\s+)?reset\s+(?:button\s+)?on\s+(?:\w+\s+){0,2}(?:limits?|quotas?|usage)"
     r")\b",
     re.I,
 )

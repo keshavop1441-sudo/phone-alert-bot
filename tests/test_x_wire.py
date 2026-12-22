@@ -13,6 +13,7 @@ import editor
 import sources
 from config import DEFAULT_ENABLED_ENTITIES, X_TIMELINES, Settings
 from editor import EditorConfig, NewsMemory
+from filters import official_usage_reset
 from models import Candidate
 
 NOW = datetime(2026, 12, 22, 14, 0, tzinfo=timezone.utc)
@@ -396,6 +397,62 @@ class ReviewFixTests(unittest.TestCase):
                 patch.object(sources, "X_TIMELINE_WORKERS", 1), self.assertRaises(requests.RequestException):
             sources.fetch_x_timelines(NOW, accounts=tuple(X_TIMELINES)[:8], timeout=10)
         self.assertTrue(embeds)
+
+    def test_links_that_differ_only_by_page_id_or_changelog_anchor_are_different_pages(self):
+        notes = "https://platform.claude.com/docs/en/release-notes/overview"
+        self.assertNotEqual(editor.url_key(notes + "#december-21"), editor.url_key(notes + "#december-22"))
+        news = "https://news.ycombinator.com/item?id="
+        self.assertNotEqual(editor.url_key(news + "1"), editor.url_key(news + "2"))
+        story = "https://www.wsj.com/tech/ai/story-1"
+        self.assertEqual(editor.url_key(story + "?mod=rss_Technology#comments"), editor.url_key(story + "/"))
+
+    def test_a_new_release_note_is_read_after_an_older_one_was_judged(self):
+        def note(title, anchor):
+            return Candidate(
+                title=title, url=f"https://platform.claude.com/docs/en/release-notes/overview#{anchor}",
+                source="Anthropic Release Notes", kind="official", published_at=NOW, entity="Anthropic", verified=True,
+            )
+        with tempfile.TemporaryDirectory() as folder, NewsMemory(Path(folder) / "s.sqlite3") as memory:
+            memory.mark_screened(editor.candidate_keys(note("Claude Opus is now available on the API", "a")), NOW)
+            fresh = note("Anthropic launches computer use for Claude in general availability", "b")
+            self.assertEqual(editor.fresh_candidates([fresh], memory, NOW, 12), [fresh])
+
+    def test_a_second_reset_days_later_is_sent_but_an_echo_is_not(self):
+        def reset(number, posted):
+            return Candidate(
+                title="We have reset Codex usage limits for all paid plans",
+                url=f"https://x.com/thsottiaux/status/{number}", source="X @thsottiaux", kind="social",
+                published_at=posted, entity="OpenAI", verified=True, role="staff", likes=9000,
+            )
+        for hours, expected in ((50, 1), (6, 0)):
+            sent_at = NOW - timedelta(hours=hours)
+            with tempfile.TemporaryDirectory() as folder, NewsMemory(Path(folder) / "s.sqlite3") as memory:
+                old = reset(1, sent_at)
+                row = memory.begin_send("OpenAI resets Codex usage limits for all paid plans", old, "OpenAI", old.url, sent_at)
+                memory.finish_send(row, "sent")
+                memory.mark_screened(editor.candidate_keys(old), sent_at)
+                new = reset(2, NOW - timedelta(minutes=20))
+                self.assertEqual(len(editor.fresh_candidates([new], memory, NOW, 12)), expected)
+                self.assertEqual(len(editor._carry_official_resets([new], [], memory.recent(NOW, 72))), expected)
+                self.assertEqual(editor.fresh_candidates([old], memory, NOW, 72), [])
+
+    def test_a_corrected_leak_headline_keeps_its_label(self):
+        post = Candidate(
+            title="TestingCatalog finds a claude-opus-6 model ID in Claude Code", url="https://x.com/t/status/1",
+            source="X @t", kind="social", published_at=NOW, entity="Anthropic", role="tracker",
+        )
+        pick = editor.Pick(post, 8, "Anthropic", "Leak", "Leak: claude-opus-7 ID found in Claude Code 9.9", "", False, "")
+        self.assertTrue(editor.to_alert(pick, post.url).title.startswith("Leak: TestingCatalog"))
+
+    def test_common_ways_to_announce_a_reset_are_recognised(self):
+        for text in (
+            "I just reset everyone's Codex limits. Enjoy!", "All Gemini quotas in Antigravity have been reset",
+            "Usage has been reset for all Claude Code users", "Just hit the reset button on usage limits for everyone",
+            "We've reset Codex rate limits for everyone.",
+        ):
+            self.assertTrue(official_usage_reset(text), text)
+        for text in ("Your limits reset every 5 hours.", "When do my limits reset?", "I can't reset your limits, sorry."):
+            self.assertFalse(official_usage_reset(text), text)
 
 
 if __name__ == "__main__":
