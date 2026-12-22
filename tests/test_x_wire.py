@@ -625,5 +625,22 @@ class BlueskyBackupTests(unittest.TestCase):
         self.assertLessEqual(set(sources.BLUESKY_BACKUPS), set(X_TIMELINES))
 
 
+class OldResultTests(unittest.TestCase):
+    def reason(self, title, day):
+        return editor.editor_junk_reason(Candidate(
+            title=title, url="https://a.example/1", source="scanx.trade", kind="news", published_at=day, entity="Marksans Pharma",
+        ))
+
+    def test_a_re_dated_result_page_is_old_news_but_a_timely_one_is_not(self):
+        title = "Marksans Pharma Q2FY27 Results: Revenue hits record \u20b9940 crore, EBITDA up 48%"
+        self.assertEqual(self.reason(title, NOW), "old quarterly result")
+        self.assertEqual(self.reason(title, datetime(2026, 11, 4, tzinfo=timezone.utc)), "")
+        self.assertEqual(self.reason("Marksans Pharma Q3 FY27 results: profit rises 20%", datetime(2027, 2, 10, tzinfo=timezone.utc)), "")
+        self.assertEqual(self.reason("Marksans Pharma Q4FY26 results: revenue rises 20%", datetime(2026, 5, 28, tzinfo=timezone.utc)), "")
+
+    def test_us_companies_with_their_own_fiscal_years_are_left_alone(self):
+        self.assertEqual(self.reason("Micron reports Q1 FY27 revenue of $18.7 billion, above estimates", NOW), "")
+
+
 if __name__ == "__main__":
     unittest.main()

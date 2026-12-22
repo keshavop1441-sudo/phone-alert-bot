@@ -896,7 +896,8 @@ REJECT (score 1-5), however big the name in it:
   export control, tariff, antitrust order, or market-moving policy affecting global tech, chips, AI, or markets.
 - Trivial product tweaks (a menu change, a patch version with small fixes, "now in X more countries"), awards, hires
   below CEO level, small partnerships.
-- Stale news: anything that happened more than a day before the current time, or an anniversary or recap.
+- Stale news: anything that happened more than a day before the current time, or an anniversary or recap. The age shown
+  is the page's date, and stock sites re-date old pages: reject results for a quarter that was due weeks ago.
 
 Score each item 1-10:
 - 10: industry-defining or market-moving and already happened: a flagship model from a top lab, a Fed / RBI

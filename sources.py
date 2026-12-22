@@ -124,7 +124,6 @@ CURATED_FEEDS = (
     ("Simon Willison", "https://simonwillison.net/atom/everything/", "Simon Willison"),
     # Independent evaluators: a few posts a month, nearly all of them results.
     ("METR", "https://metr.org/feed.xml", "METR"),
-    ("Epoch AI", "https://epochai.substack.com/feed", "Epoch AI"),
     ("ARC Prize", "https://arcprize.org/feed.xml", "ARC Prize"),
 )
 OFFICIAL_MIRROR_FEEDS = (

@@ -4,7 +4,7 @@ import hashlib
 import json
 import logging
 import re
-from datetime import date
+from datetime import date, datetime, timedelta
 import unicodedata
 from decimal import ROUND_HALF_UP, Decimal
 from html import unescape
@@ -3951,6 +3951,25 @@ _EDITOR_REAL_PREVIEW = re.compile(
 )
 
 
+_INDIAN_QUARTER = re.compile(r"\bQ([1-4])\s*[-,]?\s*FY\s*[-']?\s*(?:20)?(\d{2})\b", re.I)
+_INDIAN_COMPANY = re.compile(r"₹|\bRs\.?\s?\d|\bcrores?\b|\blakhs?\b|\bmarksans\b", re.I)
+_INDIAN_RESULT = re.compile(r"\b(?:results?|revenue|profit|ebitda|pat|earnings|sales|margins?)\b", re.I)
+
+
+def _late_indian_result(title: str, published: datetime | None) -> bool:
+    """Indian results are due 45 days after a quarter ends (60 for the year's last one).
+
+    Stock sites put a new date on old result pages, so a later "Q2FY27 results" headline is a republished one.
+    """
+    match = _INDIAN_QUARTER.search(title)
+    if published is None or match is None or not _INDIAN_COMPANY.search(title) or not _INDIAN_RESULT.search(title):
+        return False
+    quarter, year = int(match[1]), 2000 + int(match[2])  # FY27 runs from April 2026 to March 2027
+    next_quarter = {1: (year - 1, 7), 2: (year - 1, 10), 3: (year, 1), 4: (year, 4)}[quarter]
+    due = date(*next_quarter, 1) + timedelta(days=60 if quarter == 4 else 45)
+    return published.date() > due + timedelta(days=3)
+
+
 def editor_junk_reason(candidate: Candidate) -> str:
     """Why a headline is obvious non-news for the phone (opinion, listicle, preview, promo...), or ""."""
     if candidate.kind == "filing":
@@ -3967,6 +3986,8 @@ def editor_junk_reason(candidate: Candidate) -> str:
     title = re.sub(r"\s+[-–—|]\s+[^-–—|]{2,60}$", "", raw) if candidate.kind != "social" else raw
     if len(title) < 20:
         title = raw
+    if _late_indian_result(title, candidate.published_at):
+        return "old quarterly result"
     if _EDITOR_JUNK_PREFIX.search(title) or _EDITOR_WIRE_FEATURE.search(title) or _EDITOR_JUNK_SUFFIX.search(raw):
         if not (re.match(r"(?:live|watch|video|insight)\s*[:|–—-]", title, re.I) and _EDITOR_HARD_FACT.search(title)):
             return "opinion or format piece"
