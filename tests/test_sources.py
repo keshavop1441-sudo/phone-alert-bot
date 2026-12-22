@@ -588,7 +588,7 @@ class SourceTests(unittest.TestCase):
         sleep.assert_called_once_with(1.75)
         self.assertEqual(
             get.call_args.kwargs["params"]["q"],
-            "(site:x.com/anthropicai/status OR site:x.com/bcherny/status) when:1d",
+            "when:1d (site:x.com/anthropicai/status OR site:x.com/bcherny/status)",
         )
 
     def test_anthropic_release_notes_promotes_summary_sentence_to_title(self):
@@ -702,7 +702,7 @@ class SourceTests(unittest.TestCase):
         self.assertTrue(item.verified)
         self.assertEqual(
             get.call_args.kwargs["params"]["q"],
-            "site:truthsocial.com/@realDonaldTrump/posts when:1d",
+            "when:1d site:truthsocial.com/@realDonaldTrump/posts",
         )
 
     def test_x_api_chunks_large_account_list_and_uses_window_minutes(self):

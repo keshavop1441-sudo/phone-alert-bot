@@ -455,5 +455,44 @@ class ReviewFixTests(unittest.TestCase):
             self.assertFalse(official_usage_reset(text), text)
 
 
+class FeedReachTests(unittest.TestCase):
+    def test_every_google_news_search_fits_the_word_limit_and_keeps_its_time_limit(self):
+        groups = [(query, sources.NEWS_GROUP_TRIGGERS[name], "") for name, query in sources.NEWS_GROUPS.items()]
+        groups += [(" OR ".join(q for _, q in entries), "", "reuters.com") for _, entries in sources.REUTERS_NEWS_GROUPS]
+        groups += [
+            (" OR ".join(q for _, q in entries), terms, "")
+            for _, entries, terms in (*sources.COMPANY_CATALYST_NEWS_GROUPS, *sources.MACRO_AND_VOICE_NEWS_GROUPS)
+        ]
+        for query, terms, site in groups:
+            searches = sources._gnews_searches(query, terms, site)
+            for search in searches:
+                self.assertLessEqual(sources._gnews_words(search), 32, search)
+                self.assertTrue(search.startswith("when:1d "), search)
+            for name in query.split(" OR "):
+                self.assertTrue(any(name in search for search in searches), name)
+
+    def test_one_failed_search_does_not_lose_the_rest_of_the_group(self):
+        story = Candidate(title="Micron raises DRAM prices", url="https://a.example/1", source="Reuters", kind="news", published_at=NOW)
+        query = " OR ".join(f'"Company Number {index}"' for index in range(12))
+        self.assertGreater(len(sources._gnews_searches(query)), 1)
+        with patch.object(sources, "_gnews_get", side_effect=[requests.Timeout("slow")] + [Mock()] * 9), \
+                patch.object(sources, "_rss_candidates", return_value=[story]):
+            self.assertEqual(sources.fetch_google_news(NOW, group="g", query=query, timeout=2), [story])
+        with patch.object(sources, "_gnews_get", side_effect=requests.Timeout("slow")), self.assertRaises(requests.Timeout):
+            sources.fetch_google_news(NOW, group="g", query=query, timeout=2)
+
+    def test_a_date_only_launch_is_still_fresh_that_evening(self):
+        evening = datetime(2026, 12, 21, 21, 0, tzinfo=timezone.utc)
+        launch = Candidate(
+            title="Introducing Claude Opus 5.6", url="https://a.example/opus", source="Anthropic News", kind="official",
+            published_at=datetime(2026, 12, 21, tzinfo=timezone.utc),
+        )
+        self.assertEqual(sources._with_day_end(launch, evening).published_at, evening)
+        two_days_on = sources._with_day_end(launch, evening + timedelta(days=2)).published_at
+        self.assertEqual(two_days_on, datetime(2026, 12, 22, tzinfo=timezone.utc))
+        timed = Candidate(title="t", url="u", source="OpenAI News", kind="official", published_at=evening - timedelta(hours=3))
+        self.assertIs(sources._with_day_end(timed, evening), timed)
+
+
 if __name__ == "__main__":
     unittest.main()

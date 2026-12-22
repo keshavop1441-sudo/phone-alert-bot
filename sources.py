@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
@@ -53,7 +54,7 @@ OFFICIAL_FEEDS = (
     ("Google Gemini Blog", "https://blog.google/products/gemini/rss/", "Alphabet / Google"),
     ("Anthropic Release Notes", "https://platform.claude.com/docs/en/release-notes/feed.xml", "Anthropic"),
     ("AWS News", "https://www.aboutamazon.com/news/aws.rss", "Amazon"),
-    ("Nvidia Press Releases", "https://nvidianews.nvidia.com/cats/press_release.xml", "Nvidia"),
+    ("Nvidia Press Releases", "https://nvidianews.nvidia.com/releases.xml", "Nvidia"),
     ("Meta Investor Press Releases", "https://investor.atmeta.com/rss/pressrelease.aspx", "Meta"),
     ("Microsoft Blog", "https://blogs.microsoft.com/feed/", "Microsoft"),
     ("AMD Press Releases", "https://ir.amd.com/news-events/press-releases/rss", "AMD"),
@@ -110,7 +111,7 @@ TIER1_DIRECT_FEEDS = (
     ("TestingCatalog", "https://www.testingcatalog.com/rss/", "TestingCatalog"),
     ("TechCrunch AI", "https://techcrunch.com/category/artificial-intelligence/feed/", "TechCrunch"),
     ("The Verge AI", "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml", "The Verge"),
-    ("Ars Technica", "https://feeds.arstechnica.com/arstechnica/technology-lab", "Ars Technica"),
+    ("Ars Technica", "https://feeds.arstechnica.com/arstechnica/index", "Ars Technica"),
     ("Tom's Hardware", "https://www.tomshardware.com/feeds/all", "Tom's Hardware"),
     ("SemiAnalysis", "https://newsletter.semianalysis.com/feed", "SemiAnalysis"),
     ("The Decoder", "https://the-decoder.com/feed/", "The Decoder"),
@@ -245,6 +246,9 @@ NEWS_GROUP_TRIGGERS = {
     "US AI Labs": AI_PRODUCT_TRIGGER_TERMS,
     "China AI Labs": AI_PRODUCT_TRIGGER_TERMS,
 }
+# Short enough to fit beside the names in one Google News search (see GNEWS_MAX_WORDS).
+AI_USAGE_FOCUS_TERMS = '"usage limits" OR "rate limits" OR leaked OR unreleased OR reset OR outage'
+POLICY_FOCUS_TERMS = 'tariffs OR sanctions OR "export controls" OR "executive order" OR chips OR ban'
 COMPANY_CATALYST_NEWS_GROUPS = (
     (
         "AI Leaks, Resets & Controversies",
@@ -257,7 +261,7 @@ COMPANY_CATALYST_NEWS_GROUPS = (
             ("Meta", '"Meta AI" OR "Meta"'),
             ("DeepSeek", '"DeepSeek"'),
         ),
-        AI_USAGE_TRIGGER_TERMS,
+        AI_USAGE_FOCUS_TERMS,
     ),
 )
 CRAMER_TRIGGER_TERMS = 'buy OR sell OR short OR warns OR crash OR recession OR bubble OR Nvidia OR Amazon OR Google OR Microsoft OR Meta OR AMD OR Intel OR Micron OR OpenAI OR Anthropic OR Samsung'
@@ -289,7 +293,7 @@ MACRO_AND_VOICE_NEWS_GROUPS = (
             ("Donald Trump", '"Donald Trump" OR "Trump"'),
             ("AI Policy", AI_POLICY_QUERY),
         ),
-        f"{TRUMP_TRIGGER_TERMS} OR {AI_POLICY_TRIGGER_TERMS}",
+        POLICY_FOCUS_TERMS,
     ),
     (
         "Inflation & Fed",
@@ -798,13 +802,28 @@ def _rss_candidates(response: requests.Response, source: str, *, kind="news", en
     return items
 
 
+# These publish a date with no time, which reads as midnight. An evening launch then looks up to a day old
+# and misses the 12-hour window, so such a post counts from the end of its day instead.
+DATE_ONLY_FEEDS = frozenset({"Anthropic News", "Anthropic Research", "Anthropic Release Notes", "OpenAI News"})
+
+
+def _with_day_end(item: Candidate, now: datetime) -> Candidate:
+    stamp = item.published_at
+    if stamp is None or stamp > now or stamp.astimezone(UTC).time() != datetime.min.time():
+        return item
+    return replace(item, published_at=min(now, stamp + timedelta(days=1)))
+
+
 def fetch_official_rss(now: datetime, *, name: str, url: str, entity: str,
                        timeout: float, verified: bool = True,
                        http_cache: object | None = None) -> list[Candidate]:
     response = _get_conditional(url, timeout, now=now, http_cache=http_cache)
     if response is None:
         return []
-    return _rss_candidates(response, name, entity=entity, verified=verified)
+    items = _rss_candidates(response, name, entity=entity, verified=verified)
+    if name in DATE_ONLY_FEEDS:
+        items = [_with_day_end(item, now) for item in items]
+    return items
 
 
 def fetch_official_macro(
@@ -2600,6 +2619,32 @@ def _gnews_get(timeout: float, params: dict) -> requests.Response:
     raise AssertionError("Unreachable Google News retry state")
 
 
+# Google News reads about 32 words of a search and silently drops the rest. A long search used to lose its
+# trailing "when:1d" that way and come back with week-old stories, so the names are split over several searches.
+GNEWS_MAX_WORDS = 31
+GNEWS_MAX_TRIGGER_WORDS = 14
+
+
+def _gnews_words(text: str) -> int:
+    return len(re.sub(r'["()]', "", text).split())
+
+
+def _gnews_searches(query: str, trigger_terms: str = "", site: str = "") -> list[str]:
+    """Searches that each fit Google's word limit, with the time limit first so it is never the part cut off.
+
+    Trigger terms narrow a search only when they fit; a longer list would be cut at a random word.
+    """
+    head = "when:1d" + (f" site:{site}" if site else "")
+    tail = f" ({trigger_terms})" if trigger_terms and _gnews_words(trigger_terms) <= GNEWS_MAX_TRIGGER_WORDS else ""
+    room = GNEWS_MAX_WORDS - _gnews_words(head) - _gnews_words(tail)
+    groups: list[list[str]] = [[]]
+    for term in dict.fromkeys(query.split(" OR ")):
+        if groups[-1] and _gnews_words(" OR ".join([*groups[-1], term])) > room:
+            groups.append([])
+        groups[-1].append(term)
+    return [f"{head} ({' OR '.join(group)}){tail}" for group in groups if group]
+
+
 def fetch_google_news(
     _now: datetime,
     *,
@@ -2609,19 +2654,20 @@ def fetch_google_news(
     trigger_terms: str = NEWS_TRIGGER_TERMS,
     site: str = "",
 ) -> list[Candidate]:
-    parts = []
-    if site:
-        parts.append(f"site:{site}")
-    parts.append(f"({query})")
-    if trigger_terms:
-        parts.append(f"({trigger_terms})")
-    parts.append("when:1d")
-    params = {
-        "q": " ".join(parts),
-        "hl": "en-US", "gl": "US", "ceid": "US:en",
-    }
-    response = _gnews_get(timeout, params)
-    return _rss_candidates(response, f"Google News: {group}")
+    items: dict[str, Candidate] = {}
+    answered = False
+    failure: Exception | None = None
+    for search in _gnews_searches(query, trigger_terms, site):
+        try:
+            response = _gnews_get(timeout, {"q": search, "hl": "en-US", "gl": "US", "ceid": "US:en"})
+            for item in _rss_candidates(response, f"Google News: {group}"):
+                items.setdefault(item.url, item)
+            answered = True
+        except (requests.RequestException, ValueError) as error:
+            failure = error  # the other searches of the group still count
+    if not answered and failure is not None:
+        raise failure
+    return list(items.values())
 
 
 def fetch_google_news_social(
@@ -2645,7 +2691,7 @@ def fetch_google_news_social(
         source_name = f"X: {group}"
     site_query = f"({' OR '.join(clauses)})" if len(clauses) > 1 else clauses[0]
     params = {
-        "q": f"{site_query} when:1d",
+        "q": f"when:1d {site_query}",
         "hl": "en-US", "gl": "US", "ceid": "US:en",
     }
     response = _gnews_get(timeout, params)
