@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -649,7 +648,8 @@ class NtfySubscriber:
                             self._set_status("reconnecting", error=f"Stream returned HTTP {resp.status_code}.")
                         else:
                             saw_event = False
-                            for raw in resp.iter_lines(decode_unicode=True):
+                            # The default waits for 512 bytes, which held a short alert back for up to minutes.
+                            for raw in resp.iter_lines(chunk_size=1, decode_unicode=True):
                                 if self._stop.is_set():
                                     break
                                 if raw:

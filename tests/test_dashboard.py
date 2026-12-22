@@ -1,4 +1,5 @@
 from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import tempfile
@@ -325,6 +326,44 @@ class DashboardHttpTests(unittest.TestCase):
         still_cleared = self.store.mark_done("r1", undo=True, now=now)
         self.assertTrue(still_cleared["dismissed"])
         self.assertTrue(still_cleared["deleted_remotely"])
+
+
+class LiveStreamTests(unittest.TestCase):
+    def test_a_short_alert_is_shown_without_waiting_for_the_next_one(self) -> None:
+        release = threading.Event()
+
+        class Stream(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                self.end_headers()
+                line = {"id": "m1", "event": "message", "time": time.time(), "title": "Intel · CHIPS", "message": "Intel wins an order."}
+                self.wfile.write((json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8"))
+                self.wfile.flush()
+                release.wait(10)  # like ntfy, the connection stays open and quiet
+
+            def log_message(self, *_args):
+                return None
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Stream)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with tempfile.TemporaryDirectory() as folder, dashboard.DashboardStore(Path(folder) / "d.sqlite3") as store:
+            subscriber = dashboard.NtfySubscriber(
+                store, dashboard.EventBroker(), ntfy_url=f"http://127.0.0.1:{server.server_address[1]}/topic",
+            )
+            subscriber.start()
+            try:
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline and not store.list_payload()["alerts"]:
+                    time.sleep(0.02)
+                shown = store.list_payload()["alerts"]
+            finally:
+                release.set()
+                subscriber.stop()
+                server.shutdown()
+                server.server_close()
+        self.assertEqual([alert["entity"] for alert in shown], ["Intel"])
 
 
 if __name__ == "__main__":
