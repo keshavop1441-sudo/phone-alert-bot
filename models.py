@@ -14,6 +14,10 @@ class Candidate:
     external_id: str = ""
     account: str = ""
     verified: bool = False
+    # Direct X timeline posts only: who is speaking ("official", "staff", "bench", "tracker", "analyst")
+    # and how much attention the post has, so the editor can weigh a post like a reader would.
+    role: str = ""
+    likes: int = 0
 
 
 @dataclass(frozen=True)

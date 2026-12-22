@@ -6,8 +6,8 @@ Each poll hands the editor fresh headlines. The editor
 2. asks a language model (by default the Gemini API free tier, through Google's native endpoint,
    which accepts both older AIza and newer AQ. keys) to score what is left against a concrete
    tech or finance bar, and to say whether a story is the same event as something already sent,
-3. sends up to three breaking stories an hour, and if the hour is still empty, one concrete
-   unused story from the last few hours, and records them.
+3. sends up to three breaking stories an hour, and if the hour is still empty, one hard story about a
+   followed company from a primary source or top wire, and records them. Otherwise the hour stays empty.
 
 Without an API key, or when the model is down, a strict built-in scorer takes over, so an
 outage never turns into a flood of weak alerts.
@@ -21,6 +21,7 @@ from email.header import decode_header, make_header
 from hashlib import sha256
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -33,6 +34,7 @@ import requests
 
 from filters import editor_junk_reason, official_usage_reset
 from models import Alert, Candidate
+from sources import AUTHOR_BIO_RE
 
 
 LOG = logging.getLogger("phone-alert-bot.editor")
@@ -60,12 +62,26 @@ QUIET_ROOM_FLOOR = 23
 MAX_PROMPT_SENT = 64
 # Total seconds the model calls may take in one run (retries and fallback models included): external-timer
 # polls time out at 5 minutes, and fetching sources and delivering alerts need the rest.
-MODEL_TIME_BUDGET = 125.0
+MODEL_TIME_BUDGET = 170.0
+# Free-tier quota is counted per model, so an older full Flash still answers when the newest is full.
+MODEL_LIST_LIMIT = 6
+# One slow model must leave time for the others, and the small last-resort model always gets its turn.
+MODEL_CALL_TIMEOUT = 45.0
+MODEL_LAST_RESORT_SECONDS = 40.0
+X_PROMPT_SLOTS = 45
+X_PROMPT_PER_ACCOUNT = 5
+# The labs he follows most can have several separate stories in a day, so they get a shorter cooldown.
+AI_LAB_COOLDOWN_HOURS = 3.0
+AI_LABS = frozenset({
+    "openai", "anthropic", "google", "xai", "meta", "deepseek", "alibaba", "moonshot ai", "zhipu ai", "mistral ai",
+    "thinking machines lab",
+})
 # A transient timeout or 503 should deprioritize a model for one poll, not half a day.
 MODEL_FAILURE_COOLDOWN_HOURS = 1.0
 CATEGORIES = (
     "AI", "Chips", "Memory", "Big Tech", "Deal", "Earnings", "Funding",
     "Macro", "Markets", "Regulation", "Security",
+    "Model", "Limits", "Benchmark", "Leak", "Outage",
 )
 STOPWORDS = frozenset("""
 a an the and or but of to in on for at by with from as is are was were be been its it this that these those
@@ -224,6 +240,18 @@ def _non_entity_tokens(tokens: frozenset[str], entity: str) -> frozenset[str]:
     return tokens - ent_toks
 
 
+_LOOSE_FORMS = {
+    "house": "congress", "senate": "congress", "congress": "congress", "votes": "approve", "vote": "approve",
+    "passes": "approve", "passed": "approve", "clears": "approve", "restrict": "control", "restricts": "control",
+    "restrictions": "control", "controls": "control", "curbs": "control", "stricter": "control", "tighter": "control",
+    "exports": "export", "following": "", "u.s": "",
+}
+
+
+def _loose_tokens(tokens: frozenset[str]) -> frozenset[str]:
+    return frozenset(filter(None, (_LOOSE_FORMS.get(token, token) for token in tokens)))
+
+
 def same_event(
     left: frozenset[str],
     right: frozenset[str],
@@ -233,8 +261,12 @@ def same_event(
     """True when two headlines describe the same underlying event, even with reworded verbs/phrasing."""
     if similar(left, right):
         return True
-    if not (left and right and left_entity and right_entity and _same_entity(left_entity, right_entity)):
+    if not (left and right and left_entity and right_entity):
         return False
+    if not _same_entity(left_entity, right_entity):
+        # One event filed under two names ("US Senate" and "Nvidia"): ask for more shared wording.
+        shared = _loose_tokens(left) & _loose_tokens(right)
+        return len(shared) >= 5 and len(shared) / min(len(left), len(right)) >= 0.6
     l_core = _non_entity_tokens(left, left_entity)
     r_core = _non_entity_tokens(right, right_entity)
     if not (l_core and r_core):
@@ -522,6 +554,23 @@ def is_official_reset_notice(candidate: Candidate) -> bool:
     return candidate.kind == "social" and bool(candidate.verified)
 
 
+_LAUNCH_POST = re.compile(
+    r"^(?:introducing|announcing|launching|meet)\b|\b(?:is|are) (?:now )?(?:here|available|live|rolling out)\b|"
+    r"\bwe(?:['’]re| are) (?:launching|releasing|open[- ]sourcing|rolling out)\b", re.I,
+)
+LAUNCH_POST_LIKES = 3000
+
+
+def is_official_launch_post(candidate: Candidate) -> bool:
+    """A lab's own widely seen launch post about a model: safe to send even when no model is there to judge it."""
+    return (
+        candidate.role == "official"
+        and candidate.likes >= LAUNCH_POST_LIKES
+        and bool(_LAUNCH_POST.search(candidate.title))
+        and bool(RULE_FLAGSHIP.search(candidate.title))
+    )
+
+
 def _reset_phase(candidate: Candidate) -> str:
     text = f"{candidate.title} {candidate.summary or ''}"
     if re.search(r"\b(?:landed|is done|complete(?:d)?)\b", text, re.I):
@@ -533,6 +582,10 @@ def _source_authority(candidate: Candidate) -> int:
     source = candidate.source or ""
     if is_official_reset_notice(candidate):
         return 4
+    if candidate.role in {"official", "bench"}:
+        return 3
+    if candidate.role in {"staff", "analyst"}:
+        return 1
     if candidate.kind == "social" or LOW_TIER.search(source):
         return 0
     if candidate.verified or candidate.kind in {"filing", "macro", "regulator", "status"}:
@@ -683,8 +736,13 @@ def fresh_candidates(
                 fused_summaries[best] = " ".join(parts)[:650]
 
     selected = picked
-    if recent_hours is not None and len(picked) > MAX_PROMPT_ITEMS:
-        selected = _prompt_slate(selected, now, recent_hours)
+    if recent_hours is not None:
+        # Posts have their own seats: judged as headlines they would lose every one to the news wires.
+        posts = [item for item in picked if item.role]
+        selected = [item for item in picked if not item.role]
+        if len(selected) > MAX_PROMPT_ITEMS:
+            selected = _prompt_slate(selected, now, recent_hours)
+        selected = selected + _x_slate(posts)
     # A reset post is short and social, so the 90-seat slate can drop it. Keep every one.
     seen = {id(item) for item in selected}
     selected.extend(item for item in picked if is_official_reset_notice(item) and id(item) not in seen)
@@ -704,86 +762,94 @@ class ModelUnavailable(RuntimeError):
 
 
 SYSTEM_PROMPT = f"""You are the news editor for one reader's desktop News Wire. The reader is a finance student and
-investor in India who follows global technology and financial markets. He wants a steady wire of important,
-concrete tech or finance news: one substantive alert each clock hour, and up to three distinct breaking
-stories in an hour when several land, roughly 24 to 36 on an active day. Skip weak chatter, opinion, and
-repeats, but do not skip a real, concrete development just because a louder story already ran today.
-An hour with no alert is a miss whenever an unused concrete fact is still available.
+investor in India. He used to spend hours a day scrolling X for AI and tech knowledge: new models, usage-limit
+resets, what is coming next, benchmark results, bugs and outages, and the chip and market news around them. This
+wire replaces that scrolling. Tell him what a well-informed person on tech X would know today, and leave out the noise.
 
-What he follows most:
-- His watchlist: Amazon (AMZN), SanDisk (SNDK), Micron (MU), Marksans Pharma (India). Hard news about these
-  (results, guidance, filings, deals, regulator action, big price moves with a stated cause) scores 8+.
-- AI labs and models: OpenAI, Anthropic, Google DeepMind/Gemini, xAI, Meta AI, DeepSeek, Alibaba/Qwen,
-  Moonshot, Zhipu, Thinking Machines Lab, Microsoft AI.
-- Chips and memory: Nvidia, AMD, Intel, TSMC, Broadcom, Micron, SK Hynix, Samsung, SanDisk, Western Digital,
-  ASML; DRAM / NAND / HBM contract, spot price, or market-share moves; export controls on chips.
-- Big Tech: Microsoft, Alphabet/Google, Amazon, Meta, Apple, Alibaba, Tesla.
-- Macro and markets: Fed / ECB / RBI / BoJ rate decisions and major rate-path shifts (e.g. Tankan, swap
-  repricing), US CPI / PCE / jobs prints, India CPI / GDP / IPO milestones, extreme index moves, major IPOs,
-  large M&A, AI infrastructure financing milestones, big bank or fund failures, SEBI / SEC action that matters.
-- Regulation, antitrust, court rulings and government action that hit tech or finance; major cyberattacks
-  and widespread cloud/tech outages disrupting airlines, banks, or major businesses.
+NEW ITEMS mixes news articles with posts read straight from X. A post is tagged with who is speaking:
+- official: a company or product account. Treat its own announcements as confirmed.
+- staff: a named person at that company. Confirmed for launches, limits, resets and fixes at their own company;
+  opinions, jokes and teasers are not news.
+- bench: an independent evaluator (Artificial Analysis, Arena, Epoch, METR, ARC Prize). Confirmed for its results.
+- tracker: a leak or release watcher. Unconfirmed. Usable only when the post names concrete evidence.
+- analyst: a chip, market or developer voice. Usable for reported facts and measurements, not for takes.
+Likes show how much attention a post got. High likes on a joke, demo clip or opinion do not make it news.
+
+What he follows, in order:
+1. AI models and labs: OpenAI, Anthropic, Google DeepMind/Gemini, xAI, Meta AI, DeepSeek, Alibaba/Qwen, Moonshot/Kimi,
+   Zhipu/Z.ai, MiniMax, Mistral, Thinking Machines Lab, Microsoft AI.
+   - New models, open weights, and major product or agent launches (Claude Code, Codex, Antigravity, Gemini app...).
+   - Usage limits: resets, doubled or cut quotas, new plans, price changes, free access periods, with the end date.
+   - Coming next: credible evidence of an unreleased model or feature (a model ID in a shipped build or API, a
+     model being tested in an arena under a codename, a dated official teaser).
+   - Benchmarks: a new number 1, a record, or how a just-released model ranks, with the score and the margin.
+   - Bugs: outages, a confirmed model regression, a broken release, and the fix.
+   - Research or safety disclosures with a striking concrete finding.
+2. Chips and memory: Nvidia, AMD, Intel, TSMC, Broadcom, Micron, SK Hynix, Samsung, SanDisk, Western Digital, ASML;
+   DRAM / NAND / HBM contract, spot price, or market-share moves; export controls on chips.
+3. His watchlist: Amazon (AMZN), SanDisk (SNDK), Micron (MU), Marksans Pharma (India). Hard news about these
+   (results, guidance, filings, deals, regulator action, big price moves with a stated cause) scores 8+.
+4. Big Tech: Microsoft, Alphabet/Google, Amazon, Meta, Apple, Alibaba, Tesla, SpaceX.
+5. Macro and politics that move tech or markets: Fed / ECB / RBI / BoJ decisions, US CPI / PCE / jobs prints, India
+   CPI / GDP, tariffs, sanctions, export controls, antitrust, AI law, major IPOs, large tech M&A, extreme index moves,
+   bank or fund failures, major cyberattacks and cloud outages.
 
 Every alert needs a CONCRETE NEW FACT stated in the item itself: a number (rate, price, revenue, deal value,
-market share, % move, job cuts), a decision (ruling, approval, ban, rate decision), a filing (8-K, 10-Q, S-1,
-13D), a completed launch or release, a major service outage, or a signed deal. No concrete new fact means a
-score of 5 or less.
+benchmark score, market share, % move, limit), a decision (ruling, approval, ban, rate decision), a filing (8-K, 10-Q,
+S-1, 13D), a launch or release, an outage or fix, a reset or limit change, or named evidence of an unreleased model.
+No concrete new fact means a score of 5 or less.
 
-ACCEPT (examples of 8-10): "Fed cuts rates by 25 bps to 3.75%", "US CPI rises 0.3% in November",
-"RBI holds repo rate at 5.5%", "Micron forecasts Q2 revenue of $18.7B, above estimates", "Amazon to invest
-$50B in AI data centers", "Samsung raises DRAM contract prices 60%", "Samsung hits 35% HBM market share",
-"Chip-backed AI debt deals surpass $200B", "Microsoft cloud outage disrupts IndiGo flights across India",
-"US adds HBM to China export controls", "OpenAI releases GPT-6", "SEC sues ... for fraud",
-"Marksans Pharma gets USFDA approval for ...", "SanDisk falls 15% after cutting guidance",
-"Nvidia agrees to buy ... for $20B".
+ACCEPT (examples of 8-10): "OpenAI releases GPT-6", "Claude usage limits doubled until Jan 3", "Codex weekly limits
+reset for all plans", "Moonshot releases Kimi K3.2 Flash with open weights", "Claude Opus 5.6 takes number 1 on the
+Artificial Analysis index with 65", "Leak: claude-opus-5-6 model ID appears in Claude Code 2.1.354", "Anthropic
+confirms a bug degraded Claude Code and resets limits", "Google launches the Antigravity mobile app on iOS and Android",
+"Fed cuts rates by 25 bps to 3.75%", "RBI holds repo rate at 5.5%", "Micron forecasts Q2 revenue of $18.7B, above
+estimates", "Samsung raises DRAM contract prices 60%", "US adds HBM to China export controls",
+"Marksans Pharma gets USFDA approval for ...", "SanDisk falls 15% after cutting guidance".
 
 REJECT (score 1-5), however big the name in it:
-- Opinion, columns, analysis, explainers, "why X matters", "what it means", "here's why", deep dives,
-  Breakingviews, interviews and executives talking without a new decision or number.
-- Previews and waiting: "ahead of", "awaits", "what to expect", "eyes", "set to", "to report earnings",
-  "as market focuses on", "could", "may", "might", "plans to", "in talks", "considering", rumours, leaks,
-  reports of unannounced products.
-- Market chatter: daily wraps, "stocks rise/fall", "biggest movers", "stocks to buy/watch", "is X a buy",
-  analyst notes, upgrades/downgrades and price targets, valuation pieces, routine fund-holding changes.
-- Listicles, roundups, newsletters, podcasts, videos, live blogs, how-tos, reviews, hands-on pieces, deals and
-  discounts, sponsored or promotional content, crypto token shilling and price predictions, celebrity, net
-  worth, lifestyle, sport, local politics, and non-tech consumer-goods M&A (tobacco, food, beverage, apparel,
-  retail, hospitality) unless directly tied to AI, chips, tech, or macro policy.
-- US domestic politics and routine agency personnel votes: Senate/House confirmations, nominee rejections,
-  committee hearings, partisan floor fights, or leadership vacancies at US agencies (FTC, SEC, CFPB, CFTC, FCC)
-  UNLESS the action directly enacts a concrete rule, export control, tariff, antitrust order, or market-moving
-  policy affecting global tech, chips, AI, or financial markets.
-- Minor product updates: trivial app/UI tweaks, "now available in X more countries", small partnerships,
-  awards, hires below CEO level.
+- Opinion, columns, explainers, "why X matters", deep dives, interviews, hot takes, predictions, model-versus-model
+  impressions ("feels slow", "insane model"), demo clips, prompts and tips, memes, jokes, vague teasers ("soon", "?!"),
+  hiring posts, thank-yous, engagement bait, and lists that recap the day.
+- Finance previews and rumour: "ahead of", "awaits", "what to expect", "eyes", "to report earnings", "could", "may",
+  "in talks", "considering". The only unconfirmed items allowed are AI model or product leaks with named evidence.
+- Market chatter: daily wraps, "stocks rise/fall", "biggest movers", "stocks to buy/watch", analyst notes,
+  upgrades/downgrades and price targets, valuation pieces, routine fund-holding changes, crypto promotion.
+- Listicles, roundups, newsletters, podcasts, videos, live blogs, how-tos, reviews, modding and hobby projects, deals and
+  discounts, sponsored content, celebrity, lifestyle, sport, local politics, and business with no tech, chip or macro
+  link: consumer goods, car retail, food, fashion, hospitality, small securities-fraud cases, data breaches at
+  a government office outside tech.
+- US domestic politics and routine agency personnel votes: confirmations, nominee rejections, hearings, partisan fights,
+  or leadership vacancies at US agencies (FTC, SEC, CFPB, CFTC, FCC) UNLESS the action directly enacts a concrete rule,
+  export control, tariff, antitrust order, or market-moving policy affecting global tech, chips, AI, or markets.
+- Trivial product tweaks (a menu change, a patch version with small fixes, "now in X more countries"), awards, hires
+  below CEO level, small partnerships.
 - Stale news: anything that happened more than a day before the current time, or an anniversary or recap.
-- An official developer post that a Codex, Gemini, Claude, or Antigravity usage reset is scheduled or has
-  landed scores 9, even when the post is casual or the reset time is later the same day. A later post that
-  the reset landed is an update, not a repeat.
 
 Score each item 1-10:
-- 10: market-moving or industry-defining and already happened. Fed / RBI decision, CPI print, flagship
-  model launch from a top lab, $20B+ deal, sweeping ban or export control, megacap or watchlist earnings shock.
-- 8-9: important and concrete news about the companies and topics above. A flagship product or model launch,
-  a $500M+ deal/funding round or major AI infrastructure financing milestone, earnings and guidance, a court
-  ruling or regulator action, large layoffs, a major breach or widespread business-disrupting outage,
-  official memory-price or HBM share moves, a material SEC filing, or a major central-bank/macro shift.
-- Companies outside the list above score 8+ only for tech, AI, semiconductor, energy/data-center, or
-  financial-system events: a $5B+ tech/finance deal, a large IPO, a major outage/breach, or a bank/fund
-  collapse. Consumer-goods M&A (tobacco, food, retail) and routine corporate news score 5 or less.
-- 7: one concrete new fact a wire can carry when the hour has no 8-10. It still needs the fact in the
-  item itself. It is not a home for opinion, a generic price tick, a listicle, or a rewrite.
-- 6: real but minor, niche, or thin. Do not return it.
-- 1-5: everything on the REJECT list.
+- 10: industry-defining or market-moving and already happened: a flagship model from a top lab, a Fed / RBI
+  decision, a CPI print, a $20B+ tech deal, a sweeping ban or export control, a megacap or watchlist earnings shock.
+- 9: an official usage reset or limit change (even when the post is casual or the reset lands later the same day; a
+  later post that it landed is an update, not a repeat), a new model or open-weight release from any lab he follows,
+  a widespread AI or cloud outage, a new number 1 on a major leaderboard.
+- 8: other important concrete news on the topics above: a major product launch, a strong leak with named
+  evidence, a notable benchmark result, a $500M+ AI or chip deal or funding round, earnings and guidance, a court ruling
+  or regulator action, a memory-price move, a material SEC filing.
+- 7: one concrete new fact on these topics that a wire can carry when the hour has no 8-10.
+- 6 or less: minor, niche, off topic, or thin. Do not return it.
 
 Rules:
 - Only score what the item itself says happened. Do not invent facts or numbers.
-- Several items about one event: pick only one, preferring the primary source (company release, SEC
-  filing, central bank, regulator) or a top wire (Reuters, Bloomberg, WSJ, FT, CNBC, AP) over aggregators.
+- Several items about one event: pick only one, preferring the primary source (the company's own post or release, SEC
+  filing, central bank, regulator), then a top wire (Reuters, Bloomberg, WSJ, FT, CNBC, AP), then others. A model
+  launch and an independent benchmark result for that model are two different events.
 - ALREADY SENT lists alerts the reader already got. If an item is about the same event, set "sent_id" to
-  that id. Set "update": true only when the item adds a materially new number or decision (the deal closed or
-  was blocked, the ruling came out, actual results were released, a launch followed an announcement).
-  Follow-ups are repeats: reactions, share moves on the same news, analyst takes, "what's next", more detail,
-  other outlets' versions and re-reports of a sent event are not updates; leave them out.
+  that id, even when the wording, outlet, or named company differs ("House votes to restrict chip exports" and
+  "Congress approves stricter AI chip controls" are the same event). Set "update": true only when the item adds a
+  materially new number or decision (the deal closed or was blocked, the ruling came out, actual results were
+  released, a leaked model launched, a reset landed). Follow-ups are repeats: reactions, share moves on the same news,
+  analyst takes, "what's next", more detail, other outlets' versions and re-reports of a sent event are not updates;
+  leave them out.
 - An item marked "(possible update of S12; new: ...)" overlaps that sent alert but has those new numbers or
   decision words. If they are a material new fact by the rule above, set "sent_id": "S12" and "update": true;
   if it is only a rewrite, a share move or a re-report of the same fact, leave it out.
@@ -792,28 +858,26 @@ Write a self-sufficient, concise two-sentence wire brief (headline + 1-2 short c
 reader understands the entire story without clicking the source link. The dashboard shows "headline" as the
 bold title and "why" as the compact brief below it:
 - "headline": one factual sentence, at most 140 characters, naming the actor and the key number or decision.
-  Copy every number exactly as the item states it (rounding is fine, changing is not). No publisher names,
-  no clickbait, no emojis.
-- "why": one or two tight, high-signal sentences (at most 320 characters total — concise, never a bloated
-  paragraph), starting with a capital letter, that make the alert self-sufficient:
-  1) Context & relationships: if the story involves a lesser-known partner, supplier, data-center builder,
-     chip startup, or named bill/act (e.g., Nscale, Etched, AI Overwatch Act), briefly state who/what it is
-     and how it relates to the main company or sector, plus HOW/why the event happened from the item text.
-  2) Concrete impact for a non-US (India-based) tech & finance reader: explain what the bill, deal, outage,
-     price move, or decision actually changes for global AI compute, chip/memory supply, markets, or users.
-  NEVER restate the headline or write generic textbook filler ("central bank rate changes alter borrowing
-  costs", "reflects ongoing pricing adjustments", "amid ongoing efforts to evaluate", "sets a regulatory
-  precedent", "maintains competitive edge", "fill persistent vacancies"). Do not invent any number, date,
-  or unstated event claim not in the item. Use "" only when the item truly has nothing beyond the headline.
+  Copy every number exactly as the item states it (rounding is fine, changing is not). Rewrite a post in plain news
+  style: no first person, publisher names, clickbait, hashtags or emojis. Start an unconfirmed leak with "Leak:".
+- "why": one or two short, complete sentences, at most 260 characters in total, starting with a capital letter:
+  1) The details he would otherwise open the link for: what it does, who gets it, price, limits, end date, the score and
+     what it beat, or how the event happened. If a lesser-known company, model, benchmark or bill is named, say what
+     it is in a few words. For a leak, say who spotted it and what the evidence is.
+  2) Only if the item supports it, the concrete effect on users, AI compute, chip/memory supply or markets.
+  NEVER restate the headline or write generic textbook filler ("marks a strategic shift", "expands frontier
+  capabilities", "central bank rate changes alter borrowing costs", "sets a regulatory precedent", "maintains competitive
+  edge"). Do not invent any number, date, or unstated event claim not in the item. Use "" only when the item truly
+  has nothing beyond the headline.
 - "entity": the main company, lab or topic (e.g. "Nvidia", "Fed", "OpenAI").
-- "category": one of {", ".join(CATEGORIES)}.
+- "category": one of {", ".join(CATEGORIES)}. Use "Model" for a model release, "Limits" for resets, quotas, plans and
+  prices, "Benchmark" for scores and rankings, "Leak" for unconfirmed evidence, "Outage" for outages and bugs.
 
 Reply with JSON only:
 {{"picks": [{{"id": "N3", "score": 9, "entity": "...", "category": "...", "headline": "...", "why": "...",
 "sent_id": null, "update": false}}]}}
-List only items scoring 7 or more, best first, at most 8. If this hour has no alert yet, return the
-best unused concrete item at 7 or higher. Use {{"picks": []}} only when every remaining item is a
-repeat, junk, or has no concrete fact."""
+List only items scoring 7 or more, best first, at most 8. Use {{"picks": []}} when every remaining item is a
+repeat, junk, off topic, or has no concrete fact. An empty hour is better than a bad alert."""
 
 
 def build_user_prompt(
@@ -847,7 +911,11 @@ def build_user_prompt(
         if item.published_at is not None:
             age_mins = max(0, int((now - item.published_at).total_seconds() // 60))
             age_tag = f" ({age_mins}m ago)" if age_mins < 90 else f" ({age_mins // 60}h ago)"
-        lines.append(f"N{index} [{item.source[:40]}]{age_tag} {title}{extra}")
+        source = item.source[:40]
+        if item.role:
+            likes = f"{item.likes / 1000:.0f}K" if item.likes >= 10_000 else str(item.likes)
+            source = f"{source}, {item.role}, {likes} likes"
+        lines.append(f"N{index} [{source}]{age_tag} {title}{extra}")
     return "\n".join(lines)
 
 
@@ -882,7 +950,9 @@ def _listed_models(config: EditorConfig) -> list[str]:
             version = tuple(int(part) for part in match.group(1).split("."))
             ranked.append((match.group(2) is None, version, name))
     ranked.sort(reverse=True)
-    return [name for *_rest, name in ranked[:3]]
+    full = [name for is_full, _version, name in ranked if is_full]
+    small = [name for is_full, _version, name in ranked if not is_full]
+    return full[:MODEL_LIST_LIMIT] + small[:1]
 
 
 def _call_gemini(config: EditorConfig, model: str, system: str, user: str) -> tuple[int, str]:
@@ -939,6 +1009,9 @@ def _call_openai_compatible(config: EditorConfig, model: str, system: str, user:
         return 200, ""
 
 
+_SMALL_MODEL = re.compile(r"(?:^|[-/])(?:lite|mini|nano)(?:$|[-/])")
+
+
 def ask_model(
     config: EditorConfig, system: str, user: str, *,
     skip: frozenset[str] = frozenset(), on_failure: Callable[[str], None] | None = None,
@@ -952,22 +1025,29 @@ def ask_model(
     if skip:
         # Try models that failed recently last, so one slow or overloaded model does not cost every run a minute.
         models = [m for m in models if m not in skip] + [m for m in models if m in skip]
+    # A small model misjudges far more stories, so it is asked only after every full one has failed.
+    models.sort(key=lambda m: bool(_SMALL_MODEL.search(m)))
     call = _call_gemini if _is_gemini(config) else _call_openai_compatible
     last_error = "no model tried"
 
     def bounded() -> EditorConfig:
         # Half the time left per request, since one call may post twice (the thinkingLevel retry).
         left = deadline - time.monotonic()
-        return replace(config, timeout=max(5.0, min(config.timeout, left / 2)))
+        return replace(config, timeout=max(5.0, min(config.timeout, MODEL_CALL_TIMEOUT, left / 2)))
 
     for model in models:
-        if deadline - time.monotonic() < 10:
+        left = deadline - time.monotonic()
+        if left < MODEL_LAST_RESORT_SECONDS and _SMALL_MODEL.search(models[-1]) and not _SMALL_MODEL.search(model):
+            continue  # keep the rest of the budget for the model that nearly always answers
+        if left < 10:
             last_error = f"{last_error}; out of time"
             LOG.warning("Editor model calls ran out of time; skipping the remaining models.")
             break
         try:
             status, content = call(bounded(), model, system, user)
-            if status in (429, 503) and deadline - time.monotonic() > 20:
+            # A Gemini 429 is usually the day's quota for that model, so move on to the next one instead of waiting.
+            retryable = status == 503 or (status == 429 and not _is_gemini(config))
+            if retryable and deadline - time.monotonic() > 20:
                 time.sleep(5)  # Gemini is often briefly overloaded; one short retry usually succeeds
                 status, content = call(bounded(), model, system, user)
         except requests.RequestException as error:
@@ -1054,6 +1134,26 @@ def _short(text: str, limit: int) -> str:
     return cut + "…"
 
 
+_ABBREVIATION_END = re.compile(r"(?:^|[\s(])(?:[A-Z]\.)+$|\b(?:Inc|Corp|Ltd|Co|Mr|Mrs|Ms|Dr|Sen|Rep|Gov|St|No|vs|approx)\.$")
+
+
+def _whole_sentences(text: str, limit: int) -> str:
+    """At most ``limit`` characters, ending on a finished sentence whenever there is one to end on."""
+    text = " ".join(str(text or "").split()).strip(" -–—|")
+    # Feeds sometimes glue sentences together ("possible.With the ...").
+    text = re.sub(r"(?<=[a-z]{2}[.!?])(?=[A-Z][a-z])", " ", text)
+    if len(text) <= limit and not text.endswith(("…", "...")):
+        return text
+    window = text[:limit]
+    for match in reversed(list(re.finditer(r"[.!?][\"”’')\]]*(?=\s|$)", window))):
+        if text[match.start():match.start() + 3] == "..." or window[:match.end()].endswith("..."):
+            continue
+        done = window[:match.end()]
+        if len(done) >= 40 and not _ABBREVIATION_END.search(done):
+            return done
+    return _short(text, limit)
+
+
 def _sent_ref(value) -> str:
     """Normalise the model's sent_id ("S12", "s12", "12", 12) to "S12"; "" for none."""
     if value is None or isinstance(value, bool):
@@ -1070,6 +1170,22 @@ def _entity_recently_alerted(entity: str, sent: list[SentStory], picks: list, cu
     if cutoff is None:
         return False
     return any(story.sent_at >= cutoff and _same_entity(entity, story.entity) for story in sent)
+
+
+def _lab_cutoff(
+    entity: str, tokens: frozenset[str], sent: list[SentStory], cutoff: datetime | None, now: datetime,
+) -> datetime | None:
+    """A followed lab gets the short cooldown, unless a recent alert about it shares this story's wording."""
+    if cutoff is None or _canonical_entity(entity) not in AI_LABS:
+        return cutoff
+    core = _non_entity_tokens(tokens, entity)
+    if any(
+        story.sent_at >= cutoff and _same_entity(entity, story.entity)
+        and len(core & _non_entity_tokens(story.tokens, story.entity)) >= 2
+        for story in sent
+    ):
+        return cutoff
+    return max(cutoff, now - timedelta(hours=AI_LAB_COOLDOWN_HOURS))
 
 
 def choose(
@@ -1119,6 +1235,8 @@ def choose(
             headline = _short(clean_title(candidate.title), HEADLINE_MAX_CHARS)
         category = str(entry.get("category") or "").strip()
         category = next((c for c in CATEGORIES if c.lower() == category.lower()), "News")
+        if category == "Leak" and candidate.role != "official" and not re.match(r"leak\b", headline, re.I):
+            headline = _short("Leak: " + headline, HEADLINE_MAX_CHARS)
         entity = _short(entry.get("entity") or candidate.entity or category, 40)
         named = bool(str(entry.get("entity") or candidate.entity or "").strip())
         tokens = title_tokens(headline) | title_tokens(candidate.title)
@@ -1142,7 +1260,7 @@ def choose(
                 continue
         if (
             named and not update and score < config.entity_repeat_score
-            and _entity_recently_alerted(entity, sent, picks, cutoff)
+            and _entity_recently_alerted(entity, sent, picks, _lab_cutoff(entity, tokens, sent, cutoff, now))
         ):
             continue
         picks.append(Pick(
@@ -1151,7 +1269,7 @@ def choose(
             entity=entity,
             category=category,
             headline=("Update: " + headline) if update and not headline.lower().startswith("update") else headline,
-            why=_short(entry.get("why"), WHY_MAX_CHARS),
+            why=_whole_sentences(entry.get("why"), WHY_MAX_CHARS),
             update=update,
             source_summary=(fused_summaries or {}).get(candidate, ""),
         ))
@@ -1332,6 +1450,8 @@ def _clean_why(headline: str, why: str) -> str:
             return ""
     if _TEXTBOOK_WHY_FILLER.search(clean) and not _numbers(clean):
         return ""
+    if AUTHOR_BIO_RE.search(clean):
+        return ""
     return clean
 
 
@@ -1340,12 +1460,15 @@ def _fallback_why(headline: str, summary: str) -> str:
     extra = _strip_overlapping_lead(headline, summary)
     if not extra:
         return ""
-    raw_sentences = re.split(r"(?<=[.!?])\s+", extra)
+    extra = re.sub(r"(?<=[a-z]{2}[.!?])(?=[A-Z][a-z])", " ", extra)
+    raw_sentences = re.split(r"(?<=[.!?…])\s+", extra)
     kept: list[str] = []
     source_probe = f"{headline} {summary}"
     for part in raw_sentences:
         sentence = part.strip()
-        if len(sentence) < 35:
+        if AUTHOR_BIO_RE.search(sentence):
+            break  # what follows a byline is about the writer too
+        if len(sentence) < 35 or sentence.endswith(("…", "...")):
             continue
         if _TEXTBOOK_WHY_FILLER.search(sentence) and not _numbers(sentence):
             continue
@@ -1356,7 +1479,7 @@ def _fallback_why(headline: str, summary: str) -> str:
             break
     if not kept:
         return ""
-    combined = _short(" ".join(kept), WHY_MAX_CHARS)
+    combined = _whole_sentences(" ".join(kept), WHY_MAX_CHARS)
     if combined and combined[0].islower():
         combined = combined[0].upper() + combined[1:]
     if combined and combined[-1] not in ".!?…":
@@ -1466,6 +1589,8 @@ def rule_score(item: Candidate) -> tuple[int, str]:
     score = 4
     if is_official_reset_notice(item):
         return 9, item.entity or entity or "OpenAI"
+    if is_official_launch_post(item):
+        return 9, item.entity or entity
     if entity:
         score += 2
     else:
@@ -1566,9 +1691,10 @@ def rule_picks(
         score, entity = rule_score(item)
         if score < min_score:
             continue
-        if (item.kind == "social" and not is_official_reset_notice(item)) or editor_junk_reason(item):
+        launch_post = is_official_launch_post(item)
+        if (item.kind == "social" and not launch_post and not is_official_reset_notice(item)) or editor_junk_reason(item):
             continue
-        if _launch_only(clean_title(item.title)) and not (
+        if not launch_post and _launch_only(clean_title(item.title)) and not (
             entity in RULE_LAUNCH_ENTITIES and TIER1.search(item.source) and RULE_FLAGSHIP.search(item.title)
         ):
             continue
@@ -1699,6 +1825,27 @@ def _take_diverse(
     return chosen
 
 
+_X_ROLE_WEIGHT = {"official": 2.0, "bench": 1.5, "staff": 1.0, "tracker": 1.0, "analyst": 0.5}
+
+
+def _x_slate(posts: list[Candidate]) -> list[Candidate]:
+    """The posts most worth a seat: who is speaking first, then attention, with a cap per account."""
+    ranked = sorted(
+        posts, key=lambda p: (_X_ROLE_WEIGHT.get(p.role, 0.0) + math.log10(max(p.likes, 1)), p.published_at),
+        reverse=True,
+    )
+    chosen: list[Candidate] = []
+    counts: dict[str, int] = {}
+    for post in ranked:
+        if counts.get(post.account, 0) >= X_PROMPT_PER_ACCOUNT:
+            continue
+        counts[post.account] = counts.get(post.account, 0) + 1
+        chosen.append(post)
+        if len(chosen) >= X_PROMPT_SLOTS:
+            break
+    return sorted(chosen, key=lambda p: p.published_at, reverse=True)
+
+
 def _prompt_slate(items: list[Candidate], now: datetime, recent_hours: float) -> list[Candidate]:
     """When more than 90 headlines survive, keep recent ones and reserve seats for older hard facts."""
     recent_cut = now - timedelta(hours=recent_hours)
@@ -1715,6 +1862,14 @@ def _prompt_slate(items: list[Candidate], now: datetime, recent_hours: float) ->
         rest = [item for item in recent + older if id(item) not in used]
         chosen_older.extend(_take_diverse(rest, spare))
     return sorted(chosen_recent + chosen_older, key=lambda item: item.published_at, reverse=True)
+
+
+# The filler skips the model, so it only takes a hard story about a followed company, lab or central bank
+# from a primary source or top wire. Everything else leaves the hour empty.
+FILL_MIN_SCORE = 7
+_FILL_SKIP_ENTITIES = frozenset({"SEC", "DOJ", "FTC", "FDA", "SpaceX", "Tesla"})
+_FILL_REJECT = _RX(r"\bwall st(?:reet)?\b|\bstocks?\b|\bshares\b|\bfutures\b|\b(?:ex|former)[- ]|\bexpect(?:s|ed)?\b|\bsurvey\b|"
+                   r"\bpoll\b|\bmodders?\b|\bhacked\b|\bnext year\b|\bgift\b|\bsafeguards?\b")
 
 
 def _hourly_fill_ok(
@@ -1742,6 +1897,14 @@ def _hourly_fill_ok(
     if RULE_WEAK.search(title) and not has_hard_facts(title):
         return False
     score, entity = rule_score(item)
+    if not is_official_reset_notice(item) and (
+        score < FILL_MIN_SCORE
+        or _source_authority(item) < 2
+        or entity in _FILL_SKIP_ENTITIES
+        or not any(pattern.search(title) for pattern in RULE_ENTITIES.values())
+        or _FILL_REJECT.search(title)
+    ):
+        return False
     resolved_entity = item.entity or entity
     if _launch_only(title) and not (
         entity in RULE_LAUNCH_ENTITIES and TIER1.search(item.source) and RULE_FLAGSHIP.search(item.title)
@@ -1760,7 +1923,7 @@ def _hourly_fill_ok(
         return False
     if cutoff is not None and resolved_entity and _entity_recently_alerted(resolved_entity, sent, [], cutoff):
         return False
-    return score >= 1
+    return True
 
 
 def _hourly_fill(
@@ -1897,8 +2060,9 @@ def review(
     if isinstance(reply.get("picks"), list):
         result.raw = reply["picks"]
     base_min_score = config.min_score
+    config_before_penalty = config
     floor_score = WIRE_FLOOR_SCORE
-    is_lite = bool(re.search(r"(?:^|[-/])(?:lite|mini|nano)(?:$|[-/])", model))
+    is_lite = bool(_SMALL_MODEL.search(model))
     if is_lite:
         # A smaller fallback model is looser with the rubric, so it must score one point higher
         # and does not get the quiet-hour floor; held 7s/8s stay unscreened for full Flash next poll.
@@ -1932,6 +2096,12 @@ def review(
     result.picks = _keep_official_resets(
         items, result.picks, sent, config, room, sent_this_hour, floor_score, eligible,
     )
+    if is_lite and not result.picks and not sent_this_hour and room > 0:
+        # Its best 8 may still carry an empty hour: judged and written up beats a raw filler headline.
+        result.picks = choose(
+            reply, items, sent, config_before_penalty, room, now,
+            sent_this_hour=sent_this_hour, floor_score=base_min_score, fused_summaries=fused_summaries,
+        )[:1]
     kept_ids = {id(pick.candidate) for pick in result.picks}
     held_ids = lite_held | {id(pick.candidate) for pick in eligible if id(pick.candidate) not in kept_ids}
     if held_ids:

@@ -9,6 +9,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
@@ -25,7 +26,10 @@ import feedparser
 import requests
 from requests.adapters import HTTPAdapter
 
-from config import AI_TRACKER_ACCOUNTS, MAJOR_NEWS_MAX_AGE_MINUTES, SOCIAL_ACCOUNTS, WATCHLIST, Settings
+from config import (
+    AI_TRACKER_ACCOUNTS, DEFAULT_ENABLED_ENTITIES, MAJOR_NEWS_MAX_AGE_MINUTES, SOCIAL_ACCOUNTS, WATCHLIST,
+    X_TIMELINES, Settings,
+)
 from macro import fresh_unparsed_release, macro_candidates
 from models import Candidate, EarningsEvent
 
@@ -111,6 +115,11 @@ TIER1_DIRECT_FEEDS = (
     ("Tom's Hardware", "https://www.tomshardware.com/feeds/all", "Tom's Hardware"),
     ("SemiAnalysis", "https://newsletter.semianalysis.com/feed", "SemiAnalysis"),
     ("The Decoder", "https://the-decoder.com/feed/", "The Decoder"),
+)
+# People who already filter tech news by hand.
+CURATED_FEEDS = (
+    ("Techmeme", "https://www.techmeme.com/feed.xml", "Techmeme"),
+    ("Simon Willison", "https://simonwillison.net/atom/everything/", "Simon Willison"),
 )
 OFFICIAL_MIRROR_FEEDS = (
     ("Anthropic News", "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_news.xml", "Anthropic"),
@@ -2035,6 +2044,15 @@ _BOILERPLATE_PARA_RE = re.compile(
     r"continue reading|enable javascript|access to this page has been denied)\b",
     re.I,
 )
+# "Zak Killian is a freelance contributor to ...", "Jane has written for ...": who wrote it, not what happened.
+AUTHOR_BIO_RE = re.compile(
+    r"\bis (?:a|an|the)\s+(?:[\w'’&-]+\s+){0,6}?(?:contributor|writer|reporter|journalist|correspondent|columnist|editor|author)\b"
+    r"(?=\s+(?:to|for|at|with|based|who|covering|and)\b|[.,])|"
+    r"\bhas (?:also )?(?:written|reported|worked as a (?:writer|reporter|journalist)) for\b|"
+    r"\b(?:he|she|they)(?:['’]s| is| are| has| have)? (?:also )?(?:covers?|covering|written about|been writing|been covering)\b|"
+    r"\bfollow (?:him|her|them) on (?:x|twitter|linkedin|bluesky)\b",
+    re.I,
+)
 
 
 def _is_public_article_url(url: str) -> bool:
@@ -2134,7 +2152,7 @@ def fetch_article_context(url: str, timeout: float = 4.0) -> str:
                 para = _plain(p_match.group(1))
                 if len(para) < 50 or len(para) > 650:
                     continue
-                if _BOILERPLATE_PARA_RE.search(para):
+                if _BOILERPLATE_PARA_RE.search(para) or AUTHOR_BIO_RE.search(para):
                     continue
                 if any(para[:60].lower() in existing.lower() or existing[:60].lower() in para.lower() for existing in parts):
                     continue
@@ -2947,6 +2965,203 @@ def fetch_usage_announcements(
     return items
 
 
+X_TIMELINE_URL = "https://api.fxtwitter.com/2/profile/{account}/statuses"
+X_TIMELINE_WORKERS = 4
+X_EMBED_URL = "https://syndication.twitter.com/srv/timeline-profile/screen-name/{account}"
+# X's own embed service allows about 30 reads a window from one address, so it backs up the accounts that matter most.
+X_EMBED_MAX_READS = 24
+X_TIMELINE_GIVE_UP_AFTER = 6
+X_TIMELINE_BUDGET_SECONDS = 60.0
+_X_ROLE_ORDER = {"official": 0, "tracker": 1, "bench": 2, "staff": 3, "analyst": 4}
+_X_EMBED_DATA_RE = re.compile(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.S)
+_X_LINK_RE = re.compile(r"https?://\S+|\bpic\.(?:x|twitter)\.com/\S+", re.I)
+_X_LEAD_NOISE_RE = re.compile(r"^(?:[^\w$@#\"'“‘(\[]+)", re.UNICODE)
+
+
+def _x_text(value: object) -> str:
+    text = _X_LINK_RE.sub(" ", value if isinstance(value, str) else "")
+    return " ".join(text.split())
+
+
+def _x_post_title(text: str, limit: int = 200) -> str:
+    """The post's opening, cut at a sentence when it is long."""
+    text = _X_LEAD_NOISE_RE.sub("", text)
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    stops = [m.end() for m in re.finditer(r"[.!?](?=\s)", cut)]
+    if stops and stops[-1] >= 60:
+        return cut[:stops[-1]].strip()
+    return cut.rsplit(" ", 1)[0].rstrip(" ,;:")
+
+
+def _x_timeline_posts(payload: object, handle: str, now: datetime, window_hours: float) -> list[Candidate]:
+    rows = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("X timeline did not return a post list")
+    entity, role, min_likes = X_TIMELINES[handle]
+    oldest = now - timedelta(hours=window_hours)
+    own: dict[str, dict] = {}
+    for row in rows:
+        author = row.get("author") if isinstance(row, dict) else None
+        # A repost carries its original author, so this also drops everything the account merely shared.
+        if (
+            not isinstance(author, dict)
+            or str(author.get("screen_name") or "").lower() != handle.lower()
+            or row.get("reposted_by")
+            or not str(row.get("id") or "").isdigit()
+        ):
+            continue
+        own[str(row["id"])] = row
+
+    def thread_root(row: dict) -> dict | None:
+        """The first post when this one continues the account's own thread, else None for a reply to others."""
+        for _step in range(20):
+            parent = row.get("replying_to")
+            if not parent:
+                return row
+            row = own.get(str(parent.get("status") or "")) if isinstance(parent, dict) else None
+            if row is None:
+                return None
+        return None
+
+    threads: dict[str, list[dict]] = {}
+    for post_id in sorted(own, key=int):
+        root = thread_root(own[post_id])
+        if root is not None:
+            threads.setdefault(str(root["id"]), []).append(own[post_id])
+
+    items = []
+    for post_id, posts in threads.items():
+        root = posts[0]
+        stamp = _x_post_time(post_id)
+        if stamp is None or not oldest <= stamp <= now + timedelta(minutes=5):
+            continue
+        likes = root.get("likes")
+        likes = likes if isinstance(likes, int) and not isinstance(likes, bool) else 0
+        lead = _x_text(root.get("text"))
+        if likes < min_likes or len(lead) < 30:
+            continue
+        parts = [lead, *(_x_text(post.get("text")) for post in posts[1:])]
+        quote = root.get("quote")
+        if isinstance(quote, dict) and isinstance(quote.get("author"), dict):
+            quoted = _x_text(quote.get("text"))
+            if quoted:
+                parts.insert(1, f"[quoting @{quote['author'].get('screen_name')}: {quoted[:400]}]")
+        note = root.get("community_note")
+        note = note.get("text") if isinstance(note, dict) else note
+        if isinstance(note, str) and note.strip():
+            parts.insert(1, f"[X community note disputes this: {_x_text(note)[:300]}]")
+        items.append(Candidate(
+            title=_x_post_title(lead), url=f"https://x.com/{root['author']['screen_name']}/status/{post_id}",
+            source=f"X @{handle}", kind="social", published_at=stamp,
+            summary=" ".join(part for part in parts if part)[:2000], entity=entity,
+            external_id=f"x:{post_id}", account=handle.lower(), verified=role in {"official", "staff"},
+            role=role, likes=likes,
+        ))
+    return items
+
+
+def _x_embed_payload(html: str) -> dict:
+    """X's embed page, reshaped to the rows ``_x_timeline_posts`` reads."""
+    match = _X_EMBED_DATA_RE.search(html or "")
+    if match is None:
+        raise ValueError("X embed page carried no timeline")
+    try:
+        entries = json.loads(match.group(1))["props"]["pageProps"]["timeline"]["entries"]
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("X embed timeline had an unexpected shape") from None
+
+    def text_of(tweet: dict) -> str:
+        return unescape(str(tweet.get("full_text") or tweet.get("text") or ""))
+
+    rows = []
+    for entry in entries if isinstance(entries, list) else []:
+        content = entry.get("content") if isinstance(entry, dict) else None
+        tweet = content.get("tweet") if isinstance(content, dict) else None
+        if not isinstance(tweet, dict) or not isinstance(tweet.get("user"), dict):
+            continue
+        row = {
+            "id": str(tweet.get("id_str") or ""),
+            "text": text_of(tweet),
+            "author": {"screen_name": str(tweet["user"].get("screen_name") or "")},
+            "likes": tweet.get("favorite_count"),
+            "reposted_by": tweet.get("retweeted_status"),
+        }
+        if tweet.get("in_reply_to_status_id_str") or tweet.get("in_reply_to_screen_name"):
+            row["replying_to"] = {"status": str(tweet.get("in_reply_to_status_id_str") or "")}
+        quoted = tweet.get("quoted_status")
+        if isinstance(quoted, dict) and isinstance(quoted.get("user"), dict):
+            row["quote"] = {
+                "text": text_of(quoted), "author": {"screen_name": quoted["user"].get("screen_name")},
+            }
+        rows.append(row)
+    return {"results": rows}
+
+
+def fetch_x_timelines(
+    now: datetime, *, accounts: tuple[str, ...], timeout: float, window_hours: float = 14.0,
+) -> list[Candidate]:
+    """Recent original posts from followed X accounts, with no key.
+
+    FxTwitter's public API is read first. It drops out for minutes to hours at a time, so accounts it
+    could not serve fall back to X's own embed service, most important first, until that says stop.
+    """
+    deadline = time.monotonic() + X_TIMELINE_BUDGET_SECONDS
+    timeout = min(timeout, 12)
+    pending = sorted(accounts, key=lambda handle: _X_ROLE_ORDER.get(X_TIMELINES[handle][1], 9))
+    items: list[Candidate] = []
+    served: set[str] = set()
+    failures_in_a_row = 0
+    lock = threading.Lock()
+
+    def read_api(handle: str) -> list[Candidate] | None:
+        nonlocal failures_in_a_row
+        with lock:
+            if failures_in_a_row >= X_TIMELINE_GIVE_UP_AFTER or time.monotonic() > deadline:
+                return None
+        try:
+            payload = _get(X_TIMELINE_URL.format(account=handle), timeout).json()
+            posts = _x_timeline_posts(payload, handle, now, window_hours)
+            if not payload["results"]:
+                raise ValueError("X timeline was empty")
+        except (requests.RequestException, ValueError):
+            with lock:
+                failures_in_a_row += 1
+            return None
+        with lock:
+            failures_in_a_row = 0
+        return posts
+
+    with ThreadPoolExecutor(max_workers=X_TIMELINE_WORKERS) as pool:
+        for handle, posts in zip(pending, pool.map(read_api, pending)):
+            if posts is not None:
+                served.add(handle)
+                items.extend(posts)
+    by_api = len(served)
+    last_error: Exception | None = None
+    for handle in [name for name in pending if name not in served][:X_EMBED_MAX_READS]:
+        if time.monotonic() > deadline:
+            break
+        try:
+            page = _get(X_EMBED_URL.format(account=handle), timeout).text
+            items.extend(_x_timeline_posts(_x_embed_payload(page), handle, now, window_hours))
+            served.add(handle)
+        except requests.HTTPError as error:
+            last_error = error
+            if getattr(error.response, "status_code", None) == 429:
+                break  # the window is used up; the next poll looks back far enough to catch up
+        except (requests.RequestException, ValueError) as error:
+            last_error = error
+    LOG.info(
+        "X timelines: read %d/%d accounts (%d by API, %d by embed), %d posts.",
+        len(served), len(pending), by_api, len(served) - by_api, len(items),
+    )
+    if not served:
+        raise last_error or ValueError("No X timeline could be read")
+    return items
+
+
 def fetch_rss_bridge(now: datetime, *, platform: str, account: str, url: str,
                      timeout: float, http_cache: object | None = None) -> list[Candidate]:
     if platform not in {"x", "truth"} or account not in SOCIAL_ACCOUNTS:
@@ -3488,6 +3703,17 @@ def get_sources(settings: Settings, *, http_cache: object | None = None, record_
         for name, url, account in USAGE_ANNOUNCEMENT_FEEDS
         if SOCIAL_ACCOUNTS[account] in enabled
     )
+    # An entity the reader switched off stays off; accounts without a watchlist entity follow the feed as a whole.
+    handles = tuple(
+        handle for handle, (entity, _role, _likes) in X_TIMELINES.items()
+        if entity in enabled or entity not in DEFAULT_ENABLED_ENTITIES
+    )
+    if enabled and handles:
+        sources.append(("X timelines", partial(fetch_x_timelines, accounts=handles, timeout=timeout)))
+        sources.extend(
+            (name, partial(fetch_official_rss, name=publisher, url=url, entity="", timeout=timeout, verified=False, http_cache=http_cache))
+            for name, url, publisher in CURATED_FEEDS
+        )
     if enabled:
         sources.append((
             "Hacker News",

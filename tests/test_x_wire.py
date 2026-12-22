@@ -1,0 +1,272 @@
+"""The X timeline reader, and regressions taken from alerts that really went out on 21-22 December 2026."""
+
+import json
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import requests
+
+import editor
+import sources
+from config import DEFAULT_ENABLED_ENTITIES, X_TIMELINES, Settings
+from editor import EditorConfig, NewsMemory
+from models import Candidate
+
+NOW = datetime(2026, 12, 22, 14, 0, tzinfo=timezone.utc)
+
+
+def snowflake(when, extra=0):
+    return str((int(when.timestamp() * 1000) - 1288834974657 << 22) + extra)
+
+
+def row(handle, text, *, hours_ago=1.0, likes=5000, extra=0, **more):
+    post_id = snowflake(NOW - timedelta(hours=hours_ago), extra)
+    return {"id": post_id, "text": text, "likes": likes, "author": {"screen_name": handle}, **more}
+
+
+def post(handle, title, *, role="official", likes=5000, summary="", entity="", hours_ago=1.0):
+    return Candidate(
+        title=title, url=f"https://x.com/{handle}/status/{snowflake(NOW - timedelta(hours=hours_ago), len(title))}",
+        source=f"X @{handle}", kind="social", published_at=NOW - timedelta(hours=hours_ago), summary=summary or title,
+        entity=entity, account=handle.lower(), verified=role in {"official", "staff"}, role=role, likes=likes,
+    )
+
+
+def news(title, *, source="Reuters", summary="", hours_ago=1.0):
+    return Candidate(
+        title=title, url=f"https://example.com/{abs(hash(title))}", source=source, kind="news",
+        published_at=NOW - timedelta(hours=hours_ago), summary=summary,
+    )
+
+
+def http_error(status):
+    return requests.HTTPError(response=Mock(status_code=status))
+
+
+class TimelineTests(unittest.TestCase):
+    def read(self, rows, handle="OpenAI"):
+        return sources._x_timeline_posts({"results": rows}, handle, NOW, 14)
+
+    def test_keeps_original_posts_and_drops_reposts_replies_small_talk_and_old_posts(self):
+        rows = [
+            row("OpenAI", "Introducing GPT-6.2 Cyber, our best model for finding exploits. https://openai.com/x", extra=1),
+            row("someone", "A repost of somebody else's long enough post", extra=2),
+            row("OpenAI", "A long enough reply to another person here", extra=3, replying_to={"status": "123"}),
+            row("OpenAI", "ok", extra=4),
+            row("OpenAI", "A long enough post that almost nobody has liked yet", likes=3, extra=5),
+            row("OpenAI", "A long enough post from more than a day ago", hours_ago=30, extra=6),
+        ]
+        items = self.read(rows)
+        self.assertEqual([i.title for i in items], ["Introducing GPT-6.2 Cyber, our best model for finding exploits."])
+        self.assertEqual((items[0].role, items[0].likes, items[0].verified, items[0].entity),
+                         ("official", 5000, True, "OpenAI"))
+        self.assertNotIn("http", items[0].summary)
+
+    def test_joins_a_thread_and_shows_the_quoted_post_and_community_note(self):
+        root = row("OpenAI", "Meet our new model family, rolling out today to everyone.",
+                   quote={"text": "Quoted words", "author": {"screen_name": "sama"}}, community_note={"text": "Not everyone."})
+        second = row("OpenAI", "It costs $0.30 per million input tokens.", extra=9, replying_to={"status": root["id"]})
+        items = self.read([second, root])
+        self.assertEqual(len(items), 1)
+        for part in ("quoting @sama: Quoted words", "$0.30", "community note disputes this: Not everyone."):
+            self.assertIn(part, items[0].summary)
+
+    def test_a_reply_loop_does_not_hang(self):
+        first = row("OpenAI", "A long enough post in a broken thread loop", extra=1)
+        first["replying_to"] = {"status": first["id"]}
+        self.assertEqual(self.read([first]), [])
+
+    def test_tracker_posts_are_not_verified(self):
+        items = self.read([row("testingcatalog", "claude-opus-5-6 was added to Claude Code 2.1.354")], "testingcatalog")
+        self.assertEqual((items[0].role, items[0].verified), ("tracker", False))
+
+    def embed_page(self, handle, text):
+        tweet = {
+            "id_str": snowflake(NOW - timedelta(hours=1)), "full_text": text, "favorite_count": 9000,
+            "user": {"screen_name": handle},
+        }
+        data = {"props": {"pageProps": {"timeline": {"entries": [{"content": {"tweet": tweet}}]}}}}
+        return Mock(text=f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(data)}</script>')
+
+    def test_api_outage_falls_back_to_the_embed_feed(self):
+        def get(url, _timeout):
+            if "fxtwitter" in url:
+                raise http_error(500)
+            return self.embed_page(url.rsplit("/", 1)[1], "Introducing a new model &amp; a new plan for everyone")
+        with patch.object(sources, "_get", side_effect=get):
+            items = sources.fetch_x_timelines(NOW, accounts=("OpenAI", "sama"), timeout=5)
+        self.assertEqual({i.account for i in items}, {"openai", "sama"})
+        self.assertIn("model & a new plan", items[0].title)
+
+    def test_embed_feed_stops_at_the_first_refusal_and_reads_labs_first(self):
+        calls = []
+
+        def get(url, _timeout):
+            if "fxtwitter" in url:
+                raise http_error(500)
+            calls.append(url.rsplit("/", 1)[1])
+            if len(calls) == 2:
+                raise http_error(429)
+            return self.embed_page(calls[-1], "Introducing a new model and a new plan for everyone")
+        with patch.object(sources, "_get", side_effect=get):
+            items = sources.fetch_x_timelines(NOW, accounts=("karpathy", "sama", "OpenAI"), timeout=5)
+        self.assertEqual(calls, ["OpenAI", "sama"])
+        self.assertEqual(len(items), 1)
+
+    def test_a_dead_api_is_not_asked_for_every_account(self):
+        with patch.object(sources, "_get", side_effect=http_error(500)) as get, \
+                self.assertRaises(requests.HTTPError):
+            sources.fetch_x_timelines(NOW, accounts=tuple(X_TIMELINES), timeout=5)
+        api_calls = sum("fxtwitter" in call.args[0] for call in get.call_args_list)
+        self.assertLessEqual(api_calls, sources.X_TIMELINE_GIVE_UP_AFTER + sources.X_TIMELINE_WORKERS)
+
+    def test_source_is_wired_in_and_respects_a_narrowed_watchlist(self):
+        self.assertIn("X timelines", dict(sources.get_sources(Settings())))
+        feed = dict(sources.get_sources(Settings(enabled_entities=("Nvidia",))))["X timelines"]
+        self.assertIn("nvidia", feed.keywords["accounts"])
+        self.assertNotIn("OpenAI", feed.keywords["accounts"])
+        for entity, role, likes in X_TIMELINES.values():
+            self.assertIn(role, sources._X_ROLE_ORDER)
+            self.assertGreater(likes, 0)
+            self.assertTrue(not entity or entity in DEFAULT_ENABLED_ENTITIES or entity in {"xAI", "Mistral AI"})
+
+
+class WireTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.memory = NewsMemory(Path(folder.name) / "state.sqlite3")
+        self.addCleanup(self.memory.db.close)
+        self.config = EditorConfig(token="t")
+
+    def review(self, items, picks=(), model="gemini-3.8-flash"):
+        with patch.object(editor, "ask_model", return_value=(model, {"picks": list(picks)})) as ask:
+            result, shown = editor.review(items, self.memory, self.config, NOW)
+        return result, shown, ask
+
+    def test_posts_keep_their_seats_when_news_fills_the_slate(self):
+        crowd = [news(f"Company{n} reports ${n + 1}.5 billion revenue in region{n} quarter{n}") for n in range(130)]
+        item = post("MistralAI", "Introducing Voxtral 3.1, multilingual transcription and speech models")
+        _result, shown, ask = self.review([*crowd, item])
+        self.assertIn(item, shown)
+        self.assertIn("[X @MistralAI, official, 5000 likes]", ask.call_args.args[2])
+
+    def test_one_account_cannot_fill_the_post_seats(self):
+        words = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima".split()
+        items = [post("kimmonismus", f"{w}{w} {w}one {w}two {w}three {w}four", role="tracker") for w in words]
+        self.assertEqual(len(editor._x_slate(items)), editor.X_PROMPT_PER_ACCOUNT)
+
+    def test_an_official_post_beats_a_low_tier_rewrite(self):
+        text = "Introducing Claude Opus 5.6 and Claude Sonnet 5.6, two much more intelligent models"
+        official = post("claudeai", text, entity="Anthropic")
+        rewrite = news(text, source="Benzinga")
+        _result, shown, _ask = self.review([rewrite, official])
+        self.assertEqual(shown, [official])
+
+    def test_leaks_are_always_labelled(self):
+        item = post("synthwavedd", "claude-opus-5-6 has been added to Claude Code 2.1.354", role="tracker")
+        result, _shown, _ask = self.review([item], [{
+            "id": "N1", "score": 8, "entity": "Anthropic", "category": "Leak",
+            "headline": "Claude Opus 5.6 model ID appears in Claude Code 2.1.354", "why": ""}])
+        self.assertTrue(result.picks[0].headline.startswith("Leak: "))
+
+    def test_two_different_stories_about_a_lab_can_run_a_few_hours_apart(self):
+        old = post("claudeai", "Introducing Claude Opus 5.6 and Claude Sonnet 5.6", entity="Anthropic", hours_ago=4)
+        row_id = self.memory.begin_send(old.title, old, "Anthropic", old.url, NOW - timedelta(hours=4))
+        self.memory.finish_send(row_id, "sent")
+        item = post("ClaudeDevs", "You get up to 2x usage until Jan 3 on eligible plans", entity="Anthropic")
+        reply = [{"id": "N1", "score": 8, "entity": "Anthropic", "category": "Limits",
+                  "headline": "Claude usage doubled until Jan 3 on paid plans", "why": ""}]
+        result, _shown, _ask = self.review([item], reply)
+        self.assertEqual(len(result.picks), 1)
+
+    def test_a_lab_launch_post_still_goes_out_when_every_model_is_down(self):
+        items = [
+            post("claudeai", "Introducing Claude Opus 5.6 and Claude Sonnet 5.6, two models", entity="Anthropic", likes=90000),
+            post("kimmonismus", "Opus 5.6 is the best model ever released, holy cow", role="tracker", likes=90000),
+        ]
+        with patch.object(editor, "ask_model", side_effect=editor.ModelUnavailable("HTTP 503")):
+            result, _shown = editor.review(items, self.memory, self.config, NOW)
+        self.assertEqual([p.candidate for p in result.picks], items[:1])
+
+    def test_the_filler_never_sends_the_junk_it_sent_before(self):
+        junk = [
+            news("HMRC reprimanded for data breach affecting 8.5mn people", source="Financial Times"),
+            news("Capital One to buy Cars.com for about $993 million", source="CNBC"),
+            news("SEC Charges Broad Street Capital Markets, Its CEO, and Head Trader in $68 Million Fraud Scheme",
+                 source="SEC Press Releases"),
+            news("Anthropic and Opus 5.6 safeguards block researching your own family tree", source="Hacker News"),
+            news("Renegade modder unlocks an NVIDIA A30X to double the GPU core count using a $5 Raspberry Pi",
+                 source="Tom's Hardware"),
+            news("Wall St closes higher for fourth straight day as Alphabet, Meta climb"),
+            news("BOJ to raise rates to 2.0% next year then pause, ex-central bank policymaker says"),
+            news("SpaceX Starts Trump Account Gift That May Top $20 Billion", source="Bloomberg"),
+            news("The U.S. Congress has approved stricter export controls on AI chips following the Nvidia scandal",
+                 source="oninvest"),
+        ]
+        for item in junk:
+            with self.subTest(item.title):
+                result, _shown, _ask = self.review([item])
+                self.assertEqual(result.picks, [])
+
+    def test_one_vote_filed_under_two_names_is_one_event(self):
+        left = editor.title_tokens("House Votes 331-0 to Restrict Chip Exports After Nvidia Scandal")
+        right = editor.title_tokens("The U.S. Congress has approved stricter export controls on AI chips following the Nvidia scandal")
+        self.assertTrue(editor.same_event(left, right, "US Senate", "Nvidia"))
+        other = editor.title_tokens("Nvidia raises its quarterly revenue forecast on strong AI chip demand")
+        self.assertFalse(editor.same_event(left, other, "US Senate", "Nvidia"))
+
+    def test_a_long_brief_ends_on_a_finished_sentence(self):
+        first = "Major Chinese tech giants have pledged massive purchase commitments for Intel's AI processors, seizing an opening left by Nvidia."
+        long = f"{first} " + "For global semiconductor markets, the deal shifts supply dynamics in " + "a very long way " * 20
+        self.assertEqual(editor._whole_sentences(long, 320), first)
+        self.assertEqual(editor._whole_sentences("A short finished brief.", 320), "A short finished brief.")
+        cut = "OpenAI is letting select groups use its unreleased models as quickly as possible.With Voyager, OpenAI will…"
+        self.assertEqual(editor._whole_sentences(cut, 320),
+                         "OpenAI is letting select groups use its unreleased models as quickly as possible.")
+        us = "The bill bars exports from the U.S. and its allies " + "without any further delay at all " * 12
+        self.assertNotRegex(editor._whole_sentences(us, 320), r"U\.S\.$")
+
+    def test_an_author_bio_is_never_the_brief(self):
+        bio = ("Zak Killian is a freelance contributor to Tom's Hardware who has also written for HotHardware and Tech Report. "
+               "Ever since typing in games from magazines on his family's Atari, Zak has been fascinated with computers.")
+        self.assertEqual(editor._fallback_why("Modder unlocks an NVIDIA A30X", bio), "")
+        self.assertEqual(editor._clean_why("Modder unlocks an NVIDIA A30X", bio), "")
+
+    def test_a_small_model_is_asked_last_and_keeps_its_turn(self):
+        config = EditorConfig(token="k", models=("gemini-flash-lite-latest", "gemini-a", "gemini-b", "gemini-c", "gemini-d"),
+                              auto_models=False)
+        clock = [0.0]
+        asked = []
+
+        def slow(url, **kwargs):
+            model = url.rsplit("/", 1)[1].split(":")[0]
+            asked.append(model)
+            if "lite" in model:
+                good = Mock(status_code=200)
+                good.json.return_value = {"candidates": [{"content": {"parts": [{"text": '{"picks": []}'}]}}]}
+                return good
+            clock[0] += kwargs["timeout"]
+            raise requests.ReadTimeout()
+        with patch.object(editor.time, "monotonic", side_effect=lambda: clock[0]), patch.object(editor.time, "sleep"), \
+                patch.object(editor.requests, "post", side_effect=slow):
+            model, _reply = editor.ask_model(config, "s", "u")
+        self.assertEqual(model, "gemini-flash-lite-latest")
+        self.assertGreaterEqual(len(asked), 4)
+        self.assertLess(clock[0], editor.MODEL_TIME_BUDGET)
+
+    def test_a_spent_gemini_quota_moves_on_without_waiting(self):
+        config = EditorConfig(token="k", models=("gemini-a", "gemini-b"), auto_models=False)
+        good = Mock(status_code=200)
+        good.json.return_value = {"candidates": [{"content": {"parts": [{"text": '{"picks": []}'}]}}]}
+        with patch.object(editor.time, "sleep") as sleep, \
+                patch.object(editor.requests, "post", side_effect=[Mock(status_code=429), good]):
+            self.assertEqual(editor.ask_model(config, "s", "u")[0], "gemini-b")
+        sleep.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

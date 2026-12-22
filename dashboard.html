@@ -1089,7 +1089,8 @@
       function categoryTone(category, isCritical) {
         if (isCritical) return "critical";
         const c = (category || "").toUpperCase();
-        if (c.includes("AI") || c.includes("RESEARCH") || c.includes("MODEL")) return "ai";
+        if (c === "LIMITS" || c === "LEAK") return "deal";
+        if (c.includes("AI") || c.includes("RESEARCH") || c.includes("MODEL") || c.includes("BENCHMARK")) return "ai";
         if (c.includes("CHIP") || c.includes("MEMORY") || c.includes("SUPPLY") || c.includes("HARDWARE")) return "chips";
         if (c.includes("DEAL") || c.includes("FUNDING") || c.includes("EARNING") || c.includes("M&A")) return "deal";
         if (c.includes("MACRO") || c.includes("MARKET") || c.includes("FED") || c.includes("INFLATION")) return "macro";
