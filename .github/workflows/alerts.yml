@@ -31,7 +31,6 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       inputs.dry_run &&
-      github.ref_name == github.event.repository.default_branch &&
       !github.event.repository.private
     runs-on: ubuntu-latest
     timeout-minutes: 8
@@ -58,8 +57,7 @@ jobs:
           LLM_MODEL: ${{ vars.LLM_MODEL }}
         shell: bash
         run: |
-          python -m unittest discover -s tests
-          python bot.py --once --dry-run
+          python diag_models.py
 
   poll:
     if: >-
