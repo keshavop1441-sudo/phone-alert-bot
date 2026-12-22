@@ -2966,11 +2966,12 @@ def fetch_usage_announcements(
 
 
 X_TIMELINE_URL = "https://api.fxtwitter.com/2/profile/{account}/statuses"
-X_TIMELINE_WORKERS = 4
+X_TIMELINE_WORKERS = 6
 X_EMBED_URL = "https://syndication.twitter.com/srv/timeline-profile/screen-name/{account}"
 # X's own embed service allows about 30 reads a window from one address, so it backs up the accounts that matter most.
 X_EMBED_MAX_READS = 24
-X_TIMELINE_GIVE_UP_AFTER = 6
+X_TIMELINE_ROUNDS = 5
+X_TIMELINE_ROUND_PAUSE = 7.0
 X_TIMELINE_BUDGET_SECONDS = 60.0
 _X_ROLE_ORDER = {"official": 0, "tracker": 1, "bench": 2, "staff": 3, "analyst": 4}
 _X_EMBED_DATA_RE = re.compile(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.S)
@@ -3104,40 +3105,40 @@ def fetch_x_timelines(
 ) -> list[Candidate]:
     """Recent original posts from followed X accounts, with no key.
 
-    FxTwitter's public API is read first. It drops out for minutes to hours at a time, so accounts it
-    could not serve fall back to X's own embed service, most important first, until that says stop.
+    FxTwitter's public API is read first. Since December 2026 any one read may fail (FxEmbed issue 2850), so
+    accounts are retried in rounds; whatever is still missing falls back to X's own embed service, most
+    important first, until that says stop. A poll that misses an account is made good by a later one.
     """
     deadline = time.monotonic() + X_TIMELINE_BUDGET_SECONDS
-    timeout = min(timeout, 12)
+    timeout = min(timeout, 10)
     pending = sorted(accounts, key=lambda handle: _X_ROLE_ORDER.get(X_TIMELINES[handle][1], 9))
     items: list[Candidate] = []
     served: set[str] = set()
-    failures_in_a_row = 0
-    lock = threading.Lock()
 
-    def read_api(handle: str) -> list[Candidate] | None:
-        nonlocal failures_in_a_row
-        with lock:
-            if failures_in_a_row >= X_TIMELINE_GIVE_UP_AFTER or time.monotonic() > deadline:
-                return None
-        try:
-            payload = _get(X_TIMELINE_URL.format(account=handle), timeout).json()
-            posts = _x_timeline_posts(payload, handle, now, window_hours)
-            if not payload["results"]:
-                raise ValueError("X timeline was empty")
-        except (requests.RequestException, ValueError):
-            with lock:
-                failures_in_a_row += 1
+    def read_api(handle: str, with_replies: bool) -> list[Candidate] | None:
+        if time.monotonic() > deadline:
             return None
-        with lock:
-            failures_in_a_row = 0
-        return posts
+        url = X_TIMELINE_URL.format(account=handle) + ("?with_replies=1" if with_replies else "")
+        try:
+            payload = _get(url, timeout).json()
+            posts = _x_timeline_posts(payload, handle, now, window_hours)
+            return posts if payload["results"] else None
+        except (requests.RequestException, ValueError):
+            return None
 
     with ThreadPoolExecutor(max_workers=X_TIMELINE_WORKERS) as pool:
-        for handle, posts in zip(pending, pool.map(read_api, pending)):
-            if posts is not None:
-                served.add(handle)
-                items.extend(posts)
+        for round_number in range(X_TIMELINE_ROUNDS):
+            missing = [handle for handle in pending if handle not in served]
+            # The variant with replies fails less often; the plain one is tried in between.
+            results = pool.map(partial(read_api, with_replies=round_number % 2 == 0), missing)
+            for handle, posts in zip(missing, results):
+                if posts is not None:
+                    served.add(handle)
+                    items.extend(posts)
+            if len(served) == len(pending) or (round_number and not served):
+                break  # everything is read, or two spaced rounds got nothing at all
+            if round_number + 1 < X_TIMELINE_ROUNDS and time.monotonic() + X_TIMELINE_ROUND_PAUSE < deadline:
+                time.sleep(X_TIMELINE_ROUND_PAUSE)  # its failures come in waves, so a spaced retry often lands
     by_api = len(served)
     last_error: Exception | None = None
     for handle in [name for name in pending if name not in served][:X_EMBED_MAX_READS]:

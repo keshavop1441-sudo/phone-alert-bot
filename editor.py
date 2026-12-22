@@ -62,7 +62,7 @@ QUIET_ROOM_FLOOR = 23
 MAX_PROMPT_SENT = 64
 # Total seconds the model calls may take in one run (retries and fallback models included): external-timer
 # polls time out at 5 minutes, and fetching sources and delivering alerts need the rest.
-MODEL_TIME_BUDGET = 170.0
+MODEL_TIME_BUDGET = 150.0
 # Free-tier quota is counted per model, so an older full Flash still answers when the newest is full.
 MODEL_LIST_LIMIT = 6
 # One slow model must leave time for the others, and the small last-resort model always gets its turn.

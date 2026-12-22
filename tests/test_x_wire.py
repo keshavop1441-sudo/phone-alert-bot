@@ -47,6 +47,11 @@ def http_error(status):
 
 
 class TimelineTests(unittest.TestCase):
+    def setUp(self):
+        pause = patch.object(sources.time, "sleep")
+        pause.start()
+        self.addCleanup(pause.stop)
+
     def read(self, rows, handle="OpenAI"):
         return sources._x_timeline_posts({"results": rows}, handle, NOW, 14)
 
@@ -121,7 +126,23 @@ class TimelineTests(unittest.TestCase):
                 self.assertRaises(requests.HTTPError):
             sources.fetch_x_timelines(NOW, accounts=tuple(X_TIMELINES), timeout=5)
         api_calls = sum("fxtwitter" in call.args[0] for call in get.call_args_list)
-        self.assertLessEqual(api_calls, sources.X_TIMELINE_GIVE_UP_AFTER + sources.X_TIMELINE_WORKERS)
+        self.assertEqual(api_calls, 2 * len(X_TIMELINES))  # two rounds, then the embed feed
+
+    def test_a_flaky_api_is_retried_until_the_account_answers(self):
+        tries = {}
+
+        def get(url, _timeout):
+            handle = url.split("/profile/")[1].split("/")[0]
+            tries[handle] = tries.get(handle, 0) + 1
+            if handle == "sama" and tries[handle] < 3:
+                raise http_error(404)
+            good = Mock()
+            good.json.return_value = {"results": [row(handle, "A new model is rolling out to everyone today")]}
+            return good
+        with patch.object(sources, "_get", side_effect=get):
+            items = sources.fetch_x_timelines(NOW, accounts=("OpenAI", "claudeai", "sama"), timeout=5)
+        self.assertEqual(len(items), 3)
+        self.assertEqual(tries["OpenAI"], 1)
 
     def test_source_is_wired_in_and_respects_a_narrowed_watchlist(self):
         self.assertIn("X timelines", dict(sources.get_sources(Settings())))
