@@ -506,5 +506,46 @@ class FeedReachTests(unittest.TestCase):
         self.assertTrue(editor._hourly_fill_ok(story("Micron raises revenue guidance to $18.7 billion"), [], None))
 
 
+class FreeModelTests(unittest.TestCase):
+    LISTED = (
+        "gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash", "gemini-3-flash-preview", "gemini-3.1-flash-lite",
+        "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash",
+        "gemini-3.1-flash-image", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-helium", "gemma-4-31b-it",
+    )
+
+    def ask(self, answer):
+        listing = Mock(status_code=200)
+        listing.json.return_value = {"models": [{"name": f"models/{name}"} for name in self.LISTED]}
+        asked = []
+
+        def post(url, **_kwargs):
+            asked.append(url.rsplit("/", 1)[1].split(":")[0])
+            return answer(asked[-1])
+
+        with patch.object(editor.requests, "get", return_value=listing), patch.object(editor.requests, "post", side_effect=post), \
+                patch.object(editor.time, "sleep") as sleep:
+            model, _reply = editor.ask_model(EditorConfig(token="t"), "s", "u")
+        return model, asked, sleep.call_count
+
+    @staticmethod
+    def good():
+        reply = Mock(status_code=200)
+        reply.json.return_value = {"candidates": [{"content": {"parts": [{"text": '{"picks": []}'}]}}]}
+        return reply
+
+    def test_gemini_4_models_are_asked_before_older_ones_and_the_small_ones_last(self):
+        spent = Mock(status_code=429)
+        spent.json.return_value = {}
+        model, asked, _ = self.ask(lambda name: self.good() if "lite" in name else spent)
+        self.assertEqual(asked[:3], ["gemini-4-hydrogen", "gemini-4-helium", "gemini-3.8-flash"])
+        self.assertEqual(model, "gemini-3.5-flash-lite")
+        for name in asked:
+            self.assertFalse(name.endswith("-latest") or "2.5" in name or "carbon" in name or "image" in name, name)
+
+    def test_an_overloaded_model_hands_over_at_once(self):
+        model, asked, sleeps = self.ask(lambda name: Mock(status_code=503) if name == "gemini-4-hydrogen" else self.good())
+        self.assertEqual((model, asked, sleeps), ("gemini-4-helium", ["gemini-4-hydrogen", "gemini-4-helium"], 0))
+
+
 if __name__ == "__main__":
     unittest.main()

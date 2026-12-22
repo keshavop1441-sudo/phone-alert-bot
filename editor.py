@@ -18,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header, make_header
+from functools import lru_cache
 from hashlib import sha256
 import json
 import logging
@@ -64,9 +65,9 @@ MAX_PROMPT_SENT = 64
 # polls time out at 5 minutes, and fetching sources and delivering alerts need the rest.
 MODEL_TIME_BUDGET = 150.0
 # Free-tier quota is counted per model, so an older full Flash still answers when the newest is full.
-MODEL_LIST_LIMIT = 6
+MODEL_LIST_LIMIT = 7
 # One slow model must leave time for the others, and the small last-resort model always gets its turn.
-MODEL_CALL_TIMEOUT = 45.0
+MODEL_CALL_TIMEOUT = 35.0
 MODEL_LAST_RESORT_SECONDS = 40.0
 X_PROMPT_SLOTS = 45
 X_PROMPT_PER_ACCOUNT = 5
@@ -252,6 +253,13 @@ def _loose_tokens(tokens: frozenset[str]) -> frozenset[str]:
     return frozenset(filter(None, (_LOOSE_FORMS.get(token, token) for token in tokens)))
 
 
+@lru_cache(maxsize=4096)
+def _followed_name(entity: str) -> str:
+    """The RULE_ENTITIES key for this company, or ''."""
+    wanted = _canonical_entity(entity)
+    return next((name for name in RULE_ENTITIES if _canonical_entity(name) == wanted), "") if wanted else ""
+
+
 def _different_actors(
     left: frozenset[str], right: frozenset[str], left_entity: str, right_entity: str,
 ) -> bool:
@@ -259,8 +267,7 @@ def _different_actors(
 
     "OpenAI resets weekly limits" and "Anthropic resets weekly limits" share nearly every word but are two stories.
     """
-    names = {_canonical_entity(name): name for name in RULE_ENTITIES}
-    l_name, r_name = names.get(_canonical_entity(left_entity)), names.get(_canonical_entity(right_entity))
+    l_name, r_name = _followed_name(left_entity), _followed_name(right_entity)
     if not l_name or not r_name or l_name == r_name:
         return False
     l_text, r_text = " ".join(left), " ".join(right)
@@ -278,8 +285,13 @@ def same_event(
     right_entity: str = "",
 ) -> bool:
     """True when two headlines describe the same underlying event, even with reworded verbs/phrasing."""
-    if _different_actors(left, right, left_entity, right_entity):
-        return False
+    # The wording is compared first: it settles nearly every pair and costs far less than the company check.
+    return _reads_alike(left, right, left_entity, right_entity) and not _different_actors(
+        left, right, left_entity, right_entity,
+    )
+
+
+def _reads_alike(left: frozenset[str], right: frozenset[str], left_entity: str, right_entity: str) -> bool:
     if similar(left, right):
         return True
     if not (left and right and left_entity and right_entity):
@@ -984,6 +996,10 @@ def _is_gemini(config: EditorConfig) -> bool:
     return "generativelanguage.googleapis.com" in config.api_url
 
 
+# Gemini 4 dropped the Flash name: Hydrogen and Helium are the ones with a free allowance (Carbon and Neon have none).
+_FREE_GEMINI = re.compile(r"gemini-(\d+(?:\.\d+)?)-(?:flash|hydrogen|helium)(-lite)?(?:-preview)?")
+
+
 def _listed_models(config: EditorConfig) -> list[str]:
     """Newest Flash-class text models the provider lists, best first (empty when unknown)."""
     try:
@@ -1003,14 +1019,15 @@ def _listed_models(config: EditorConfig) -> list[str]:
     ranked = []
     for model_id in ids:
         name = model_id.split("/", 1)[1] if model_id.startswith("models/") else model_id
-        match = re.fullmatch(r"gemini-(\d+(?:\.\d+)?)-flash(-lite)?", name)
+        match = _FREE_GEMINI.fullmatch(name)
         if match:
             version = tuple(int(part) for part in match.group(1).split("."))
-            ranked.append((match.group(2) is None, version, name))
+            if version >= (3,):  # 2.5 is still listed but answers 404
+                ranked.append((match.group(2) is None, version, name))
     ranked.sort(reverse=True)
     full = [name for is_full, _version, name in ranked if is_full]
     small = [name for is_full, _version, name in ranked if not is_full]
-    return full[:MODEL_LIST_LIMIT] + small[:1]
+    return full[:MODEL_LIST_LIMIT] + small[:2]
 
 
 def _quota_names(response: requests.Response) -> str:
@@ -1094,7 +1111,11 @@ def ask_model(
     deadline = time.monotonic() + MODEL_TIME_BUDGET
     models = list(config.models)
     if config.auto_models and deadline - time.monotonic() > 25:
-        models = list(dict.fromkeys(_listed_models(config) + models))
+        listed = _listed_models(config)
+        if listed:
+            # "-latest" names share a listed model's daily allowance, so asking them too only costs time.
+            models = [m for m in models if not (_is_gemini(config) and m.endswith("-latest"))]
+        models = list(dict.fromkeys(listed + models))
     if skip:
         # Try models that failed recently last, so one slow or overloaded model does not cost every run a minute.
         models = [m for m in models if m not in skip] + [m for m in models if m in skip]
@@ -1123,7 +1144,9 @@ def ask_model(
             status, content = call(bounded(), model, system, user)
             # A Gemini 429 is usually the day's quota for that model, so move on to the next one instead of waiting.
             retryable = status == 503 or (status == 429 and not _is_gemini(config))
-            if retryable and deadline - time.monotonic() > 20:
+            # Another full model is a better use of the time than asking an overloaded one twice in a row.
+            alternative = _is_gemini(config) and any(not _SMALL_MODEL.search(m) and m not in retried for m in queue)
+            if retryable and not alternative and deadline - time.monotonic() > 20:
                 time.sleep(5)  # Gemini is often briefly overloaded; one short retry usually succeeds
                 status, content = call(bounded(), model, system, user)
         except requests.RequestException as error:
