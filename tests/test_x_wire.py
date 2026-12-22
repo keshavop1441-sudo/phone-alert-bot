@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import requests
 
+import bot
 import editor
 import sources
 from config import DEFAULT_ENABLED_ENTITIES, X_TIMELINES, Settings
@@ -545,6 +546,38 @@ class FreeModelTests(unittest.TestCase):
     def test_an_overloaded_model_hands_over_at_once(self):
         model, asked, sleeps = self.ask(lambda name: Mock(status_code=503) if name == "gemini-4-hydrogen" else self.good())
         self.assertEqual((model, asked, sleeps), ("gemini-4-helium", ["gemini-4-hydrogen", "gemini-4-helium"], 0))
+
+
+class ArticleDetailTests(unittest.TestCase):
+    def pick(self, summary="", why=""):
+        story = Candidate(
+            title="Texas approves Amazon-Vistra nuclear deal", url="https://news.google.com/rss/articles/abc", source="Utility Dive",
+            kind="news", published_at=NOW, summary=summary, entity="Amazon",
+        )
+        return editor.Pick(story, 8, "Amazon", "Deal", "Texas approves Amazon-Vistra nuclear deal", why, False, "")
+
+    def test_a_bare_headline_gets_the_articles_opening(self):
+        lead = "Regulators cleared Vistra to supply a new Amazon data center directly from its Comanche Peak plant."
+        with patch.object(bot, "_editor_link", return_value="https://utility.example/story"), \
+                patch.object(sources, "fetch_article_context", return_value=lead):
+            pick = bot._with_article_detail(self.pick(), 1.0)
+        self.assertIn("Comanche Peak", editor.to_alert(pick, pick.candidate.url).title)
+
+    def test_nothing_is_fetched_when_there_is_a_brief_or_the_link_stays_closed(self):
+        with patch.object(bot, "_editor_link", side_effect=lambda url: url), \
+                patch.object(sources, "fetch_article_context") as fetch:
+            bare = self.pick()
+            self.assertIs(bot._with_article_detail(bare, 1.0), bare)
+            done = self.pick(why="It powers a new data center.")
+            self.assertIs(bot._with_article_detail(done, 1.0), done)
+        fetch.assert_not_called()
+
+    def test_stock_price_pages_are_not_news(self):
+        def reason(title):
+            return editor.editor_junk_reason(Candidate(title=title, url="https://a.example/1", source="Reuters", kind="news", published_at=NOW))
+        self.assertTrue(reason("DIREXION DAILY ANTHROPIC BEAR 2X ETF (ANTD.OQ) | Stock Price & Latest News"))
+        self.assertTrue(reason("SavvyLong 2X META ETF (METU.TO)"))
+        self.assertFalse(reason("Micron (MU.O) raises revenue guidance to $18.7 billion"))
 
 
 if __name__ == "__main__":

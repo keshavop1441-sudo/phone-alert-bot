@@ -1901,6 +1901,33 @@ def _editor_link(url: str) -> str:
     return url
 
 
+ARTICLE_LEADS_PER_RUN = 14
+# These publishers refuse automated readers, so a try would only take another story's place.
+ARTICLE_CLOSED_SOURCES = frozenset({"reuters", "the globe and mail", "bloomberg", "wsj", "wall street journal", "financial times", "barron's"})
+ARTICLE_LEAD_SECONDS = 14.0
+
+
+def _article_lead(url: str, timeout: float) -> str:
+    """The opening of the article behind a link, following a Google News wrapper to the publisher first."""
+    link = _editor_link(url)
+    if _is_google_news_article_url(link):
+        return ""  # the wrapper would not open
+    return _sources.fetch_article_context(link, timeout)
+
+
+def _with_article_detail(pick, timeout: float):
+    """A chosen story that is still a bare headline gets the article's own opening, so the alert says more."""
+    candidate = pick.candidate
+    if pick.why or candidate.kind != "news" or len((candidate.summary or "").strip()) >= 60:
+        return pick
+    try:
+        lead = _article_lead(candidate.url, timeout)
+    except Exception as error:
+        LOG.debug("Article detail failed (%s).", type(error).__name__)
+        return pick
+    return replace(pick, candidate=replace(candidate, summary=lead[:1200])) if lead else pick
+
+
 def _write_editor_summary(lines: list[str]) -> None:
     destination = os.environ.get("GITHUB_STEP_SUMMARY")
     if not destination:
@@ -1988,7 +2015,7 @@ def run_editor(
                 enriched_news.append(item)
             news = enriched_news
 
-        # Enrich up to 8 highest-signal thin-summary articles in parallel so the editor has
+        # Enrich the highest-signal thin-summary articles in parallel so the editor has
         # real lead context (how it happened, who is who, mechanism) instead of a bare RSS title.
         if config.token and hasattr(_sources, "fetch_article_context"):
             ctx_since = now - timedelta(hours=config.max_window_hours)
@@ -1999,7 +2026,8 @@ def run_editor(
                 if (
                     item.kind == "news"
                     and host
-                    and host not in skip_hosts
+                    and (item.source or "").strip().casefold() not in ARTICLE_CLOSED_SOURCES
+                    and (host not in skip_hosts or _is_google_news_article_url(item.url))
                     and not host.endswith((".localhost", ".local", ".internal", ".invalid", ".test"))
                     and item.published_at is not None
                     and item.published_at.utcoffset() is not None
@@ -2013,18 +2041,27 @@ def run_editor(
                         thin_indices.append((sig, idx))
             if thin_indices:
                 thin_indices.sort(key=lambda pair: (pair[0], news[pair[1]].published_at), reverse=True)
-                target_indices = [idx for _, idx in thin_indices[:8]]
+                target_indices: list[int] = []
+                chosen_tokens: list[frozenset[str]] = []
+                for _, idx in thin_indices:
+                    tokens = _editor.title_tokens(news[idx].title)
+                    if any(_editor.similar(tokens, seen) for seen in chosen_tokens):
+                        continue  # another outlet's version of a story already being read
+                    chosen_tokens.append(tokens)
+                    target_indices.append(idx)
+                    if len(target_indices) >= ARTICLE_LEADS_PER_RUN:
+                        break
                 raw_timeout = settings.http_timeout if isinstance(settings.http_timeout, (int, float)) else 4.0
                 ctx_timeout = min(float(raw_timeout), 4.0)
                 enriched_map: dict[int, str] = {}
-                pool = ThreadPoolExecutor(max_workers=min(4, len(target_indices)))
+                pool = ThreadPoolExecutor(max_workers=min(7, len(target_indices)))
                 try:
                     futures = {
-                        pool.submit(_sources.fetch_article_context, news[idx].url, ctx_timeout): idx
+                        pool.submit(_article_lead, news[idx].url, ctx_timeout): idx
                         for idx in target_indices
                     }
                     try:
-                        for future in as_completed(futures, timeout=8.0):
+                        for future in as_completed(futures, timeout=ARTICLE_LEAD_SECONDS):
                             idx = futures[future]
                             try:
                                 text = future.result()
@@ -2048,6 +2085,8 @@ def run_editor(
 
         result, items = _editor.review(news, memory, config, now, already_sent=old_bot_sent)
         picks = result.picks
+        if hasattr(_sources, "fetch_article_context"):
+            picks = [_with_article_detail(pick, 4.0) for pick in picks]
         if result.fallback:
             LOG.warning("News editor model unavailable (%s); using the strict built-in scorer.", result.note)
         alerts = []

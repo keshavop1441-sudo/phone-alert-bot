@@ -3859,6 +3859,8 @@ _EDITOR_JUNK_SUFFIX = re.compile(
     r"(?:[|–—]|\s-)\s*(?:opinion|analysis|commentary|column|editorial|podcast|video|sponsored)\s*$", re.I,
 )
 _EDITOR_JUNK_PATTERNS = (
+    # Quote pages reach news feeds as "Direxion Daily ... ETF (ANTD.OQ) | Stock Price & Latest News".
+    ("price page", re.compile(r"\bstock price & latest\b|\([A-Z0-9]{1,6}\.(?:OQ|N|O|K|TO|NS|BO|L|DE|PA|HK|T)\)\s*(?:$|\|)")),
     ("stock-picking", re.compile(
         r"\b(?:stocks?|shares|names|picks|plays|etfs?|coins?|tokens?|altcoins?|cryptos?|cryptocurrenc(?:y|ies))\s+"
         r"(?:(?!(?:set|poised|expected|likely|on)\b)\w+\s+){0,2}to\s+(?:buy|watch|own|sell|avoid|consider|hold|add)\b|"

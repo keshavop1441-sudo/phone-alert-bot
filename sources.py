@@ -3764,7 +3764,8 @@ def get_sources(settings: Settings, *, http_cache: object | None = None, record_
         if entity in enabled or entity not in DEFAULT_ENABLED_ENTITIES
     )
     if enabled and handles:
-        sources.append(("X timelines", partial(fetch_x_timelines, accounts=handles, timeout=timeout)))
+        # The slowest source by far (its retries are spaced out), so it starts first.
+        sources.insert(0, ("X timelines", partial(fetch_x_timelines, accounts=handles, timeout=timeout)))
         sources.extend(
             (name, partial(fetch_official_rss, name=publisher, url=url, entity="", timeout=timeout, verified=False, http_cache=http_cache))
             for name, url, publisher in CURATED_FEEDS
