@@ -15,7 +15,6 @@ from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from functools import partial
 from hashlib import sha256
-from email.utils import parsedate_to_datetime
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
@@ -2046,10 +2045,12 @@ _BOILERPLATE_PARA_RE = re.compile(
 )
 # "Zak Killian is a freelance contributor to ...", "Jane has written for ...": who wrote it, not what happened.
 AUTHOR_BIO_RE = re.compile(
-    r"\bis (?:a|an|the)\s+(?:[\w'’&-]+\s+){0,6}?(?:contributor|writer|reporter|journalist|correspondent|columnist|editor|author)\b"
+    r"\bis (?:a|an|the)\s+(?:[\w'’&-]+\s+){0,6}?(?:(?:contributor|writer|reporter|journalist|correspondent|columnist)|"
+    # A bare "editor" is usually software ("Cursor is an AI code editor for ..."), so it needs a newsroom rank.
+    r"(?:senior|managing|associate|deputy|contributing|assistant|executive|news|features|staff)\s+(?:[\w'’&-]+\s+){0,2}?editor)\b"
     r"(?=\s+(?:to|for|at|with|based|who|covering|and)\b|[.,])|"
-    r"\bhas (?:also )?(?:written|reported|worked as a (?:writer|reporter|journalist)) for\b|"
-    r"\b(?:he|she|they)(?:['’]s| is| are| has| have)? (?:also )?(?:covers?|covering|written about|been writing|been covering)\b|"
+    r"\bhas (?:also )?(?:written|reported|worked as a (?:writer|reporter|journalist)) for\b(?! the (?:court|first|record)\b)|"
+    r"\b(?:he|she)(?:['’]s| is| has)? (?:also )?(?:covers|covering|written about|been writing|been covering)\b|"
     r"\bfollow (?:him|her|them) on (?:x|twitter|linkedin|bluesky)\b",
     re.I,
 )
@@ -2973,6 +2974,8 @@ X_EMBED_MAX_READS = 24
 X_TIMELINE_ROUNDS = 5
 X_TIMELINE_ROUND_PAUSE = 7.0
 X_TIMELINE_BUDGET_SECONDS = 60.0
+# Kept back from the retry rounds, or a slow API would leave the embed fallback no time to run.
+X_EMBED_RESERVE_SECONDS = 20.0
 _X_ROLE_ORDER = {"official": 0, "tracker": 1, "bench": 2, "staff": 3, "analyst": 4}
 _X_EMBED_DATA_RE = re.compile(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.S)
 _X_LINK_RE = re.compile(r"https?://\S+|\bpic\.(?:x|twitter)\.com/\S+", re.I)
@@ -3110,13 +3113,14 @@ def fetch_x_timelines(
     important first, until that says stop. A poll that misses an account is made good by a later one.
     """
     deadline = time.monotonic() + X_TIMELINE_BUDGET_SECONDS
+    api_deadline = deadline - X_EMBED_RESERVE_SECONDS
     timeout = min(timeout, 10)
     pending = sorted(accounts, key=lambda handle: _X_ROLE_ORDER.get(X_TIMELINES[handle][1], 9))
     items: list[Candidate] = []
     served: set[str] = set()
 
     def read_api(handle: str, with_replies: bool) -> list[Candidate] | None:
-        if time.monotonic() > deadline:
+        if time.monotonic() > api_deadline:
             return None
         url = X_TIMELINE_URL.format(account=handle) + ("?with_replies=1" if with_replies else "")
         try:
@@ -3137,8 +3141,10 @@ def fetch_x_timelines(
                     items.extend(posts)
             if len(served) == len(pending) or (round_number and not served):
                 break  # everything is read, or two spaced rounds got nothing at all
-            if round_number + 1 < X_TIMELINE_ROUNDS and time.monotonic() + X_TIMELINE_ROUND_PAUSE < deadline:
+            if round_number + 1 < X_TIMELINE_ROUNDS and time.monotonic() + X_TIMELINE_ROUND_PAUSE < api_deadline:
                 time.sleep(X_TIMELINE_ROUND_PAUSE)  # its failures come in waves, so a spaced retry often lands
+            else:
+                break
     by_api = len(served)
     last_error: Exception | None = None
     for handle in [name for name in pending if name not in served][:X_EMBED_MAX_READS]:
@@ -3154,9 +3160,11 @@ def fetch_x_timelines(
                 break  # the window is used up; the next poll looks back far enough to catch up
         except (requests.RequestException, ValueError) as error:
             last_error = error
+    status = getattr(getattr(last_error, "response", None), "status_code", None)
+    reason = f"; last embed failure: {f'HTTP {status}' if status else type(last_error).__name__}" if last_error else ""
     LOG.info(
-        "X timelines: read %d/%d accounts (%d by API, %d by embed), %d posts.",
-        len(served), len(pending), by_api, len(served) - by_api, len(items),
+        "X timelines: read %d/%d accounts (%d by API, %d by embed), %d posts%s.",
+        len(served), len(pending), by_api, len(served) - by_api, len(items), reason,
     )
     if not served:
         raise last_error or ValueError("No X timeline could be read")

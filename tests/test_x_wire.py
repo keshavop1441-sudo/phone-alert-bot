@@ -319,5 +319,84 @@ class WireTests(unittest.TestCase):
         sleep.assert_not_called()
 
 
+class ReviewFixTests(unittest.TestCase):
+    def same(self, left, left_entity, right, right_entity):
+        return editor.same_event(editor.title_tokens(left), editor.title_tokens(right), left_entity, right_entity)
+
+    def test_the_same_news_at_two_companies_is_two_stories(self):
+        for left, left_entity, right, right_entity in (
+            ("OpenAI resets weekly usage limits for all paid plans", "OpenAI",
+             "Anthropic resets weekly usage limits for all paid plans", "Anthropic"),
+            ("Micron reports Q1 revenue of $13B, above estimates on AI demand", "Micron",
+             "SanDisk reports Q1 revenue of $3B, above estimates on AI demand", "SanDisk"),
+        ):
+            self.assertFalse(self.same(left, left_entity, right, right_entity))
+
+    def test_one_event_named_from_both_sides_is_still_one_story(self):
+        self.assertTrue(self.same(
+            "Nvidia agrees to buy Groq rival from Intel for $20 billion", "Nvidia",
+            "Intel agrees to sell Groq rival to Nvidia for $20 billion", "Intel",
+        ))
+
+    def test_a_reset_at_one_lab_does_not_hide_a_reset_at_another(self):
+        def reset(name, entity):
+            return Candidate(
+                title=f"We have reset {name} usage limits for all paid plans today", url=f"https://x.com/{name}/status/1",
+                source=f"X @{name}", kind="social", published_at=NOW, entity=entity, verified=True, role="official",
+            )
+        first, second = reset("Codex", "OpenAI"), reset("Claude", "Anthropic")
+        if not (editor.is_official_reset_notice(first) and editor.is_official_reset_notice(second)):
+            self.fail("both posts should read as official resets")
+        self.assertEqual(len(editor._carry_official_resets([first, second], [], [])), 2)
+
+    def test_short_lab_names_count_as_the_lab(self):
+        for name in ("Moonshot", "Zhipu", "Z.ai", "Mistral", "Gemini", "Codex", "Claude Code"):
+            self.assertIn(editor._canonical_entity(name), editor.AI_LABS)
+
+    def test_software_and_supply_facts_are_not_author_bios(self):
+        for text in (
+            "Cursor is an AI code editor for developers, and it now runs agents in the cloud.",
+            "Micron and SK Hynix said they cover 80% of HBM demand through contracts signed for 2027.",
+            "The company said they are covering the cost of the recall for customers.",
+        ):
+            self.assertIsNone(sources.AUTHOR_BIO_RE.search(text), text)
+        for text in (
+            "Zak Killian is a freelance contributor to Tom's Hardware.", "She covers chips for Reuters.",
+            "Jane Doe is a senior technology editor at Example News.", "He has also written for HotHardware.",
+        ):
+            self.assertIsNotNone(sources.AUTHOR_BIO_RE.search(text), text)
+
+    def test_an_event_post_is_not_a_launch(self):
+        def post(title):
+            return Candidate(
+                title=title, url="https://x.com/OpenAI/status/1", source="X @OpenAI", kind="social",
+                published_at=NOW, entity="OpenAI", verified=True, role="official", likes=9000,
+            )
+        self.assertTrue(editor.is_official_launch_post(post("Introducing GPT-6, our most capable model")))
+        for title in ("Meet the team behind GPT-6", "Tickets for the Gemini 3 hackathon are now available"):
+            self.assertFalse(editor.is_official_launch_post(post(title)), title)
+
+    def test_a_slow_api_still_leaves_time_for_the_embed_feed(self):
+        clock = [0.0]
+        embeds = []
+
+        def get(url, _timeout):
+            if "syndication" in url:
+                embeds.append(url)
+                clock[0] += 0.5
+                raise requests.ConnectionError("down")
+            clock[0] += 10.0
+            raise requests.ConnectTimeout("slow")
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with patch.object(sources.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(sources.time, "sleep", side_effect=sleep), patch.object(sources, "_get", side_effect=get), \
+                patch.object(sources, "X_TIMELINE_WORKERS", 1), self.assertRaises(requests.RequestException):
+            sources.fetch_x_timelines(NOW, accounts=tuple(X_TIMELINES)[:8], timeout=10)
+        self.assertTrue(embeds)
+
+
 if __name__ == "__main__":
     unittest.main()

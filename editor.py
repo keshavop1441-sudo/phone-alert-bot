@@ -252,6 +252,25 @@ def _loose_tokens(tokens: frozenset[str]) -> frozenset[str]:
     return frozenset(filter(None, (_LOOSE_FORMS.get(token, token) for token in tokens)))
 
 
+def _different_actors(
+    left: frozenset[str], right: frozenset[str], left_entity: str, right_entity: str,
+) -> bool:
+    """True when each headline names its own followed company and not the other's.
+
+    "OpenAI resets weekly limits" and "Anthropic resets weekly limits" share nearly every word but are two stories.
+    """
+    names = {_canonical_entity(name): name for name in RULE_ENTITIES}
+    l_name, r_name = names.get(_canonical_entity(left_entity)), names.get(_canonical_entity(right_entity))
+    if not l_name or not r_name or l_name == r_name:
+        return False
+    l_text, r_text = " ".join(left), " ".join(right)
+    l_pattern, r_pattern = RULE_ENTITIES[l_name], RULE_ENTITIES[r_name]
+    return bool(
+        l_pattern.search(l_text) and r_pattern.search(r_text)
+        and not l_pattern.search(r_text) and not r_pattern.search(l_text)
+    )
+
+
 def same_event(
     left: frozenset[str],
     right: frozenset[str],
@@ -259,6 +278,8 @@ def same_event(
     right_entity: str = "",
 ) -> bool:
     """True when two headlines describe the same underlying event, even with reworded verbs/phrasing."""
+    if _different_actors(left, right, left_entity, right_entity):
+        return False
     if similar(left, right):
         return True
     if not (left and right and left_entity and right_entity):
@@ -559,6 +580,10 @@ _LAUNCH_POST = re.compile(
     r"\bwe(?:['’]re| are) (?:launching|releasing|open[- ]sourcing|rolling out)\b", re.I,
 )
 LAUNCH_POST_LIKES = 3000
+_NOT_A_LAUNCH = re.compile(
+    r"\b(?:teams?|tickets?|hackathons?|webinars?|events?|podcasts?|episodes?|merch|livestream|register|registration|"
+    r"hiring|recap|soon|tomorrow|not)\b", re.I,
+)
 
 
 def is_official_launch_post(candidate: Candidate) -> bool:
@@ -567,6 +592,7 @@ def is_official_launch_post(candidate: Candidate) -> bool:
         candidate.role == "official"
         and candidate.likes >= LAUNCH_POST_LIKES
         and bool(_LAUNCH_POST.search(candidate.title))
+        and not _NOT_A_LAUNCH.search(candidate.title)
         and bool(RULE_FLAGSHIP.search(candidate.title))
     )
 
@@ -1331,6 +1357,12 @@ def _cap_wire_picks(
     return kept
 
 
+def _different_labs(left: str, right: str) -> bool:
+    """Two known, different AI labs: a reset at one says nothing about the other."""
+    left, right = _canonical_entity(left), _canonical_entity(right)
+    return left in AI_LABS and right in AI_LABS and left != right
+
+
 def _carry_official_resets(items: list[Candidate], picks: list[Pick], sent: list[SentStory]) -> list[Pick]:
     """Send an official usage-reset post even when the model treats the casual wording as chatter."""
     carried = list(picks)
@@ -1339,13 +1371,16 @@ def _carry_official_resets(items: list[Candidate], picks: list[Pick], sent: list
             continue
         phase = _reset_phase(item)
         tokens = title_tokens(item.title)
+        lab = item.entity or ""
         if any(
-            similar(tokens, title_tokens(pick.candidate.title)) and _reset_phase(pick.candidate) == phase
+            not _different_labs(lab, pick.entity)
+            and similar(tokens, title_tokens(pick.candidate.title)) and _reset_phase(pick.candidate) == phase
             for pick in carried
         ):
             continue
         if any(
-            similar(tokens, story.tokens) and _reset_phase_text(story) == phase
+            not _different_labs(lab, story.entity)
+            and similar(tokens, story.tokens) and _reset_phase_text(story) == phase
             for story in sent
         ):
             continue
@@ -1699,7 +1734,9 @@ _ENTITY_CANONICAL = {
     "aws": "amazon", "amazon web services": "amazon",
     "meta ai": "meta", "facebook": "meta",
     "chatgpt": "openai", "claude": "anthropic", "grok": "xai", "tiktok": "bytedance",
-    "qwen": "alibaba", "kimi": "moonshot ai", "reserve bank of india": "rbi",
+    "qwen": "alibaba", "kimi": "moonshot ai", "moonshot": "moonshot ai", "gemini": "google", "codex": "openai",
+    "claude code": "anthropic", "zhipu": "zhipu ai", "z.ai": "zhipu ai", "mistral": "mistral ai",
+    "thinking machines": "thinking machines lab", "reserve bank of india": "rbi",
     "european central bank": "ecb", "bank of japan": "boj",
 }
 
@@ -1741,9 +1778,16 @@ def rule_picks(
             continue
         title = _short(clean_title(item.title), 110)
         tokens = title_tokens(title)
-        if any(similar(tokens, story.tokens) for story in sent):
+        if any(
+            similar(tokens, story.tokens) and not _different_actors(tokens, story.tokens, entity, story.entity)
+            for story in sent
+        ):
             continue
-        if any(similar(tokens, title_tokens(p.headline)) for p in picks):
+        if any(
+            similar(tokens, title_tokens(p.headline))
+            and not _different_actors(tokens, title_tokens(p.headline), entity, p.entity)
+            for p in picks
+        ):
             continue
         # Without a model to tell events apart, allow one alert per company or topic a day.
         # An official usage reset is not blocked by an earlier alert about the same lab.
