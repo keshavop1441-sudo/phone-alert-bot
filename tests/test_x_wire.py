@@ -53,6 +53,9 @@ class TimelineTests(unittest.TestCase):
         pause = patch.object(sources.time, "sleep")
         pause.start()
         self.addCleanup(pause.stop)
+        no_backup = patch.object(sources, "BLUESKY_BACKUPS", {})
+        no_backup.start()
+        self.addCleanup(no_backup.stop)
 
     def read(self, rows, handle="OpenAI"):
         return sources._x_timeline_posts({"results": rows}, handle, NOW, 14)
@@ -136,13 +139,13 @@ class TimelineTests(unittest.TestCase):
         def get(url, _timeout):
             handle = url.split("/profile/")[1].split("/")[0]
             tries[handle] = tries.get(handle, 0) + 1
-            if handle == "sama" and tries[handle] < 3:
+            if handle == "arena" and tries[handle] < 3:
                 raise http_error(404)
             good = Mock()
             good.json.return_value = {"results": [row(handle, "A new model is rolling out to everyone today")]}
             return good
         with patch.object(sources, "_get", side_effect=get):
-            items = sources.fetch_x_timelines(NOW, accounts=("OpenAI", "claudeai", "sama"), timeout=5)
+            items = sources.fetch_x_timelines(NOW, accounts=("OpenAI", "claudeai", "arena"), timeout=5)
         self.assertEqual(len(items), 3)
         self.assertEqual(tries["OpenAI"], 1)
 
@@ -395,6 +398,7 @@ class ReviewFixTests(unittest.TestCase):
 
         with patch.object(sources.time, "monotonic", side_effect=lambda: clock[0]), \
                 patch.object(sources.time, "sleep", side_effect=sleep), patch.object(sources, "_get", side_effect=get), \
+                patch.object(sources, "BLUESKY_BACKUPS", {}), \
                 patch.object(sources, "X_TIMELINE_WORKERS", 1), self.assertRaises(requests.RequestException):
             sources.fetch_x_timelines(NOW, accounts=tuple(X_TIMELINES)[:8], timeout=10)
         self.assertTrue(embeds)
@@ -578,6 +582,47 @@ class ArticleDetailTests(unittest.TestCase):
         self.assertTrue(reason("DIREXION DAILY ANTHROPIC BEAR 2X ETF (ANTD.OQ) | Stock Price & Latest News"))
         self.assertTrue(reason("SavvyLong 2X META ETF (METU.TO)"))
         self.assertFalse(reason("Micron (MU.O) raises revenue guidance to $18.7 billion"))
+
+
+class BlueskyBackupTests(unittest.TestCase):
+    TEXT = "Reset landing tomorrow for all paid Codex plans, thanks for the patience."
+
+    def row(self, name, key="abc1", text=TEXT, posted=NOW - timedelta(hours=1), **extra):
+        return {"post": {
+            "uri": f"at://did:plc:x/app.bsky.feed.post/{key}", "author": {"handle": name},
+            "indexedAt": posted.isoformat().replace("+00:00", "Z"), "record": {"text": text},
+        }, **extra}
+
+    def test_a_copy_is_read_when_x_fails_and_never_speaks_as_the_company(self):
+        name = sources.BLUESKY_BACKUPS["thsottiaux"][0]
+
+        def get(url, _timeout, params=None):
+            if "bsky.app" in url:
+                self.assertEqual(params["actor"], name)
+                return Mock(json=Mock(return_value={"feed": [self.row(name)]}))
+            raise requests.ConnectionError("down")
+
+        with patch.object(sources.time, "sleep"), patch.object(sources, "_get", side_effect=get):
+            item, = sources.fetch_x_timelines(NOW, accounts=("thsottiaux",), timeout=5)
+        self.assertEqual((item.role, item.verified, item.entity), ("copy", False, "OpenAI"))
+        self.assertEqual(item.url, f"https://bsky.app/profile/{name}/post/abc1")
+        self.assertFalse(editor.is_official_reset_notice(item))
+        self.assertFalse(editor.is_official_launch_post(item))
+        self.assertIn("[Copy of X @thsottiaux, copy]", editor.build_user_prompt([item], [], NOW))
+
+    def test_reposts_replies_old_posts_and_other_authors_are_dropped(self):
+        name = sources.BLUESKY_BACKUPS["testingcatalog"][0]
+        reply = self.row(name, "r1")
+        reply["post"]["record"]["reply"] = {"root": {}}
+        rows = [
+            self.row(name, "ok"), self.row(name, "rp", reason={"by": "x"}), reply, self.row("fake.example", "fk"),
+            self.row(name, "old", posted=NOW - timedelta(days=2)), self.row(name, "rt", text="RT @someone: " + self.TEXT),
+        ]
+        items = sources._bluesky_posts({"feed": rows}, "testingcatalog", NOW, 14)
+        self.assertEqual([(item.external_id, item.role) for item in items], [("bsky:ok", "tracker")])
+
+    def test_every_backup_belongs_to_a_followed_account(self):
+        self.assertLessEqual(set(sources.BLUESKY_BACKUPS), set(X_TIMELINES))
 
 
 if __name__ == "__main__":

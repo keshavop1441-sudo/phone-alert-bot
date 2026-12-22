@@ -27,7 +27,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from config import (
-    AI_TRACKER_ACCOUNTS, DEFAULT_ENABLED_ENTITIES, MAJOR_NEWS_MAX_AGE_MINUTES, SOCIAL_ACCOUNTS, WATCHLIST,
+    AI_TRACKER_ACCOUNTS, BLUESKY_BACKUPS, DEFAULT_ENABLED_ENTITIES, MAJOR_NEWS_MAX_AGE_MINUTES, SOCIAL_ACCOUNTS, WATCHLIST,
     X_TIMELINES, Settings,
 )
 from macro import fresh_unparsed_release, macro_candidates
@@ -53,6 +53,8 @@ OFFICIAL_FEEDS = (
     ("Google DeepMind Blog", "https://deepmind.google/blog/rss.xml", "Alphabet / Google"),
     ("Google Gemini Blog", "https://blog.google/products/gemini/rss/", "Alphabet / Google"),
     ("Anthropic Release Notes", "https://platform.claude.com/docs/en/release-notes/feed.xml", "Anthropic"),
+    ("Claude Changelog", "https://claude.com/changelog/rss.xml", "Anthropic"),
+    ("Codex Changelog", "https://developers.openai.com/codex/changelog/rss.xml", "OpenAI"),
     ("AWS News", "https://www.aboutamazon.com/news/aws.rss", "Amazon"),
     ("Nvidia Press Releases", "https://nvidianews.nvidia.com/releases.xml", "Nvidia"),
     ("Meta Investor Press Releases", "https://investor.atmeta.com/rss/pressrelease.aspx", "Meta"),
@@ -120,6 +122,10 @@ TIER1_DIRECT_FEEDS = (
 CURATED_FEEDS = (
     ("Techmeme", "https://www.techmeme.com/feed.xml", "Techmeme"),
     ("Simon Willison", "https://simonwillison.net/atom/everything/", "Simon Willison"),
+    # Independent evaluators: a few posts a month, nearly all of them results.
+    ("METR", "https://metr.org/feed.xml", "METR"),
+    ("Epoch AI", "https://epochai.substack.com/feed", "Epoch AI"),
+    ("ARC Prize", "https://arcprize.org/feed.xml", "ARC Prize"),
 )
 OFFICIAL_MIRROR_FEEDS = (
     ("Anthropic News", "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_news.xml", "Anthropic"),
@@ -804,7 +810,8 @@ def _rss_candidates(response: requests.Response, source: str, *, kind="news", en
 
 # These publish a date with no time, which reads as midnight. An evening launch then looks up to a day old
 # and misses the 12-hour window, so such a post counts from the end of its day instead.
-DATE_ONLY_FEEDS = frozenset({"Anthropic News", "Anthropic Research", "Anthropic Release Notes", "OpenAI News"})
+DATE_ONLY_FEEDS = frozenset({"Anthropic News", "Anthropic Research", "Anthropic Release Notes", "OpenAI News",
+                             "Claude Changelog", "Codex Changelog"})
 
 
 def _with_day_end(item: Candidate, now: datetime) -> Candidate:
@@ -3149,6 +3156,42 @@ def _x_embed_payload(html: str) -> dict:
     return {"results": rows}
 
 
+BLUESKY_FEED_URL = "https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed"
+_BLUESKY_POST_RE = re.compile(r"at://[^/]+/app\.bsky\.feed\.post/([A-Za-z0-9]+)")
+
+
+def _bluesky_posts(payload: object, handle: str, now: datetime, window_hours: float) -> list[Candidate]:
+    """Posts from an account's Bluesky page, or from a copy of its X posts there."""
+    rows = payload.get("feed") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("Bluesky did not return a post list")
+    name, own = BLUESKY_BACKUPS[handle]
+    entity, role, _likes = X_TIMELINES[handle]
+    items = []
+    for row in rows:
+        post = row.get("post") if isinstance(row, dict) else None
+        if not isinstance(post, dict) or row.get("reason") or not isinstance(post.get("record"), dict):
+            continue
+        author = post.get("author")
+        text = _x_text(post["record"].get("text"))
+        match = _BLUESKY_POST_RE.fullmatch(str(post.get("uri") or ""))
+        # indexedAt is set by Bluesky; the author chooses createdAt.
+        stamp = _iso_datetime(post.get("indexedAt"))
+        if (
+            match is None or stamp is None or not isinstance(author, dict) or author.get("handle") != name
+            or post["record"].get("reply") or text.startswith("RT @") or len(text) < 30
+            or not now - timedelta(hours=window_hours) <= stamp <= now + timedelta(minutes=5)
+        ):
+            continue
+        items.append(Candidate(
+            title=_x_post_title(text), url=f"https://bsky.app/profile/{name}/post/{match.group(1)}",
+            source=f"Bluesky @{name}" if own else f"Copy of X @{handle}", kind="social", published_at=stamp,
+            summary=text[:2000], entity=entity, external_id=f"bsky:{match.group(1)}", account=handle.lower(),
+            verified=False, role=role if own else "copy",
+        ))
+    return items
+
+
 def fetch_x_timelines(
     now: datetime, *, accounts: tuple[str, ...], timeout: float, window_hours: float = 14.0,
 ) -> list[Candidate]:
@@ -3178,7 +3221,13 @@ def fetch_x_timelines(
 
     with ThreadPoolExecutor(max_workers=X_TIMELINE_WORKERS) as pool:
         for round_number in range(X_TIMELINE_ROUNDS):
-            missing = [handle for handle in pending if handle not in served]
+            missing = [
+                handle for handle in pending
+                # After two tries only the accounts that break news are asked again, to go easy on a free service.
+                if handle not in served and (round_number < 2 or _X_ROLE_ORDER.get(X_TIMELINES[handle][1], 9) <= 2)
+            ]
+            if not missing:
+                break
             # The variant with replies fails less often; the plain one is tried in between.
             results = pool.map(partial(read_api, with_replies=round_number % 2 == 0), missing)
             for handle, posts in zip(missing, results):
@@ -3192,6 +3241,18 @@ def fetch_x_timelines(
             else:
                 break
     by_api = len(served)
+    by_bluesky = 0
+    for handle in [name for name in pending if name not in served and name in BLUESKY_BACKUPS]:
+        try:
+            payload = _get(
+                BLUESKY_FEED_URL, min(timeout, 6),
+                params={"actor": BLUESKY_BACKUPS[handle][0], "limit": 30, "filter": "posts_no_replies"},
+            ).json()
+            items.extend(_bluesky_posts(payload, handle, now, window_hours))
+        except (requests.RequestException, ValueError):
+            continue
+        served.add(handle)
+        by_bluesky += 1
     last_error: Exception | None = None
     for handle in [name for name in pending if name not in served][:X_EMBED_MAX_READS]:
         if time.monotonic() > deadline:
@@ -3209,8 +3270,8 @@ def fetch_x_timelines(
     status = getattr(getattr(last_error, "response", None), "status_code", None)
     reason = f"; last embed failure: {f'HTTP {status}' if status else type(last_error).__name__}" if last_error else ""
     LOG.info(
-        "X timelines: read %d/%d accounts (%d by API, %d by embed), %d posts%s.",
-        len(served), len(pending), by_api, len(served) - by_api, len(items), reason,
+        "X timelines: read %d/%d accounts (%d by API, %d by Bluesky, %d by embed), %d posts%s.",
+        len(served), len(pending), by_api, by_bluesky, len(served) - by_api - by_bluesky, len(items), reason,
     )
     if not served:
         raise last_error or ValueError("No X timeline could be read")

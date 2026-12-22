@@ -214,6 +214,23 @@ X_TIMELINES: dict[str, tuple[str, str, int]] = {
     "DeItaone": ("", "analyst", 200),
 }
 
+# Where the same posts can be read on Bluesky's open API when X cannot be read: handle -> (Bluesky name, own account).
+# False marks a copy run by someone else, which is never treated as the company speaking.
+BLUESKY_BACKUPS: dict[str, tuple[str, bool]] = {
+    "testingcatalog": ("testingcatalog.com", True),
+    "btibor91": ("btibor91.blaho.me", True),
+    "EpochAIResearch": ("epochai.bsky.social", True),
+    "METR_Evals": ("metr.org", True),
+    "simonw": ("simonwillison.net", True),
+    "OpenAI": ("openai.xmirror.bot", False),
+    "AnthropicAI": ("anthropicai.xmirror.bot", False),
+    "Kimi_Moonshot": ("kimi-moonshot-bot.eurosky.social", False),
+    "sama": ("sama.xmirror.bot", False),
+    "thsottiaux": ("thsottiaux-bot.eurosky.social", False),
+    "trq212": ("trq212.xmirror.bot", False),
+    "bcherny": ("bcherny.xmirror.bot", False),
+}
+
 AI_TRACKER_ACCOUNTS = frozenset({
     "testingcatalog",
     "legit_api",

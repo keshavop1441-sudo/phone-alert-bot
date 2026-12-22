@@ -842,6 +842,8 @@ NEW ITEMS mixes news articles with posts read straight from X. A post is tagged 
   opinions, jokes and teasers are not news.
 - bench: an independent evaluator (Artificial Analysis, Arena, Epoch, METR, ARC Prize). Confirmed for its results.
 - tracker: a leak or release watcher. Unconfirmed. Usable only when the post names concrete evidence.
+- copy: someone else's copy of a company's or staff member's X posts, read when X itself is down. Usable for plainly
+  worded launches, limits, resets and fixes. Prefer any other item about the same event, and never use a surprising claim.
 - analyst: a chip, market or developer voice. Usable for reported facts and measurements, not for takes.
 Likes show how much attention a post got. High likes on a joke, demo clip or opinion do not make it news.
 
@@ -984,7 +986,7 @@ def build_user_prompt(
         source = item.source[:40]
         if item.role:
             likes = f"{item.likes / 1000:.0f}K" if item.likes >= 10_000 else str(item.likes)
-            source = f"{source}, {item.role}, {likes} likes"
+            source = f"{source}, {item.role}" + (f", {likes} likes" if item.likes else "")
         lines.append(f"N{index} [{source}]{age_tag} {title}{extra}")
     return "\n".join(lines)
 
@@ -1968,7 +1970,7 @@ def _take_diverse(
     return chosen
 
 
-_X_ROLE_WEIGHT = {"official": 2.0, "bench": 1.5, "staff": 1.0, "tracker": 1.0, "analyst": 0.5}
+_X_ROLE_WEIGHT = {"official": 2.0, "bench": 1.5, "staff": 1.0, "tracker": 1.0, "copy": 2.0, "analyst": 0.5}
 
 
 def _x_slate(posts: list[Candidate]) -> list[Candidate]:
