@@ -326,7 +326,7 @@ class ModelTests(unittest.TestCase):
         ]}
         with patch.object(editor.requests, "get", return_value=listing):
             self.assertEqual(editor._listed_models(EditorConfig(token="t")),
-                             ["gemini-3.6-flash", "gemini-2.5-flash", "gemini-3.6-flash-lite"])
+                             ["gemini-3.6-flash", "gemini-3.6-flash-lite"])  # 2.5 is retired
 
 
 class RunEditorTests(unittest.TestCase):
@@ -719,9 +719,9 @@ class RecheckEditorTests(MemoryCase):
                 patch.object(editor.requests, "post", return_value=Mock(status_code=503)) as post:
             with self.assertRaises(editor.ModelUnavailable) as caught:
                 editor.ask_model(config, "s", "u")
-        self.assertEqual(post.call_count, 2)  # first model and its one overload retry, then out of time
+        self.assertEqual(post.call_count, 2)  # an overloaded model hands over to the next, then out of time
         self.assertLessEqual(post.call_args_list[0].kwargs["timeout"], editor.MODEL_TIME_BUDGET / 2)
-        self.assertEqual(sleep.call_count, 1)
+        self.assertEqual(sleep.call_count, 0)
         self.assertIn("out of time", str(caught.exception))
 
     def test_cut_off_reply_keeps_complete_picks(self):
