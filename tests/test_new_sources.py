@@ -111,6 +111,47 @@ class AdapterTests(unittest.TestCase):
         self.assertNotIn("BIS export rules", few)
 
 
+class HuggingFaceTests(unittest.TestCase):
+    """Z.ai opened GLM-5.4 on 23 December in a repository created on 1 December, and the bot missed it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cache = AlertState(Path(self.tmp.name) / "s.sqlite3")
+
+    def tearDown(self):
+        self.cache.db.close()
+        self.tmp.cleanup()
+
+    def read(self, now, *models, cache=True):
+        rows = [{"id": f"zai-org/{name}", "createdAt": created, "lastModified": changed, "tags": ["safetensors"]}
+                for name, created, changed in models]
+        with patch.object(sources, "_get_conditional", return_value=reply(rows)):
+            return sources.fetch_hugging_face(now, org="zai-org", entity="Zhipu AI", timeout=5,
+                                              http_cache=self.cache if cache else None)
+
+    OLD = ("GLM-5.3", "2026-08-25T06:42:50Z", "2026-12-23T10:00:00Z")  # its page was edited today
+    LATE = ("GLM-5.4", "2026-12-01T12:44:53Z", "2026-12-23T11:21:22Z")
+
+    def test_a_repository_opened_late_counts_from_the_day_it_opened(self):
+        first, = self.read(NOW - timedelta(hours=2), self.OLD)
+        self.assertEqual(first.published_at.month, 8)
+        for hours in (0, 1):  # held back by the hourly cap once, it must keep its date
+            late, old = self.read(NOW + timedelta(hours=hours), self.LATE, self.OLD)
+            self.assertEqual(late.title, "Zhipu AI opens the weights of GLM-5.4 on Hugging Face")
+            self.assertEqual((late.published_at.day, late.published_at.hour), (23, 11))
+            self.assertIn("made public on 23 December", late.summary)
+            self.assertEqual(old.published_at.month, 8)
+
+    def test_nothing_is_called_new_without_an_earlier_list(self):
+        for cache in (True, False):
+            self.assertEqual([item.published_at.day for item in self.read(NOW, self.LATE, cache=cache)], [1])
+        broken = Mock()
+        broken.get_feed_cache_entry.side_effect = broken.set_feed_cache.side_effect = OSError("locked")
+        self.cache, real = broken, self.cache
+        self.assertEqual(len(self.read(NOW, self.LATE)), 1)
+        self.cache = real
+
+
 class XReadLogTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

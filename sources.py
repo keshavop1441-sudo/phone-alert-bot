@@ -3030,7 +3030,7 @@ def fetch_hugging_face(now: datetime, *, org: str, entity: str, timeout: float,
         cache_key=f"https://huggingface.co/api/models?author={quote(org)}",
         params={
             "author": org, "sort": "createdAt", "direction": -1, "limit": 20,
-            "expand[]": ["createdAt", "disabled", "gated", "private", "tags", "pipeline_tag"],
+            "expand[]": ["createdAt", "lastModified", "disabled", "gated", "private", "tags", "pipeline_tag"],
         },
     )
     if response is None:
@@ -3039,6 +3039,8 @@ def fetch_hugging_face(now: datetime, *, org: str, entity: str, timeout: float,
     if not isinstance(models, list):
         raise ValueError("Hugging Face did not return a model list")
     items = []
+    opened_before = _hf_seen(http_cache, org)
+    seen = dict(opened_before or {})
     for model in models:
         repo = model.get("id", "")
         tags = model.get("tags") or []
@@ -3051,15 +3053,41 @@ def fetch_hugging_face(now: datetime, *, org: str, entity: str, timeout: float,
         ):
             continue
         name = repo.split("/", 1)[1]
+        title = f"{entity} publishes {name}"
         description = f"Official model repository {repo}"
+        # Labs often fill a private repository first and open it weeks later under its old creation date.
+        opened = _iso_datetime(seen.get(repo))
+        if opened is None and opened_before is not None and repo not in opened_before and stamp < now - timedelta(hours=24):
+            changed = _iso_datetime(model.get("lastModified"))
+            if changed is not None and now - timedelta(hours=48) <= changed <= now + timedelta(minutes=5):
+                opened = changed
+        seen[repo] = opened.isoformat() if opened else ""
+        if opened:
+            title = f"{entity} opens the weights of {name} on Hugging Face"
+            description += f", created privately on {stamp:%d %B} and made public on {opened:%d %B %Y}"
+            stamp = opened
         if model.get("gated"):
             description += " (weights require Hugging Face access)"
         items.append(Candidate(
-            title=f"{entity} publishes {name}", url=f"https://huggingface.co/{quote(repo)}",
+            title=title, url=f"https://huggingface.co/{quote(repo)}",
             source="Hugging Face", kind="model", summary=description,
             published_at=stamp, entity=entity, external_id=f"hf:{repo.lower()}", verified=True,
         ))
+    if http_cache is not None:
+        try:
+            http_cache.set_feed_cache(f"hf-seen:{org}", "log", "", now, body=json.dumps(seen), content_type="application/json")
+        except Exception as error:
+            LOG.debug("Could not save the Hugging Face log (%s).", type(error).__name__)
     return items
+
+
+def _hf_seen(http_cache: object | None, org: str) -> dict[str, str] | None:
+    """Repositories seen public before, with the day a late one opened. None means there is nothing to compare with yet."""
+    try:
+        log = json.loads(http_cache.get_feed_cache_entry(f"hf-seen:{org}")[2])
+        return {repo: stamp for repo, stamp in log.items() if isinstance(stamp, str)}
+    except Exception:
+        return None
 
 
 _X_SNOWFLAKE_EPOCH_MS = 1288834974657
