@@ -135,13 +135,25 @@ class DeskCheckTests(unittest.TestCase):
         rumours = Evidence([seen(28, "Nvidia May Get A Credit Rating Cut Amid Governance Issues"),
                             seen(14, "Nvidia's credit default swaps rise over 290% as S&P weighs AA rating cut")])
         stale = ruling(keep=False, reason="stale", first_reported="2026-12-09")
-        self.assertIsNone(desk.rule_on(rating, stale, rumours, NOW)[0])  # a full model is believed
+        nothing = Evidence([])
+        self.assertIsNone(desk.rule_on(rating, stale, nothing, NOW)[0])  # a full model is believed
+        self.assertIsNotNone(desk.rule_on(rating, stale, nothing, NOW, small_model=True)[0])
         self.assertIsNotNone(desk.rule_on(rating, stale, rumours, NOW, small_model=True)[0])
         plant = pick("SK Hynix drops $45 billion US NAND fab plan amid market uncertainty", entity="SK Hynix", why="It cited demand.")
         old = Evidence([seen(19, "SK Hynix Drops $45 Billion NAND Factory Plan in Upstate New York")])
         self.assertIsNone(desk.rule_on(plant, stale, old, NOW, small_model=True)[0])
         off = ruling(keep=False, reason="off-topic")
         self.assertIsNone(desk.rule_on(rating, off, rumours, NOW, small_model=True)[0])
+
+    def test_a_rumour_that_came_true_is_news_whichever_model_judges(self):
+        rating = pick("S&P cuts Nvidia's credit rating as shares fall 4%", entity="Nvidia", why="It cited governance risk.")
+        rumour = seen(14, "Nvidia's credit default swaps rise over 290% as S&P weighs AA rating cut")
+        stale = ruling(keep=False, reason="stale", first_reported="2026-12-09")
+        self.assertIsNotNone(desk.rule_on(rating, stale, Evidence([rumour]), NOW)[0])
+        done = seen(5, "S&P cuts Nvidia credit rating to AA-")
+        self.assertIsNone(desk.rule_on(rating, stale, Evidence([rumour, done]), NOW)[0])
+        again = pick("Nvidia may get a credit rating cut from S&P", entity="Nvidia", why="It cited governance risk.")
+        self.assertIsNone(desk.rule_on(again, stale, Evidence([rumour]), NOW)[0])  # the same rumour, rerun
 
     def test_the_small_models_other_refusals_stand_whatever_date_it_gives(self):
         story = pick("Nvidia signs a supply deal with Samsung", entity="Nvidia", why="It covers memory.")

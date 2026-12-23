@@ -253,6 +253,20 @@ def backed_as_old(pick, facts: Evidence, sent: list, now: datetime, first: datet
     return False
 
 
+_NOT_YET = re.compile(
+    r"\b(?:may|might|could|would|weighs?|weighing|considers?|considering|mulls?|plans? to|set to|expected to|likely to|in talks|"
+    r"reportedly|rumou?r(?:s|ed)?|leak(?:s|ed)?)\b", re.I)
+
+
+def only_rumoured_before(pick, facts: Evidence, now: datetime) -> bool:
+    """The older reports only said this might happen; the story says it has. That is news, not a repeat."""
+    if _NOT_YET.search(pick.headline):
+        return False
+    mine, cutoff = _tokens(pick), now - timedelta(hours=STALE_HOURS)
+    older = [r.title for r in facts.reports if r.at < cutoff and len(mine & ed.title_tokens(r.title)) >= 3]
+    return bool(older) and all(_NOT_YET.search(title) for title in older)
+
+
 def _claims_old(verdict: dict, now: datetime) -> bool:
     first = _first_day(verdict.get("first_reported"))
     return bool(re.match(r"stale|repeat", str(verdict.get("reason") or ""), re.I)) or (
@@ -268,11 +282,13 @@ def rule_on(
     if isinstance(keep, str):
         keep = keep.strip().lower() in {"true", "yes", "1"}
     about_age = keep or re.match(r"stale|repeat", str((verdict or {}).get("reason") or ""), re.I)
-    if verdict is not None and small_model and about_age and _claims_old(verdict, now) and not backed_as_old(
-        pick, facts, sent, now, _first_day(verdict.get("first_reported"))
+    if (
+        verdict is not None and about_age and _claims_old(verdict, now)
+        and (small_model or only_rumoured_before(pick, facts, now))
+        and not backed_as_old(pick, facts, sent, now, _first_day(verdict.get("first_reported")))
     ):
-        # The small model calls same-day news stale without evidence, so then the built-in rules decide.
-        # A refusal for any other reason stands.
+        # The small model calls same-day news stale without evidence, and any model may take a rumour for the event.
+        # Then the built-in rules decide. A refusal for any other reason stands.
         verdict = None
     reset = ed.is_official_reset_notice(item)
     if verdict is None:
