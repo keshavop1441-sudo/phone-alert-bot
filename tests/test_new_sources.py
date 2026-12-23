@@ -78,6 +78,15 @@ class AdapterTests(unittest.TestCase):
         with patch.object(sources, "_get", return_value=reply({"incidents": [incident]})):
             item, = sources.fetch_major_incidents(NOW, name="GitHub Status", url="https://www.githubstatus.com/x", entity="", timeout=5)
         self.assertEqual(item.summary, "critical - Jobs are not starting.")
+        self.assertEqual(item.title, "GitHub outage: Actions is down")
+
+    def test_incidents_without_their_own_link_still_have_different_keys(self):
+        def event(arn):
+            return {"date": str(int((NOW - timedelta(hours=1)).timestamp())), "status": "3", "arn": arn, "service_name": "EC2",
+                    "region_name": "Ohio", "summary": "Increased errors", "event_log": []}
+        with patch.object(sources, "_get", return_value=Mock(content=json.dumps([event("arn:1"), event("arn:2")]).encode())):
+            one, two = sources.fetch_aws_events(NOW)
+        self.assertFalse(set(editor.candidate_keys(one)) & set(editor.candidate_keys(two)))
 
     def test_export_rules_come_from_the_federal_register(self):
         rows = [
@@ -140,6 +149,13 @@ class XReadLogTests(unittest.TestCase):
         self.read(NOW + timedelta(hours=5), broken=(analyst,))
         overdue = self.read(NOW + timedelta(hours=8), broken=(analyst,))
         self.assertGreater(overdue.count(analyst), 2)
+
+    def test_an_account_never_read_also_becomes_overdue(self):
+        self.read(NOW, broken=("karpathy",))
+        self.assertGreater(self.read(NOW + timedelta(hours=3), broken=("karpathy",)).count("karpathy"), 2)
+
+    def test_a_slow_api_leaves_the_embed_fallback_time_for_a_read(self):
+        self.assertGreater(sources.X_EMBED_RESERVE_SECONDS, 10)  # one API read may take ten seconds
 
     def test_a_missing_or_damaged_log_changes_nothing(self):
         self.assertEqual(len(self.read(NOW, cache=False)), 3)
@@ -204,6 +220,22 @@ class BackupModelTests(unittest.TestCase):
         self.assertEqual(answer[0], "gemini-3.6-flash-lite")
         answer, _asked, _ = self.ask(lambda _m: (429, ""), lambda _m: (500, ""))
         self.assertIsInstance(answer, editor.ModelUnavailable)
+
+
+    def test_slow_backups_leave_the_small_model_its_time(self):
+        clock, small = [0.0], []
+
+        def slow(config, model, _system, _user):
+            if "lite" in model:
+                small.append(config.timeout)
+                return 200, '{"picks": []}'
+            clock[0] += config.timeout
+            raise requests.Timeout()
+        with patch.object(editor, "_listed_models", return_value=["gemini-4-hydrogen", "gemini-3.6-flash", "gemini-3.6-flash-lite"]), \
+                patch.object(editor, "_call_gemini", side_effect=slow), patch.object(editor, "_call_openai_compatible", side_effect=slow), \
+                patch.object(editor.time, "monotonic", side_effect=lambda: clock[0]), patch.object(editor.time, "sleep"):
+            editor.ask_model(self.config(**self.KEYS), "s", "u", budget=150.0)
+        self.assertGreaterEqual(small[0], 20)
 
 
 class MidHourTests(unittest.TestCase):

@@ -925,8 +925,11 @@ def fetch_major_incidents(now: datetime, *, name: str, url: str, entity: str, ti
             or published is None or published > now + timedelta(minutes=5)
         ):
             continue
+        site, title = name.removesuffix(" Status"), _plain(title)
+        if site.lower() not in title.lower():
+            title = f"{site} outage: {title}"  # "Incident with Pages" says nothing on its own
         items.append(Candidate(
-            title=_plain(title), url=f"https://{origin.hostname}/incidents/{identity}", source=name,
+            title=title, url=f"https://{origin.hostname}/incidents/{identity}", source=name,
             kind="status", entity=entity, verified=True, published_at=published,
             summary=" - ".join(part for part in (impact, _latest_status_note(incident)) if part),
             external_id=f"{origin.hostname}:{identity}",
@@ -938,6 +941,11 @@ def _latest_status_note(incident: dict) -> str:
     updates = incident.get("incident_updates")
     latest = updates[0] if isinstance(updates, list) and updates and isinstance(updates[0], dict) else {}
     return _plain(str(latest.get("body") or ""))[:400]
+
+
+def _incident_url(page: str, identity: str) -> str:
+    """A link of its own for an incident the site lists without one, so a later incident is not taken for a repeat."""
+    return f"{page}?id={sha256(identity.encode('utf-8')).hexdigest()[:12]}"
 
 
 def fetch_aws_events(now: datetime, *, url: str = AWS_EVENTS_URL, timeout: float = 10.0) -> list[Candidate]:
@@ -962,11 +970,12 @@ def fetch_aws_events(now: datetime, *, url: str = AWS_EVENTS_URL, timeout: float
             "message" in row for row in log) else ""
         region, service = _plain(str(event.get("region_name") or "")), _plain(str(event.get("service_name") or ""))
         problem = _plain(str(event.get("summary") or "operational issue"))
+        identity = str(event.get("arn") or f"{event['date']}:{region}:{service}")
         items.append(Candidate(
             title=f"AWS outage: {problem} for {service or 'several services'}{f' in {region}' if region else ''}",
-            url="https://health.aws.amazon.com/health/status", source="AWS Status", kind="status", entity="Amazon",
+            url=_incident_url("https://health.aws.amazon.com/health/status", identity), source="AWS Status", kind="status", entity="Amazon",
             verified=True, published_at=started, summary=note[:600],
-            external_id=f"aws:{str(event.get('arn') or '')[-120:]}",
+            external_id=f"aws:{identity[-120:]}",
         ))
     return items
 
@@ -991,10 +1000,12 @@ def fetch_status_rss(
             continue
         seen.add(problem.lower())
         link = entry.get("link", "")
+        identity = entry.get("id", "") or f"{name}:{problem}:{published:%Y-%m-%d}"
         items.append(Candidate(
-            title=f"{name.removesuffix(' Status')} outage: {problem}", url=link if _http_url(link) else url, source=name,
+            title=f"{name.removesuffix(' Status')} outage: {problem}",
+            url=link if _http_url(link) else _incident_url(url, identity), source=name,
             kind="status", entity=entity, verified=True, published_at=published, summary=note[:600],
-            external_id=entry.get("id", "") or f"{name}:{problem}",
+            external_id=identity,
         ))
     return items
 
@@ -3198,7 +3209,7 @@ X_TIMELINE_BUDGET_SECONDS = 75.0
 X_OVERDUE_HOURS = 2.5
 _X_READ_LOG = "x-timelines:last-read"
 # Kept back from the retry rounds, or a slow API would leave the embed fallback no time to run.
-X_EMBED_RESERVE_SECONDS = 8.0
+X_EMBED_RESERVE_SECONDS = 20.0
 _X_ROLE_ORDER = {"official": 0, "tracker": 1, "bench": 2, "staff": 3, "analyst": 4}
 _X_EMBED_DATA_RE = re.compile(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.S)
 _X_LINK_RE = re.compile(r"https?://\S+|\bpic\.(?:x|twitter)\.com/\S+", re.I)
@@ -3423,6 +3434,8 @@ def fetch_x_timelines(
     by_api = len(served)
     by_bluesky = 0
     for handle in [name for name in pending if name not in served and name in BLUESKY_BACKUPS]:
+        if time.monotonic() > deadline:
+            break
         try:
             payload = _get(
                 BLUESKY_FEED_URL, min(timeout, 6),
@@ -3458,7 +3471,9 @@ def fetch_x_timelines(
     longest = max((waited[handle] for handle in pending if handle not in served and handle in last_read), default=0.0)
     if longest >= X_OVERDUE_HOURS:
         LOG.info("X timelines: the longest unread account has waited %.0f hours.", longest)
-    _save_x_read_log(http_cache, {**last_read, **{handle: now.isoformat() for handle in served}}, now)
+    # An account never read yet starts waiting now, so it too becomes overdue instead of staying last for good.
+    first_seen = dict.fromkeys(accounts, now.isoformat())
+    _save_x_read_log(http_cache, {**first_seen, **last_read, **{handle: now.isoformat() for handle in served}}, now)
     return items
 
 

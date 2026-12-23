@@ -2105,6 +2105,7 @@ def run_editor(
                 search=_sources.search_news, read=_desk_article,
                 seconds_left=RUN_SECONDS - (monotonic() - started),
                 skip=frozenset(_editor._known_failed(memory)),
+                fits=result.reserve_fits,
             )
             for story, reason in dropped:
                 LOG.info("Desk check dropped %s: %s (%s).", story.entity, story.headline, reason)

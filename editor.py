@@ -639,6 +639,9 @@ def seed_from_ntfy(
 
 
 def candidate_keys(candidate: Candidate) -> tuple[str, str]:
+    if candidate.kind == "status" and candidate.external_id:
+        # Status pages reuse names ("Disruption with some GitHub services"), so the incident's own id is what repeats.
+        return url_key(candidate.url), _hash("s:" + candidate.external_id)
     return url_key(candidate.url), title_key(candidate.title)
 
 
@@ -686,6 +689,11 @@ def _is_later_reset(candidate: Candidate, story: SentStory) -> bool:
     )
 
 
+def _is_new_incident(candidate: Candidate, story: SentStory) -> bool:
+    """An outage that began after an alert went out is not the outage that alert was about."""
+    return candidate.kind == "status" and candidate.published_at is not None and candidate.published_at > story.sent_at
+
+
 def _reset_phase(candidate: Candidate) -> str:
     text = f"{candidate.title} {candidate.summary or ''}"
     if re.search(r"\b(?:landed|is done|complete(?:d)?)\b", text, re.I):
@@ -724,7 +732,12 @@ def _strip_overlapping_lead(title: str, summary: str) -> str:
 
 
 def _outlet(item: Candidate) -> str:
-    """One name per publisher, so "CNBC" and "CNBC.com" or two feeds of one site count once."""
+    """One name per publisher, so "CNBC" and "CNBC.com" or two feeds of one site count once.
+
+    Posts by individuals count as one outlet together: a rumour several people repeat is not wide coverage.
+    """
+    if item.role in {"staff", "analyst", "tracker", "copy"}:
+        return "x"
     name = re.sub(r"\.(?:com|net|org|co\.uk|in)\b", "", (item.source or "").casefold())
     return re.sub(r"[^a-z0-9]+", "", name.split(" - ")[0]) or "unknown"
 
@@ -822,7 +835,8 @@ def fresh_candidates(
         cand_entity = candidate.entity or next((n for n, p in RULE_ENTITIES.items() if p.search(title)), "")
         overlap = [
             story for story in sent
-            if same_event(tokens, story.tokens, cand_entity, story.entity) and not _is_later_reset(candidate, story)
+            if same_event(tokens, story.tokens, cand_entity, story.entity)
+            and not _is_later_reset(candidate, story) and not _is_new_incident(candidate, story)
         ]
         if url_story is not None and any(story.row_id == url_story.row_id for story in sent):
             overlap = [url_story] + [story for story in overlap if story.row_id != url_story.row_id]
@@ -869,7 +883,11 @@ def fresh_candidates(
     picked: list[Candidate] = []
     cluster_siblings: dict[int, list[Candidate]] = {}
     for index, (members, _, _) in enumerate(clusters):
-        known = earlier.get(index, [])
+        # Old articles about a story that already went out must not replace the new development.
+        known = [
+            item for item in earlier.get(index, [])
+            if not any(same_event(title_tokens(clean_title(item.title)), story.tokens, item.entity, story.entity) for story in sent)
+        ]
         wide = len({_outlet(m) for m in [*members, *known]}) >= WIDE_COVERAGE
         if id(members) in echoes and not wide:
             continue
@@ -1234,21 +1252,22 @@ def ask_model(
         return _ask_provider(config, system, user, skip=skip, on_failure=on_failure, budget=budget)
     total = MODEL_TIME_BUDGET if budget is None else budget
     deadline = time.monotonic() + total
+    small_reserve = min(MODEL_LAST_RESORT_SECONDS, total * 0.4)  # slow backups must not starve the model that usually answers
     errors = []
     try:
         return _ask_provider(config, system, user, skip=skip, on_failure=on_failure, budget=total * BACKUP_SHARE, sizes="full")
     except ModelUnavailable as error:
         errors.append(str(error))
     for backup in config.backups:
-        left = deadline - time.monotonic()
-        if left < 25:
+        left = deadline - time.monotonic() - small_reserve
+        if left < 10:
             break
         prefix = f"{backup.name}:"
         other = replace(config, api_url=backup.api_url, token=backup.token, models=backup.models, auto_models=False, backups=())
         try:
             model, reply = _ask_provider(
                 other, system, user, skip=frozenset(m.removeprefix(prefix) for m in skip if m.startswith(prefix)),
-                on_failure=(lambda m, prefix=prefix: on_failure(prefix + m)) if on_failure else None, budget=left - 12)
+                on_failure=(lambda m, prefix=prefix: on_failure(prefix + m)) if on_failure else None, budget=left)
             LOG.info("Backup provider %s answered.", backup.name)
             return prefix + model, reply
         except ModelUnavailable as error:
@@ -1511,7 +1530,9 @@ def choose(
             continue  # the model sometimes lifts a rocket, a drug or a car dealer to a 7 to fill an hour
         named = bool(str(entry.get("entity") or candidate.entity or "").strip())
         tokens = title_tokens(headline) | title_tokens(candidate.title)
-        if not update and any(same_event(tokens, story.tokens, entity, story.entity) for story in sent):
+        if not update and any(
+            same_event(tokens, story.tokens, entity, story.entity) and not _is_new_incident(candidate, story) for story in sent
+        ):
             continue
         if any(
             same_event(tokens, title_tokens(p.headline) | title_tokens(p.candidate.title), entity, p.entity)
@@ -1581,6 +1602,15 @@ def _cap_wire_picks(
         overflow = [p for p in picks if p.score >= 10 and id(p.candidate) not in seen]
         kept += overflow[:extra]
     return kept
+
+
+def reserve_fits(pick: Pick, taken: int, config: EditorConfig, room_today: int) -> bool:
+    """Whether a held-back story may take a dropped one's place when the hour already has `taken` alerts."""
+    if pick.score < config.min_score:
+        return not taken
+    if room_today > min(QUIET_ROOM_FLOOR, max(0, config.max_per_day - 3)):
+        return taken < HOURLY_BREAKING_CAP
+    return taken < (STRONG_HOURLY_CAP if _strong(pick) else 1)
 
 
 def _strong(pick: Pick) -> bool:
@@ -1892,16 +1922,17 @@ LOW_TIER = _RX(r"富途|futu|marketscreener|inshorts|yugatech|dataconomy|arise|b
 
 # Subjects the reader never asked for, whoever publishes them. Each one here was sent to his phone by mistake once.
 _TECH_LINK = _RX(r"\bai\b|artificial intelligence|\bchips?\b|chipmak|semiconductor|\bgpus?\b|memory|data cent(?:er|re)|\bcloud\b|"
-                 r"software|\btech|\bllms?\b|robot|quantum|cyber|\bapp\b|internet|telecom|\biphone|export control")
+                 r"software|\btech|\bllms?\b|photonic|\bservers?\b|foundry|\bfabs?\b|synopsys|cadence|ansys|marvell|(?-i:\bArm\b)|robot|quantum|cyber|\bapp\b|internet|telecom|\biphone|export control")
 _OFF_TOPIC = (
     ("space", _RX(r"\bstarship\b|\brockets?\b|spacecraft|\bastronauts?\b|\bbooster (?:catch|landing)|\bfalcon (?:9|heavy)\b|\blaunchpad\b"),
-     _RX(r"\bipo\b|\bai\b|\bchips?\b|\bnvidia\b|\$\s?\d")),
-    ("medicine", _RX(r"\bdrugs?\b|\bhuman trials?\b|\bclinical (?:trials?|stage)\b|\bphase (?:[1-3]|i{1,3})\b|\btherap(?:y|ies)\b|\bvaccines?\b|"
-                     r"parkinson|alzheimer|\bcancer\b|\boncology\b|\bobesity\b"), _RX(r"marksans|\btariff")),
+     _RX(r"\bipo\b|\bai\b|\bchips?\b|\bnvidia\b|\$\s?\d|\bshares?\b|\bstocks?\b|\bearnings\b|\bguidance\b|\brevenue\b|"
+         r"\bmicron\b|sandisk|\bamd\b|\bintel\b|\btsmc\b|hynix")),
+    ("medicine", _RX(r"\bdrugs?\b|\bhuman trials?\b|\bclinical (?:trials?|stage)\b|\bphase (?:[1-3]|i{1,3})\b(?= (?:\w+ )?(?:trial|study|data|results))|\btherap(?:y|ies)\b|\bvaccines?\b|"
+                     r"parkinson|alzheimer|\bcancer\b|\boncology\b|\bobesity\b"), _RX(r"marksans|\btariff|\bamazon\b|\bamzn\b")),
     ("hobby hardware", _RX(r"\bmodders?\b|\bmodded\b|\boverclock"), None),
     ("ex-official's opinion", _RX(r"\b(?:ex|former)[- ](?:[\w-]+ ){0,4}(?:policymaker|governor|official|economist|board member|president|chief)s?\b"
                                   r".{0,20}\b(?:says?|said|sees?|expects?|warns?|predicts?)\b"), None),
-    ("market wrap", _RX(r"\b(?:wall st(?:reet)?|s&p 500|nasdaq|dow|sensex|nifty|stocks?|markets?|futures)\b(?: \w+){0,2} "
+    ("market wrap", _RX(r"\b(?:wall st(?:reet)?|s&p 500|nasdaq|dow|sensex|nifty|stocks|markets?|futures)\b(?: \w+){0,2} "
                         r"(?:closes?|ends?|opens?|finish(?:es)?|settles?) (?:\w+ ){0,2}(?:higher|lower|up|down|flat|mixed|green|red)\b"),
      _RX(r"\b(?:record|circuit breaker|worst|biggest|crash)")),
     ("small fraud case", _RX(r"\bsec\b.{0,20}\bcharges?\b|\bcharged (?:in|with)\b.{0,60}\bfraud|\bponzi\b|\bfraud scheme\b"), None),
@@ -1977,7 +2008,7 @@ def rule_score(item: Candidate) -> tuple[int, str]:
         score -= 2
     if RULE_WEAK.search(title):
         score -= 3
-    elif RULE_INTERVIEW.match(title):
+    elif item.kind != "status" and RULE_INTERVIEW.match(title):
         score -= 2
     if not RULE_ENTITIES.get(entity, re.compile("^$")).search(title) and money < 10:
         score = min(score, 7)  # not clearly about a followed company or the Fed
@@ -2131,6 +2162,7 @@ class EditorResult:
     note: str = ""
     raw: list = field(default_factory=list)
     reserves: list[Pick] = field(default_factory=list)  # good enough to send, held back only by the hourly cap
+    reserve_fits: Callable[[Pick, int], bool] = lambda _pick, _kept: True
     waiting: bool = False  # a mid-hour check that found nothing urgent and asked no model
     judged: list = field(default_factory=list)  # every headline this run settled, to skip next time
 
@@ -2519,6 +2551,7 @@ def review(
     held_ids = lite_held | {id(pick.candidate) for pick in eligible if id(pick.candidate) not in kept_ids}
     if held_ids:
         result.judged = [item for item in result.judged if id(item) not in held_ids]
+    result.reserve_fits = lambda pick, kept: reserve_fits(pick, sent_this_hour + kept, config, room)
     result.reserves = sorted(
         {id(p.candidate): p for p in eligible if id(p.candidate) not in kept_ids}.values(),
         key=lambda p: p.score, reverse=True,

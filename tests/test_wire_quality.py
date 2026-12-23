@@ -42,6 +42,15 @@ ON_TOPIC = (
     "SanDisk shares fall 7.5% to $84.95 following US passage of AI chip export bill",
     "Nasdaq closes down 6% in its worst day since 2020",
     "Mars to buy Kellanova for $36 billion",
+    "India approves Semiconductor Mission Phase 2 with $10 billion outlay",
+    "TSMC begins phase 2 of Arizona fab expansion",
+    "Amazon to sell weight-loss drugs at half price through its pharmacy",
+    "SanDisk shares rocket 20% after earnings beat",
+    "Micron rockets after raising quarterly guidance",
+    "Nvidia stock opens lower after US bans H20 sales to China",
+    "China approves Synopsys-Ansys merger with conditions",
+    "Arm to acquire Alphawave in push into servers",
+    "Marvell to acquire Celestial in photonics push",
 )
 
 
@@ -132,6 +141,37 @@ class CoverageTests(unittest.TestCase):
         self.memory.finish_send(row, "sent")
         late = news("Trump leaves open whether he will sign the AI chip export control bill", "Local Gazette")
         self.assertEqual(self.fresh([first, late])[0], [])
+
+    def test_old_articles_do_not_replace_the_new_step_of_a_sent_story(self):
+        title = "Samsung to buy cooling unit Modexus for $14.5 billion"
+        first = news(title, "Reuters", hours=6)
+        self.memory.finish_send(self.memory.begin_send(title, first, "Samsung", first.url, NOW - timedelta(hours=5)), "sent")
+        siblings = [news(f"Samsung to buy cooling unit Modexus in $14.5 billion {word}", outlet, hours=5)
+                    for word, outlet in (("deal", "Bloomberg"), ("takeover", "CNBC"), ("purchase", "Axios"))]
+        self.judged(*siblings)
+        raised = news("Samsung raises offer for cooling unit Modexus to $17 billion", "DigiTimes", hours=1)
+        updates = {}
+        picked = editor.fresh_candidates([first, *siblings, raised], self.memory, NOW, 12, recent_hours=3,
+                                         corroboration={}, possible_updates=updates)
+        self.assertEqual(picked, [raised])
+
+    def test_several_people_posting_a_rumour_is_not_wide_coverage(self):
+        posts = [Candidate(title="", url="", source=f"X @{name}", kind="social", role=role)
+                 for name, role in (("a", "analyst"), ("b", "tracker"), ("c", "staff"), ("d", "copy"))]
+        self.assertEqual(len({editor._outlet(post) for post in posts}), 1)
+
+    def test_a_new_outage_with_a_reused_name_is_not_a_repeat(self):
+        def outage(number, hours):
+            return Candidate(title="GitHub outage: Disruption with some GitHub services", source="GitHub Status", kind="status",
+                             url=f"https://www.githubstatus.com/incidents/{number}", external_id=f"github:{number}",
+                             verified=True, published_at=NOW - timedelta(hours=hours))
+        old = outage("one", 50)
+        self.memory.finish_send(self.memory.begin_send(old.title, old, "GitHub", old.url, NOW - timedelta(hours=49)), "sent")
+        self.judged(old)
+        again = outage("two", 1)
+        self.assertEqual(self.fresh([old, again])[0], [again])
+        self.judged(again)
+        self.assertEqual(self.fresh([again])[0], [])
 
     def test_a_widely_carried_story_wins_a_seat_over_newer_noise(self):
         noise = [news(f"Nvidia signs deal number{i} zq{i} worth ${i + 2} billion with partner{i} wx{i}", f"Outlet{i}", hours=0.5)

@@ -228,9 +228,20 @@ def _first_day(value: object) -> datetime | None:
         return None
 
 
-def backed_as_old(pick, facts: Evidence, sent: list, now: datetime) -> bool:
-    """An alert already sent, or a dated earlier report that is more than a plan or rumour, covers this story."""
+def _states_day(text: str, day: datetime) -> bool:
+    """The text itself gives this date, in any usual form."""
+    month = rf"(?:{day:%B}|{day:%b}\.?)"
+    return bool(re.search(
+        rf"\b{day:%Y-%m-%d}\b|\b{month} 0?{day.day}(?:st|nd|rd|th)?\b|\b0?{day.day}(?:st|nd|rd|th)? {month}(?!\w)", text, re.I))
+
+
+def backed_as_old(pick, facts: Evidence, sent: list, now: datetime, first: datetime | None = None) -> bool:
+    """An alert already sent, the article's own date, or an earlier report that is more than a rumour covers this story."""
     mine, headline = _tokens(pick), ed.title_tokens(pick.headline)
+    if first is not None and first.date() < (now - timedelta(hours=STALE_HOURS)).date() and _states_day(
+        f"{facts.article} {pick.candidate.summary or ''} {pick.source_summary or ''}", first
+    ):
+        return True
     if any(ed.same_event(mine, story.tokens, pick.entity, story.entity) for story in sent):
         return True
     cutoff = now - timedelta(hours=STALE_HOURS)
@@ -253,8 +264,15 @@ def rule_on(
 ) -> tuple[object | None, str]:
     """The story as it should be sent, or None with the reason it was dropped."""
     item = pick.candidate
-    if verdict is not None and small_model and _claims_old(verdict, now) and not backed_as_old(pick, facts, sent, now):
+    keep = (verdict or {}).get("keep")
+    if isinstance(keep, str):
+        keep = keep.strip().lower() in {"true", "yes", "1"}
+    about_age = keep or re.match(r"stale|repeat", str((verdict or {}).get("reason") or ""), re.I)
+    if verdict is not None and small_model and about_age and _claims_old(verdict, now) and not backed_as_old(
+        pick, facts, sent, now, _first_day(verdict.get("first_reported"))
+    ):
         # The small model calls same-day news stale without evidence, so then the built-in rules decide.
+        # A refusal for any other reason stands.
         verdict = None
     reset = ed.is_official_reset_notice(item)
     if verdict is None:
@@ -263,9 +281,6 @@ def rule_on(
         if not (pick.why or facts.article or (item.summary or "").strip()) and not reset and item.role != "official":
             return None, "thin: nothing to explain it with"
         return (pick, "") if trusted(pick, facts, now) else (None, "unconfirmed: only a small site has it")
-    keep = verdict.get("keep")
-    if isinstance(keep, str):
-        keep = keep.strip().lower() in {"true", "yes", "1"}
     if not keep and not reset:
         return None, str(verdict.get("reason") or "dropped")[:80]
     first = _first_day(verdict.get("first_reported"))
@@ -303,6 +318,7 @@ def rule_on(
 def check(
     picks: list, reserves: list, sent: list, config, now: datetime, *,
     search: Callable[[str], list], read: Callable[[str], str], seconds_left: float, skip: frozenset[str] = frozenset(),
+    fits: Callable[[object, int], bool] = lambda _story, _kept: True,
 ) -> tuple[list, list[tuple[object, str]], str]:
     """Stories to send, the dropped ones with reasons, and the model that checked them."""
     if not picks:
@@ -325,6 +341,8 @@ def check(
     for index, (story, facts) in enumerate(zip(stories, evidence), 1):
         if len(kept) >= len(picks):
             break
+        if index > len(picks) and not fits(story, len(kept)):
+            continue  # good, but not good enough for a second alert in this hour
         final, reason = rule_on(story, verdicts.get(f"P{index}"), facts, now, sent=sent,
                                 small_model=bool(ed._SMALL_MODEL.search(judge)))
         if final is None:

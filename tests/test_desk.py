@@ -143,6 +143,31 @@ class DeskCheckTests(unittest.TestCase):
         off = ruling(keep=False, reason="off-topic")
         self.assertIsNone(desk.rule_on(rating, off, rumours, NOW, small_model=True)[0])
 
+    def test_the_small_models_other_refusals_stand_whatever_date_it_gives(self):
+        story = pick("Nvidia signs a supply deal with Samsung", entity="Nvidia", why="It covers memory.")
+        for reason in ("off-topic", "unconfirmed", "thin"):
+            verdict = ruling(keep="false", reason=reason, first_reported="2026-12-10")
+            self.assertIsNone(desk.rule_on(story, verdict, Evidence([]), NOW, small_model=True)[0], reason)
+
+    def test_a_date_written_in_the_article_backs_a_stale_verdict(self):
+        story = pick("OpenAI requires safety approval for inference jobs", why="It follows several pauses.")
+        verdict = ruling(keep=False, reason="stale", first_reported="2026-11-29")
+        for text in ("Adopted on November 29, 2026.", "Adopted on 29 Nov.", "Dated 2026-11-29."):
+            self.assertIsNone(desk.rule_on(story, verdict, Evidence([], text), NOW, small_model=True)[0], text)
+        for text in ("Adopted on November 2, 2026.", "Adopted on 29 March.", ""):
+            self.assertIsNotNone(desk.rule_on(story, verdict, Evidence([], text), NOW, small_model=True)[0], text)
+
+    def test_an_ordinary_reserve_does_not_become_a_second_alert_in_the_hour(self):
+        config = editor.EditorConfig(token="t")
+        strong, ordinary = pick("Mistral releases a new open model", why="Free."), pick("Qwen releases a new open model", why="Free.")
+        checks = [ruling(keep=False, reason="stale"), ruling(id="P2")]
+        for taken, expected in ((1, 0), (0, 1)):
+            with patch.object(editor, "ask_model", return_value=("m", {"checks": checks})):
+                kept, _, _ = desk.check(
+                    [strong], [ordinary], [], config, NOW, search=lambda _q: [], read=lambda _u: "", seconds_left=200,
+                    fits=lambda story, kept, taken=taken: editor.reserve_fits(story, taken + kept, config, 15))
+            self.assertEqual(len(kept), expected)
+
     def test_a_failed_lookup_does_not_lose_the_story(self):
         def broken(_query):
             raise RuntimeError("search down")
