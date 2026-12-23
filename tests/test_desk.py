@@ -68,6 +68,10 @@ class DeskRulesTests(unittest.TestCase):
         old = Evidence([seen(9, "OpenAI mandates safety approvals for jobs", "Bloomberg.com")])
         self.assertFalse(desk.trusted(story, old, NOW))
 
+    def test_a_name_that_only_contains_blog_or_official_is_not_a_wire(self):
+        self.assertFalse(editor.TIER1.search("Crypto Bloggers Daily"))
+        self.assertTrue(editor.TIER1.search("OpenAI Blog"))
+
     def test_off_topic_is_dropped_but_an_official_reset_is_not(self):
         self.assertIsNone(desk.rule_on(pick("SpaceX lands Starship"), ruling(keep=False, reason="off-topic"), Evidence(), NOW)[0])
         self.assertIsNone(desk.rule_on(pick("SpaceX lands Starship"), ruling(keep="false"), Evidence(), NOW)[0])
