@@ -32,7 +32,7 @@ OWN_REPORTING = re.compile(
     r"bleepingcomputer|the decoder|tom.?s hardware|testingcatalog|the register|venturebeat|\bwired\b|digitimes|ee ?times|the next web|thurrott|notebookcheck|financefeeds|neowin|ghacks|yonhap|"
     r"korea (?:herald|times|joongang)|9to5|android authority|engadget|economic times|economictimes|\bmint\b|livemint|"
     r"moneycontrol|business standard|businessline|cnbc.?tv18|marketwatch|barron|techmeme|techpowerup|servethehome|"
-    r"hacker news|securityweek|politico|new york times|washington post|guardian|\bbbc\b|al jazeera|fortune|"
+    r"openrouter|semafor|white house|federal register|hacker news|securityweek|politico|new york times|washington post|guardian|\bbbc\b|al jazeera|fortune|"
     r"business insider|github|changelog|artificial analysis|\bmetr\b|arc prize|simon willison", re.I)
 
 DESK_PROMPT = f"""You are the desk chief of a news wire with one reader: a finance student in India who follows AI models

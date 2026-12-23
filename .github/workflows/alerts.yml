@@ -265,6 +265,11 @@ jobs:
           LLM_API_URL: ${{ vars.LLM_API_URL }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_MODEL: ${{ vars.LLM_MODEL }}
+          # Backup models: unused until these secrets exist.
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_MODELS: ${{ vars.OPENROUTER_MODELS }}
+          CLOUDFLARE_AI_TOKEN: ${{ secrets.CLOUDFLARE_AI_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           NEWS_MAX_AGE_MINUTES: ${{ vars.NEWS_MAX_AGE_MINUTES }}
           HTTP_TIMEOUT: ${{ vars.HTTP_TIMEOUT }}
           FETCH_WORKERS: ${{ vars.FETCH_WORKERS }}

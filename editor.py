@@ -99,12 +99,49 @@ WORD = re.compile(r"[a-z0-9$%.]+")
 
 
 @dataclass(frozen=True)
+class Backup:
+    """A second model provider. It stays off until its key exists."""
+
+    name: str
+    api_url: str
+    token: str = field(repr=False)
+    models: tuple[str, ...] = ()
+
+
+# Free models with a context large enough for a full slate (about 20,000 tokens) and a JSON mode.
+OPENROUTER_BACKUP_MODELS = ("z-ai/glm-5.3:free", "prime-intellect/intellect-4:free", "google/gemma-4-31b-it:free")
+CLOUDFLARE_BACKUP_MODELS = ("@cf/openai/gpt-oss-120b",)
+
+
+def backups_from_env() -> tuple[Backup, ...]:
+    def value(name: str) -> str:
+        return (os.getenv(name) or "").strip()
+
+    def chosen(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(m.strip() for m in value(name).split(",") if m.strip()) or default
+
+    found = []
+    if value("OPENROUTER_API_KEY"):
+        # Only ":free" routes are accepted, so a typing mistake can never spend money.
+        models = tuple(m for m in chosen("OPENROUTER_MODELS", OPENROUTER_BACKUP_MODELS) if m.endswith(":free"))
+        if models:
+            found.append(Backup("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", value("OPENROUTER_API_KEY"), models))
+    account = value("CLOUDFLARE_ACCOUNT_ID")
+    if value("CLOUDFLARE_AI_TOKEN") and re.fullmatch(r"[0-9a-fA-F]{32}", account):
+        found.append(Backup(
+            "Cloudflare", f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1/chat/completions",
+            value("CLOUDFLARE_AI_TOKEN"), chosen("CLOUDFLARE_AI_MODELS", CLOUDFLARE_BACKUP_MODELS)))
+    return tuple(found)
+
+
+@dataclass(frozen=True)
 class EditorConfig:
     enabled: bool = True
     token: str = field(default="", repr=False)
     api_url: str = DEFAULT_API_URL
     models: tuple[str, ...] = DEFAULT_MODELS
     auto_models: bool = True
+    backups: tuple["Backup", ...] = ()  # other free providers, asked when every full Gemini model has failed
     min_score: int = 8
     max_per_run: int = 3
     max_per_day: int = 36
@@ -173,6 +210,7 @@ class EditorConfig:
             api_url=api_url,
             models=models,
             auto_models=auto_models,
+            backups=backups_from_env(),
             min_score=number("EDITOR_MIN_SCORE", 8, 5, 10),
             max_per_run=number("EDITOR_MAX_PER_RUN", 3, 1, 10),
             max_per_day=number("EDITOR_MAX_PER_DAY", 36, 1, 50),
@@ -1182,16 +1220,56 @@ def _call_openai_compatible(config: EditorConfig, model: str, system: str, user:
 _SMALL_MODEL = re.compile(r"(?:^|[-/])(?:lite|mini|nano)(?:$|[-/])")
 
 
+# Time kept for the backup providers and Gemini's small model when the full models are slow to fail.
+BACKUP_SHARE = 0.55
+
+
 def ask_model(
     config: EditorConfig, system: str, user: str, *,
     skip: frozenset[str] = frozenset(), on_failure: Callable[[str], None] | None = None,
     budget: float | None = None,
 ) -> tuple[str, dict]:
+    """Ask the full Gemini models, then any backup provider, and only then Gemini's small model."""
+    if not config.backups or not config.token:
+        return _ask_provider(config, system, user, skip=skip, on_failure=on_failure, budget=budget)
+    total = MODEL_TIME_BUDGET if budget is None else budget
+    deadline = time.monotonic() + total
+    errors = []
+    try:
+        return _ask_provider(config, system, user, skip=skip, on_failure=on_failure, budget=total * BACKUP_SHARE, sizes="full")
+    except ModelUnavailable as error:
+        errors.append(str(error))
+    for backup in config.backups:
+        left = deadline - time.monotonic()
+        if left < 25:
+            break
+        prefix = f"{backup.name}:"
+        other = replace(config, api_url=backup.api_url, token=backup.token, models=backup.models, auto_models=False, backups=())
+        try:
+            model, reply = _ask_provider(
+                other, system, user, skip=frozenset(m.removeprefix(prefix) for m in skip if m.startswith(prefix)),
+                on_failure=(lambda m, prefix=prefix: on_failure(prefix + m)) if on_failure else None, budget=left - 12)
+            LOG.info("Backup provider %s answered.", backup.name)
+            return prefix + model, reply
+        except ModelUnavailable as error:
+            errors.append(f"{backup.name} {error}")
+    try:
+        return _ask_provider(
+            config, system, user, skip=skip, on_failure=on_failure, budget=max(12.0, deadline - time.monotonic()), sizes="small")
+    except ModelUnavailable as error:
+        raise ModelUnavailable("; ".join([*errors, str(error)])) from None
+
+
+def _ask_provider(
+    config: EditorConfig, system: str, user: str, *,
+    skip: frozenset[str] = frozenset(), on_failure: Callable[[str], None] | None = None,
+    budget: float | None = None, sizes: str = "all",
+) -> tuple[str, dict]:
     if not config.token:
         raise ModelUnavailable("no LLM_API_KEY")
     deadline = time.monotonic() + (MODEL_TIME_BUDGET if budget is None else budget)
     models = list(config.models)
-    if config.auto_models and deadline - time.monotonic() > 25:
+    if config.auto_models and deadline - time.monotonic() > (25 if sizes != "small" else 10):
         listed = _listed_models(config)
         if listed:
             # "-latest" names share a listed model's daily allowance, so asking them too only costs time.
@@ -1202,6 +1280,10 @@ def ask_model(
         models = [m for m in models if m not in skip] + [m for m in models if m in skip]
     # A small model misjudges far more stories, so it is asked only after every full one has failed.
     models.sort(key=lambda m: bool(_SMALL_MODEL.search(m)))
+    if sizes != "all":
+        models = [m for m in models if bool(_SMALL_MODEL.search(m)) == (sizes == "small")]
+        if not models:
+            raise ModelUnavailable(f"no {sizes} model listed")
     call = _call_gemini if _is_gemini(config) else _call_openai_compatible
     last_error = "no model tried"
 
@@ -1802,7 +1884,7 @@ RULE_MONEY = re.compile(r"\$\s?(\d+(?:\.\d+)?)\s?(billion|bn|b\b|trillion|tn)", 
 TIER1 = _RX(r"reuters|bloomberg|wall street journal|\bwsj\b|financial times|\bft\b|\bcnbc\b|associated press|\bap news|"
             r"the information|nikkei|techcrunch|the verge|axios|ars technica|semianalysis|south china morning post|\bscmp\b|"
             r"trendforce|hugging face|aws news|federal reserve|bureau of labor|\bbea\b|\bsec\b|newsroom|"
-            r"\bofficial\b|\bblog\b|press release|investor relations|openai|anthropic|google|nvidia|microsoft")
+            r"white house|federal register|\bofficial\b|\bblog\b|press release|investor relations|openai|anthropic|google|nvidia|microsoft")
 LOW_TIER = _RX(r"富途|futu|marketscreener|inshorts|yugatech|dataconomy|arise|benzinga|investing\.com|seeking alpha|"
                r"motley fool|zacks|tipranks|gurufocus|stocktwits|msn|yahoo|ndtv|times now|news18|tradingkey|scconline|"
                r"smbtech|mashable|wccftech|globenewswire|accesswire|ein presswire|x: |reddit|medium|substack")
@@ -2049,12 +2131,15 @@ class EditorResult:
     note: str = ""
     raw: list = field(default_factory=list)
     reserves: list[Pick] = field(default_factory=list)  # good enough to send, held back only by the hourly cap
+    waiting: bool = False  # a mid-hour check that found nothing urgent and asked no model
     judged: list = field(default_factory=list)  # every headline this run settled, to skip next time
 
     @property
     def judge(self) -> str:
         if self.model:
             return self.model
+        if self.waiting:
+            return self.note
         if self.fallback:
             return f"built-in scorer (model unavailable: {self.note})"
         return "built-in scorer" if self.considered else "not needed"
@@ -2283,6 +2368,30 @@ def _apply_hourly_fill(
         result.judged.append(pick.candidate)
 
 
+MID_HOUR_MINUTES = 40
+
+
+def _urgent(item: Candidate, corroboration: dict[Candidate, list[str]]) -> bool:
+    """Worth a model request between two hourly runs: a lab's own launch, limit or outage notice, or a wide story."""
+    if is_official_reset_notice(item) or is_official_launch_post(item) or item.kind in {"status", "model", "macro"}:
+        return True
+    if item.role in {"official", "bench"} or (item.verified and not item.role):
+        return has_hard_facts(clean_title(item.title)) or bool(RULE_EVENT.search(item.title))
+    return len(corroboration.get(item, ())) >= WIDE_COVERAGE
+
+
+def _can_wait(
+    items: list[Candidate], corroboration: dict[Candidate, list[str]], memory: NewsMemory, last_run: str, now: datetime,
+) -> bool:
+    try:
+        gap = (now - datetime.fromisoformat(last_run)).total_seconds() / 60
+    except ValueError:
+        return False
+    if not 0 <= gap < MID_HOUR_MINUTES or not memory.sent_since(now.replace(minute=0, second=0, microsecond=0)):
+        return False  # an hour that has sent nothing yet always gets the full treatment
+    return not any(_urgent(item, corroboration) for item in items)
+
+
 def review(
     news: list[Candidate],
     memory: NewsMemory,
@@ -2312,6 +2421,10 @@ def review(
                              rejected=rejected, possible_updates=possible_updates, recent_hours=window,
                              corroboration=corroboration, fused_summaries=fused_summaries)
     result = EditorResult(considered=len(items), judged=items + collapsed + rejected)
+    if items and last_run and _can_wait(items, corroboration, memory, last_run, now):
+        # A mid-hour check: nothing here is urgent, so leave it all for the next full run and save the model request.
+        result.judged, result.note, result.waiting = [], "mid-hour check, nothing urgent", True
+        return result, items
     if not items:
         result.note = "no fresh headlines"
         _apply_hourly_fill(result, news, memory, config, now, already_sent)

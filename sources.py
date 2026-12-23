@@ -84,6 +84,26 @@ STATUS_FEEDS = (
     ("OpenAI Status", "https://status.openai.com/api/v2/incidents.json", "OpenAI"),
     ("Claude Status", "https://status.claude.com/api/v2/incidents.json", "Anthropic"),
 )
+# Outages here stop developers everywhere, so they are read whatever is on the watchlist.
+WEB_STATUS_FEEDS = (
+    ("GitHub Status", "https://www.githubstatus.com/api/v2/incidents.json"),
+    ("Cloudflare Status", "https://www.cloudflarestatus.com/api/v2/incidents.json"),
+)
+AWS_EVENTS_URL = "https://health.aws.amazon.com/public/currentevents"
+AZURE_STATUS_URL = "https://azure.status.microsoft/en-us/status/feed/"
+XAI_STATUS_URL = "https://status.x.ai/feed.xml"
+OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+BIS_RULES_URL = (
+    "https://www.federalregister.gov/api/v1/documents.json"
+    "?conditions[agencies][]=industry-and-security-bureau&order=newest&per_page=10"
+)
+# Labs whose appearance in OpenRouter's public catalogue is news. "openrouter" itself lists unnamed test models.
+OPENROUTER_LABS = {
+    "openai": "OpenAI", "anthropic": "Anthropic", "google": "Alphabet / Google", "x-ai": "xAI", "deepseek": "DeepSeek",
+    "qwen": "Alibaba", "moonshotai": "Moonshot AI", "z-ai": "Zhipu AI", "meta": "Meta", "meta-llama": "Meta",
+    "mistralai": "Mistral AI", "minimax": "MiniMax", "nvidia": "Nvidia", "microsoft": "Microsoft",
+    "thinkingmachines": "Thinking Machines Lab", "openrouter": "",
+}
 GCP_STATUS_FEED = (
     "Google Cloud Status",
     "https://status.cloud.google.com/en/feed.atom",
@@ -125,7 +145,15 @@ CURATED_FEEDS = (
     # Independent evaluators: a few posts a month, nearly all of them results.
     ("METR", "https://metr.org/feed.xml", "METR"),
     ("ARC Prize", "https://arcprize.org/feed.xml", "ARC Prize"),
+    # Added December 2026: they carried chip-bill and AI-safety stories the wire missed or got hours late.
+    ("The Information", "https://www.theinformation.com/feed", "The Information"),
+    ("Axios", "https://api.axios.com/feed/", "Axios"),
+    ("Semafor", "https://www.semafor.com/rss.xml", "Semafor"),
+    ("DigiTimes", "https://www.digitimes.com/rss/daily.xml", "DigiTimes"),
 )
+# Labs that are not on the watchlist by name but whose own news is always wanted.
+EXTRA_LAB_FEEDS = (("Mistral News", "https://mistral.ai/rss.xml", "Mistral AI"),)
+EXTRA_HF_ORGS = {"mistralai": "Mistral AI", "openai": "OpenAI", "MiniMaxAI": "MiniMax", "xai-org": "xAI"}
 OFFICIAL_MIRROR_FEEDS = (
     ("Anthropic News", "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_news.xml", "Anthropic"),
     ("Anthropic Research", "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_research.xml", "Anthropic"),
@@ -899,8 +927,141 @@ def fetch_major_incidents(now: datetime, *, name: str, url: str, entity: str, ti
             continue
         items.append(Candidate(
             title=_plain(title), url=f"https://{origin.hostname}/incidents/{identity}", source=name,
-            kind="status", entity=entity, verified=True, published_at=published, summary=impact,
+            kind="status", entity=entity, verified=True, published_at=published,
+            summary=" - ".join(part for part in (impact, _latest_status_note(incident)) if part),
             external_id=f"{origin.hostname}:{identity}",
+        ))
+    return items
+
+
+def _latest_status_note(incident: dict) -> str:
+    updates = incident.get("incident_updates")
+    latest = updates[0] if isinstance(updates, list) and updates and isinstance(updates[0], dict) else {}
+    return _plain(str(latest.get("body") or ""))[:400]
+
+
+def fetch_aws_events(now: datetime, *, url: str = AWS_EVENTS_URL, timeout: float = 10.0) -> list[Candidate]:
+    """Open AWS incidents of at least "performance issues" (2) or "disruption" (3) that began in the last day."""
+    response = _get(url, min(timeout, 8))
+    raw = response.content
+    events = json.loads(raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig"))
+    if not isinstance(events, list):
+        raise ValueError("AWS did not return an event list")
+    items = []
+    for event in events:
+        if not isinstance(event, dict) or str(event.get("status")) not in {"2", "3"}:
+            continue
+        try:
+            started = datetime.fromtimestamp(int(event["date"]), UTC)
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            continue
+        if not now - timedelta(hours=24) <= started <= now + timedelta(minutes=5):
+            continue
+        log = [row for row in event.get("event_log") or [] if isinstance(row, dict)]
+        note = _plain(str(max(log, key=lambda row: str(row.get("timestamp") or ""))["message"] or "")) if log and all(
+            "message" in row for row in log) else ""
+        region, service = _plain(str(event.get("region_name") or "")), _plain(str(event.get("service_name") or ""))
+        problem = _plain(str(event.get("summary") or "operational issue"))
+        items.append(Candidate(
+            title=f"AWS outage: {problem} for {service or 'several services'}{f' in {region}' if region else ''}",
+            url="https://health.aws.amazon.com/health/status", source="AWS Status", kind="status", entity="Amazon",
+            verified=True, published_at=started, summary=note[:600],
+            external_id=f"aws:{str(event.get('arn') or '')[-120:]}",
+        ))
+    return items
+
+
+def fetch_status_rss(
+    now: datetime, *, name: str, url: str, entity: str, timeout: float, http_cache: object | None = None,
+) -> list[Candidate]:
+    """Open incidents from a status page that only offers RSS. One incident listed per product counts once."""
+    response = _get_conditional(url, min(timeout, 8), now=now, http_cache=http_cache)
+    if response is None:
+        return []
+    items, seen = [], set()
+    for entry in _feeds_entries(response)[:60]:
+        published = _entry_time(entry)
+        title, note = _plain(entry.get("title", "")), _plain(entry.get("summary", ""))
+        if not title or published is None or not now - timedelta(hours=24) <= published <= now + timedelta(minutes=5):
+            continue
+        if re.search(r"status:\s*(?:resolved|completed|scheduled)|severity:\s*(?:info|maintenance|none)", note, re.I):
+            continue
+        problem = re.sub(r"^\[[^\]]*\]\s*", "", title)
+        if problem.lower() in seen:
+            continue
+        seen.add(problem.lower())
+        link = entry.get("link", "")
+        items.append(Candidate(
+            title=f"{name.removesuffix(' Status')} outage: {problem}", url=link if _http_url(link) else url, source=name,
+            kind="status", entity=entity, verified=True, published_at=published, summary=note[:600],
+            external_id=entry.get("id", "") or f"{name}:{problem}",
+        ))
+    return items
+
+
+def _per_million(value: object) -> str:
+    try:
+        price = float(value) * 1_000_000
+    except (TypeError, ValueError):
+        return ""
+    return f"${price:.2f}".removesuffix(".00") if price > 0 else ""
+
+
+def fetch_openrouter_models(now: datetime, *, url: str = OPENROUTER_MODELS_URL, timeout: float = 10.0) -> list[Candidate]:
+    """Models that followed labs have just added to OpenRouter's public catalogue, sometimes before the announcement."""
+    payload = _get(url, timeout).json()
+    models = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(models, list):
+        raise ValueError("OpenRouter did not return a model list")
+    items = []
+    for model in models:
+        slug = str(model.get("id") or "") if isinstance(model, dict) else ""
+        lab, _, short = slug.partition("/")
+        # ":free" and ":batch" are cheaper routes to the same model, and "~" marks an alias that moves.
+        if not short or ":" in slug or lab not in OPENROUTER_LABS or not re.fullmatch(r"[A-Za-z0-9._/-]+", slug):
+            continue
+        try:
+            created = datetime.fromtimestamp(int(model["created"]), UTC)
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            continue
+        if not now - timedelta(hours=48) <= created <= now + timedelta(minutes=5):
+            continue
+        pricing = model.get("pricing") if isinstance(model.get("pricing"), dict) else {}
+        cost = [_per_million(pricing.get("prompt")), _per_million(pricing.get("completion"))]
+        size = model.get("context_length")
+        facts = [f"{size:,}-token context" if isinstance(size, int) and size > 0 else "",
+                 f"{cost[0]} per million input tokens and {cost[1]} per million output tokens" if all(cost) else ""]
+        name = _plain(str(model.get("name") or short))
+        items.append(Candidate(
+            title=f"{name.replace(': ', ' ', 1)} is now available on OpenRouter", url=f"https://openrouter.ai/{slug}",
+            source="OpenRouter", kind="model", entity=OPENROUTER_LABS[lab], verified=True, published_at=created,
+            summary=" ".join(part for part in (
+                f"Listed with a {', '.join(f for f in facts if f)}." if any(facts) else "",
+                _plain(str(model.get("description") or ""))[:500]) if part),
+            external_id=f"openrouter:{slug}",
+        ))
+    return items
+
+
+def fetch_bis_rules(now: datetime, *, url: str = BIS_RULES_URL, timeout: float = 10.0) -> list[Candidate]:
+    """US export-control rules as published: entity-list additions and chip rules, from the Federal Register."""
+    payload = _get(url, timeout).json()
+    rows = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("The Federal Register did not return a document list")
+    items = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("type") not in {"Rule", "Proposed Rule"}:
+            continue
+        # The day's issue comes out at 8:45 in Washington.
+        published = _iso_datetime(f"{row.get('publication_date')}T13:45:00+00:00")
+        title, link = _plain(str(row.get("title") or "")), str(row.get("html_url") or "")
+        if not title or not _http_url(link) or published is None or published > now + timedelta(minutes=5):
+            continue
+        items.append(Candidate(
+            title=f"US Commerce Department {'proposes' if row['type'] == 'Proposed Rule' else 'publishes'} export rule: {title}",
+            url=link, source="Federal Register", kind="regulator", entity="AI Policy", verified=True, published_at=published,
+            summary=_plain(str(row.get("abstract") or ""))[:1500], external_id=f"fr:{row.get('document_number')}",
         ))
     return items
 
@@ -3030,11 +3191,14 @@ X_TIMELINE_WORKERS = 6
 X_EMBED_URL = "https://syndication.twitter.com/srv/timeline-profile/screen-name/{account}"
 # X's own embed service allows about 30 reads a window from one address, so it backs up the accounts that matter most.
 X_EMBED_MAX_READS = 24
-X_TIMELINE_ROUNDS = 5
+X_TIMELINE_ROUNDS = 8
 X_TIMELINE_ROUND_PAUSE = 7.0
-X_TIMELINE_BUDGET_SECONDS = 60.0
+X_TIMELINE_BUDGET_SECONDS = 75.0
+# An account unread for this long is asked for in every round, whatever its rank.
+X_OVERDUE_HOURS = 2.5
+_X_READ_LOG = "x-timelines:last-read"
 # Kept back from the retry rounds, or a slow API would leave the embed fallback no time to run.
-X_EMBED_RESERVE_SECONDS = 20.0
+X_EMBED_RESERVE_SECONDS = 8.0
 _X_ROLE_ORDER = {"official": 0, "tracker": 1, "bench": 2, "staff": 3, "analyst": 4}
 _X_EMBED_DATA_RE = re.compile(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.S)
 _X_LINK_RE = re.compile(r"https?://\S+|\bpic\.(?:x|twitter)\.com/\S+", re.I)
@@ -3200,17 +3364,26 @@ def _bluesky_posts(payload: object, handle: str, now: datetime, window_hours: fl
 
 def fetch_x_timelines(
     now: datetime, *, accounts: tuple[str, ...], timeout: float, window_hours: float = 14.0,
+    http_cache: object | None = None,
 ) -> list[Candidate]:
     """Recent original posts from followed X accounts, with no key.
 
     FxTwitter's public API is read first. Since December 2026 any one read may fail (FxEmbed issue 2850), so
     accounts are retried in rounds; whatever is still missing falls back to X's own embed service, most
-    important first, until that says stop. A poll that misses an account is made good by a later one.
+    important first, until that says stop. A poll that misses an account is made good by a later one: the last read
+    of each account is remembered, and the ones that have waited longest go first.
     """
     deadline = time.monotonic() + X_TIMELINE_BUDGET_SECONDS
     api_deadline = deadline - X_EMBED_RESERVE_SECONDS
     timeout = min(timeout, 10)
-    pending = sorted(accounts, key=lambda handle: _X_ROLE_ORDER.get(X_TIMELINES[handle][1], 9))
+    last_read = _x_read_log(http_cache)
+    waited = {handle: _hours_since(last_read.get(handle), now) for handle in accounts}
+
+    def overdue(handle: str) -> bool:
+        return handle in last_read and waited[handle] >= X_OVERDUE_HOURS
+
+    pending = sorted(
+        accounts, key=lambda handle: (not overdue(handle), _X_ROLE_ORDER.get(X_TIMELINES[handle][1], 9), -waited[handle]))
     items: list[Candidate] = []
     served: set[str] = set()
 
@@ -3230,7 +3403,8 @@ def fetch_x_timelines(
             missing = [
                 handle for handle in pending
                 # After two tries only the accounts that break news are asked again, to go easy on a free service.
-                if handle not in served and (round_number < 2 or _X_ROLE_ORDER.get(X_TIMELINES[handle][1], 9) <= 2)
+                if handle not in served and (
+                    round_number < 2 or overdue(handle) or _X_ROLE_ORDER.get(X_TIMELINES[handle][1], 9) <= 2)
             ]
             if not missing:
                 break
@@ -3281,7 +3455,34 @@ def fetch_x_timelines(
     )
     if not served:
         raise last_error or ValueError("No X timeline could be read")
+    longest = max((waited[handle] for handle in pending if handle not in served and handle in last_read), default=0.0)
+    if longest >= X_OVERDUE_HOURS:
+        LOG.info("X timelines: the longest unread account has waited %.0f hours.", longest)
+    _save_x_read_log(http_cache, {**last_read, **{handle: now.isoformat() for handle in served}}, now)
     return items
+
+
+def _hours_since(stamp: str | None, now: datetime) -> float:
+    read = _iso_datetime(stamp)
+    return max(0.0, (now - read).total_seconds() / 3600) if read else 0.0
+
+
+def _x_read_log(http_cache: object | None) -> dict[str, str]:
+    """When each account was last read. A missing or damaged log only costs the ordering."""
+    try:
+        log = json.loads(http_cache.get_feed_cache_entry(_X_READ_LOG)[2])
+        return {handle: stamp for handle, stamp in log.items() if handle in X_TIMELINES and isinstance(stamp, str)}
+    except Exception:
+        return {}
+
+
+def _save_x_read_log(http_cache: object | None, log: dict[str, str], now: datetime) -> None:
+    if http_cache is None:
+        return
+    try:
+        http_cache.set_feed_cache(_X_READ_LOG, "log", "", now, body=json.dumps(log), content_type="application/json")
+    except Exception as error:
+        LOG.debug("Could not save the X read log (%s).", type(error).__name__)
 
 
 def fetch_rss_bridge(now: datetime, *, platform: str, account: str, url: str,
@@ -3832,7 +4033,8 @@ def get_sources(settings: Settings, *, http_cache: object | None = None, record_
     )
     if enabled and handles:
         # The slowest source by far (its retries are spaced out), so it starts first.
-        sources.insert(0, ("X timelines", partial(fetch_x_timelines, accounts=handles, timeout=timeout)))
+        sources.insert(0, (
+            "X timelines", partial(fetch_x_timelines, accounts=handles, timeout=timeout, http_cache=http_cache)))
         sources.extend(
             (name, partial(fetch_official_rss, name=publisher, url=url, entity="", timeout=timeout, verified=False, http_cache=http_cache))
             for name, url, publisher in CURATED_FEEDS
@@ -3842,6 +4044,29 @@ def get_sources(settings: Settings, *, http_cache: object | None = None, record_
             "Hacker News",
             partial(fetch_hacker_news, url=HACKER_NEWS_URL, timeout=timeout),
         ))
+        sources.append(("OpenRouter models", partial(fetch_openrouter_models, timeout=timeout)))
+        sources.append(("xAI Status", partial(
+            fetch_status_rss, name="xAI Status", url=XAI_STATUS_URL, entity="xAI", timeout=timeout, http_cache=http_cache)))
+        sources.extend(
+            (name, partial(fetch_major_incidents, name=name, url=url, entity="", timeout=timeout))
+            for name, url in WEB_STATUS_FEEDS
+        )
+        sources.extend(
+            (name, partial(fetch_official_rss, name=name, url=url, entity=entity, timeout=timeout, http_cache=http_cache))
+            for name, url, entity in EXTRA_LAB_FEEDS
+        )
+        sources.extend(
+            (f"Hugging Face: {org}", partial(fetch_hugging_face, org=org, entity=entity, timeout=timeout, http_cache=http_cache))
+            for org, entity in EXTRA_HF_ORGS.items()
+        )
+    if "Amazon" in enabled:
+        sources.append(("AWS Status", partial(fetch_aws_events, timeout=timeout)))
+    if "Microsoft" in enabled:
+        sources.append(("Azure Status", partial(
+            fetch_status_rss, name="Azure Status", url=AZURE_STATUS_URL, entity="Microsoft", timeout=timeout,
+            http_cache=http_cache)))
+    if "AI Policy" in enabled:
+        sources.append(("BIS export rules", partial(fetch_bis_rules, timeout=timeout)))
     sources.extend(
         (f"Hugging Face: {org}", partial(fetch_hugging_face, org=org, entity=entity, timeout=timeout, http_cache=http_cache))
         for org, entity in HF_ORGS.items()

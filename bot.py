@@ -2146,7 +2146,7 @@ def run_editor(
             else:
                 delivered += 1
 
-        if not dry_run and not result.fallback:
+        if not dry_run and not result.fallback and not result.waiting:
             memory.mark_screened(
                 (key for item in result.judged for key in _editor.candidate_keys(item) if key not in failed_keys),
                 now,
