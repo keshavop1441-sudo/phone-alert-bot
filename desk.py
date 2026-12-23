@@ -228,9 +228,34 @@ def _first_day(value: object) -> datetime | None:
         return None
 
 
-def rule_on(pick, verdict: dict | None, facts: Evidence, now: datetime) -> tuple[object | None, str]:
+def backed_as_old(pick, facts: Evidence, sent: list, now: datetime) -> bool:
+    """An alert already sent, or a dated earlier report that is more than a plan or rumour, covers this story."""
+    mine, headline = _tokens(pick), ed.title_tokens(pick.headline)
+    if any(ed.same_event(mine, story.tokens, pick.entity, story.entity) for story in sent):
+        return True
+    cutoff = now - timedelta(hours=STALE_HOURS)
+    for report in facts.reports:
+        theirs = ed.title_tokens(report.title)
+        shared = len(mine & theirs)
+        if report.at < cutoff and shared >= 4 and shared >= 0.5 * min(len(headline), len(theirs)) and not ed.RULE_WEAK.search(report.title):
+            return True
+    return False
+
+
+def _claims_old(verdict: dict, now: datetime) -> bool:
+    first = _first_day(verdict.get("first_reported"))
+    return bool(re.match(r"stale|repeat", str(verdict.get("reason") or ""), re.I)) or (
+        first is not None and first.date() < (now - timedelta(hours=STALE_HOURS)).date())
+
+
+def rule_on(
+    pick, verdict: dict | None, facts: Evidence, now: datetime, *, sent: list = (), small_model: bool = False,
+) -> tuple[object | None, str]:
     """The story as it should be sent, or None with the reason it was dropped."""
     item = pick.candidate
+    if verdict is not None and small_model and _claims_old(verdict, now) and not backed_as_old(pick, facts, sent, now):
+        # The small model calls same-day news stale without evidence, so then the built-in rules decide.
+        verdict = None
     reset = ed.is_official_reset_notice(item)
     if verdict is None:
         if already_old(pick, facts, now):
@@ -300,7 +325,8 @@ def check(
     for index, (story, facts) in enumerate(zip(stories, evidence), 1):
         if len(kept) >= len(picks):
             break
-        final, reason = rule_on(story, verdicts.get(f"P{index}"), facts, now)
+        final, reason = rule_on(story, verdicts.get(f"P{index}"), facts, now, sent=sent,
+                                small_model=bool(ed._SMALL_MODEL.search(judge)))
         if final is None:
             dropped.append((story, reason))
         else:

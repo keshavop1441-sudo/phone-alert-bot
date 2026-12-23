@@ -129,6 +129,20 @@ class DeskCheckTests(unittest.TestCase):
         ask.assert_not_called()
         self.assertEqual((len(kept), model), (1, ""))
 
+    def test_the_small_model_must_back_up_a_stale_verdict(self):
+        """In the replay of 23 December it dropped S&P's Nvidia cut and Mistral's new plan as stale on the same day."""
+        rating = pick("S&P cuts Nvidia's credit rating as shares fall 4%", entity="Nvidia", why="It cited governance risk.")
+        rumours = Evidence([seen(28, "Nvidia May Get A Credit Rating Cut Amid Governance Issues"),
+                            seen(14, "Nvidia's credit default swaps rise over 290% as S&P weighs AA rating cut")])
+        stale = ruling(keep=False, reason="stale", first_reported="2026-12-09")
+        self.assertIsNone(desk.rule_on(rating, stale, rumours, NOW)[0])  # a full model is believed
+        self.assertIsNotNone(desk.rule_on(rating, stale, rumours, NOW, small_model=True)[0])
+        plant = pick("SK Hynix drops $45 billion US NAND fab plan amid market uncertainty", entity="SK Hynix", why="It cited demand.")
+        old = Evidence([seen(19, "SK Hynix Drops $45 Billion NAND Factory Plan in Upstate New York")])
+        self.assertIsNone(desk.rule_on(plant, stale, old, NOW, small_model=True)[0])
+        off = ruling(keep=False, reason="off-topic")
+        self.assertIsNone(desk.rule_on(rating, off, rumours, NOW, small_model=True)[0])
+
     def test_a_failed_lookup_does_not_lose_the_story(self):
         def broken(_query):
             raise RuntimeError("search down")
