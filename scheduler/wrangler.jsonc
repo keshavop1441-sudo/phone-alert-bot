@@ -6,8 +6,7 @@
   "preview_urls": false,
   "triggers": {
     "crons": [
-      "28 * * * *",
-      "58 14-19 * * MON-FRI"
+      "11,41 * * * *"
     ]
   },
   "observability": {

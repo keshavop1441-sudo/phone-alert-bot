@@ -69,6 +69,13 @@ class TopicTests(unittest.TestCase):
         self.assertEqual(editor.off_topic(post), "")
 
 
+class RepeatTests(unittest.TestCase):
+    def test_congress_passing_the_chip_bill_was_the_same_event_as_the_house_vote(self):
+        self.assertTrue(editor.same_event(
+            editor.title_tokens("The U.S. Congress has approved stricter export controls on AI chips following the Nvidia scandal"),
+            editor.title_tokens("House Votes 331-0 to Restrict Chip Exports After Nvidia Scandal"), "Nvidia", "US Senate"))
+
+
 class CoverageTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
