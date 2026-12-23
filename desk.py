@@ -220,6 +220,23 @@ def trusted(pick, facts: Evidence, now: datetime, others_needed: int = 3) -> boo
     return len(others) >= others_needed
 
 
+def _confirmed(pick, facts: Evidence, now: datetime) -> bool:
+    """A reliable outlet carries this very story, not just something else about the same company."""
+    mine = _tokens(pick)
+    return any(
+        (ed.TIER1.search(r.source) or OWN_REPORTING.search(r.source)) and r.at >= now - timedelta(hours=48)
+        and len(mine & ed.title_tokens(r.title)) >= 3 and not _NOT_YET.search(r.title)
+        for r in facts.reports
+    )
+
+
+def _as_leak(pick, facts: Evidence, now: datetime):
+    """What only a leak watcher has seen goes out labelled as a leak."""
+    if pick.candidate.role != "tracker" or pick.category == "Leak" or _confirmed(pick, facts, now):
+        return pick
+    return replace(pick, category="Leak", headline=ed._short("Leak: " + pick.headline, ed.HEADLINE_MAX_CHARS))
+
+
 def _first_day(value: object) -> datetime | None:
     match = re.search(r"\d{4}-\d{2}-\d{2}", str(value or ""))
     try:
@@ -296,7 +313,7 @@ def rule_on(
             return None, "stale: reported earlier"
         if not (pick.why or facts.article or (item.summary or "").strip()) and not reset and item.role != "official":
             return None, "thin: nothing to explain it with"
-        return (pick, "") if trusted(pick, facts, now) else (None, "unconfirmed: only a small site has it")
+        return (_as_leak(pick, facts, now), "") if trusted(pick, facts, now) else (None, "unconfirmed: only a small site has it")
     if not keep and not reset:
         return None, str(verdict.get("reason") or "dropped")[:80]
     first = _first_day(verdict.get("first_reported"))
@@ -307,7 +324,9 @@ def rule_on(
         return None, "unconfirmed: only a small site has it"
     material = _material(pick, facts)
     category = next((c for c in ed.CATEGORIES if c.lower() == str(verdict.get("category") or "").strip().lower()), pick.category)
-    if pick.category == "Leak" and category != "Leak" and item.role not in {"official", "staff", "bench"} and not any(
+    if item.role == "tracker" and not _confirmed(pick, facts, now):
+        category = "Leak"
+    elif pick.category == "Leak" and category != "Leak" and item.role not in {"official", "staff", "bench"} and not any(
         ed.TIER1.search(r.source) or OWN_REPORTING.search(r.source) for r in facts.reports
     ):
         category = "Leak"  # nobody reliable has confirmed it, so the label stays

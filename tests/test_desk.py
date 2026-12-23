@@ -155,6 +155,17 @@ class DeskCheckTests(unittest.TestCase):
         again = pick("Nvidia may get a credit rating cut from S&P", entity="Nvidia", why="It cited governance risk.")
         self.assertIsNone(desk.rule_on(again, stale, Evidence([rumour]), NOW)[0])  # the same rumour, rerun
 
+    def test_what_only_a_leak_watcher_saw_is_labelled_a_leak(self):
+        """Sent on 23 December as plain fact, from TestingCatalog alone."""
+        title = "xAI offers Grok Bot usage limit resets in exchange for training data sharing"
+        story = pick(title, source="X @testingcatalog", entity="xAI", role="tracker", category="Limits", why="A notice in the app says so.")
+        unrelated = seen(0.5, "xAI raises $20 billion from investors")
+        for verdict in (ruling(category="Limits", why="A notice in the app says so."), None):
+            sent, _ = desk.rule_on(story, verdict, Evidence([unrelated]), NOW)
+            self.assertEqual((sent.category, sent.headline), ("Leak", "Leak: " + title))
+            confirmed, _ = desk.rule_on(story, verdict, Evidence([seen(0.2, "xAI gives Grok Bot limit resets for data sharing")]), NOW)
+            self.assertEqual((confirmed.category, confirmed.headline), ("Limits", title))
+
     def test_the_small_models_other_refusals_stand_whatever_date_it_gives(self):
         story = pick("Nvidia signs a supply deal with Samsung", entity="Nvidia", why="It covers memory.")
         for reason in ("off-topic", "unconfirmed", "thin"):
