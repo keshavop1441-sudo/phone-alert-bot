@@ -51,6 +51,7 @@ from notifier import (
     _select_best_detail,
     _target_already_explained,
 )
+import desk as _desk
 import editor as _editor
 import sources as _sources
 from sources import get_sources
@@ -1915,6 +1916,16 @@ def _article_lead(url: str, timeout: float) -> str:
     return _sources.fetch_article_context(link, timeout)
 
 
+# The hosted poll is stopped at five minutes, so everything before sending has to fit well inside that.
+RUN_SECONDS = 255.0
+
+
+def _desk_article(url: str) -> str:
+    """More of the article than the first pass reads: enough to explain the story and to find dates in it."""
+    link = _editor_link(url)
+    return "" if _is_google_news_article_url(link) else _sources.fetch_article_context(link, 6.0, 2600)
+
+
 def _with_article_detail(pick, timeout: float):
     """A chosen story that is still a bare headline gets the article's own opening, so the alert says more."""
     candidate = pick.candidate
@@ -1941,8 +1952,10 @@ def _write_editor_summary(lines: list[str]) -> None:
 
 def run_editor(
     settings: Settings, records: list, successes: int, total: int, now: datetime, *, dry_run: bool,
+    started: float | None = None,
 ) -> int:
     """Pick the few important tech and finance stories, send them, and remember them."""
+    started = monotonic() if started is None else started
     config = _editor.EditorConfig.from_env()
     news = [r for r in records if isinstance(r, Candidate) and _valid_link(r.url)]
     events = [r for r in records if isinstance(r, EarningsEvent)]
@@ -2085,6 +2098,20 @@ def run_editor(
 
         result, items = _editor.review(news, memory, config, now, already_sent=old_bot_sent)
         picks = result.picks
+        dropped: list = []
+        if config.token and picks:
+            picks, dropped, desk_model = _desk.check(
+                picks, result.reserves, memory.recent(now, _editor.PROMPT_SENT_HOURS), config, now,
+                search=_sources.search_news, read=_desk_article,
+                seconds_left=RUN_SECONDS - (monotonic() - started),
+                skip=frozenset(_editor._known_failed(memory)),
+            )
+            for story, reason in dropped:
+                LOG.info("Desk check dropped %s: %s (%s).", story.entity, story.headline, reason)
+            LOG.info("Desk check by %s: %d kept, %d dropped.", desk_model or "built-in rules", len(picks), len(dropped))
+            settled = {id(item) for item in result.judged}
+            result.judged.extend(
+                p.candidate for p in [*(story for story, _reason in dropped), *picks] if id(p.candidate) not in settled)
         if hasattr(_sources, "fetch_article_context"):
             picks = [_with_article_detail(pick, 4.0) for pick in picks]
         if result.fallback:
@@ -2141,6 +2168,7 @@ def run_editor(
         f"New headlines judged: {result.considered}",
         f"Judged by: {result.judge}",
         *[f"Picked {p.score}/10 — {p.entity}: {p.headline}" for p in picks],
+        *[f"Dropped at the desk check — {p.entity}: {p.headline} ({reason})" for p, reason in dropped],
         f"Sent: {delivered}",
         f"Delivery errors: {errors}",
     ])
@@ -2162,6 +2190,7 @@ def run_once(
 def _run_once(
     settings: Settings, clock: datetime, now: datetime | None, *, dry_run: bool, with_llm: bool,
 ) -> int:
+    started = monotonic()
     records, successes, total = collect(settings, clock, dry_run=dry_run)
     counts = DeliveryCounts()
     if not successes:
@@ -2170,7 +2199,7 @@ def _run_once(
         return 1
     check_time = now or utc_now()
     if _editor.EditorConfig.from_env().enabled:
-        return run_editor(settings, records, successes, total, check_time, dry_run=dry_run)
+        return run_editor(settings, records, successes, total, check_time, dry_run=dry_run, started=started)
     news = [record for record in records if isinstance(record, Candidate) and _valid_link(record.url)]
     events = [record for record in records if isinstance(record, EarningsEvent)]
     allowed_entities = frozenset(settings.enabled_entities)

@@ -774,6 +774,12 @@ def _promote_release_note_title(title: str, summary: str) -> str:
     return title
 
 
+def search_news(query: str, timeout: float = 8.0) -> list[Candidate]:
+    """One plain Google News search, used to see when a story was first reported."""
+    response = _gnews_get(timeout, {"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"})
+    return _rss_candidates(response, "Google News: search")
+
+
 def _rss_candidates(response: requests.Response, source: str, *, kind="news", entity="",
                     verified=False, limit=100) -> list[Candidate]:
     items = []
@@ -2116,7 +2122,7 @@ def _is_public_article_url(url: str) -> bool:
     return True
 
 
-def fetch_article_context(url: str, timeout: float = 4.0) -> str:
+def fetch_article_context(url: str, timeout: float = 4.0, limit: int = 900) -> str:
     """Fetch a compact lead excerpt (meta description + opening paragraphs) for thin-summary articles."""
     if not isinstance(url, str) or not _http_url(url):
         return ""
@@ -2127,7 +2133,8 @@ def fetch_article_context(url: str, timeout: float = 4.0) -> str:
         or host.endswith((".localhost", ".local", ".internal", ".invalid", ".test"))
     ):
         return ""
-    cached = _cache_get(_article_context_cache, url)
+    key = url if limit == 900 else f"{url}#{limit}"
+    cached = _cache_get(_article_context_cache, key)
     if cached is not _CACHE_MISS:
         return cached if isinstance(cached, str) else ""
     excerpt = ""
@@ -2183,12 +2190,12 @@ def fetch_article_context(url: str, timeout: float = 4.0) -> str:
                 if any(para[:60].lower() in existing.lower() or existing[:60].lower() in para.lower() for existing in parts):
                     continue
                 parts.append(para)
-                if len(parts) >= 3 or sum(len(p) for p in parts) >= 750:
+                if (limit <= 900 and len(parts) >= 3) or sum(len(p) for p in parts) >= limit - 150:
                     break
-            excerpt = " ".join(parts)[:900].strip()
+            excerpt = " ".join(parts)[:limit].strip()
     except Exception:
         excerpt = ""
-    _cache_set(_article_context_cache, url, excerpt)
+    _cache_set(_article_context_cache, key, excerpt)
     return excerpt
 
 

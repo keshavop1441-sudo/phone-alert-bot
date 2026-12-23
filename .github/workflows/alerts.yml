@@ -18,6 +18,10 @@ on:
         description: Use the external timer runtime limit
         type: boolean
         default: false
+      desk_replay:
+        description: With dry_run, replay past alerts through the desk check instead of reading the feeds
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -53,13 +57,14 @@ jobs:
 
       - name: Run tests and check public feeds
         env:
+          DESK_REPLAY: ${{ inputs.desk_replay }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_API_URL: ${{ vars.LLM_API_URL }}
           LLM_MODEL: ${{ vars.LLM_MODEL }}
         shell: bash
         run: |
           python -m unittest discover -s tests
-          python bot.py --once --dry-run
+          if [ "$DESK_REPLAY" = "true" ]; then python desk_replay.py; else python bot.py --once --dry-run; fi
 
   poll:
     if: >-

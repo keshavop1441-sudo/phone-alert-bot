@@ -861,10 +861,11 @@ What he follows, in order:
    DRAM / NAND / HBM contract, spot price, or market-share moves; export controls on chips.
 3. His watchlist: Amazon (AMZN), SanDisk (SNDK), Micron (MU), Marksans Pharma (India). Hard news about these
    (results, guidance, filings, deals, regulator action, big price moves with a stated cause) scores 8+.
-4. Big Tech: Microsoft, Alphabet/Google, Amazon, Meta, Apple, Alibaba, Tesla, SpaceX.
+4. Big Tech: Microsoft, Alphabet/Google, Amazon, Meta, Apple, Alibaba, Tesla. SpaceX only for its AI business, an IPO
+   or a deal, never for rockets or satellites.
 5. Macro and politics that move tech or markets: Fed / ECB / RBI / BoJ decisions, US CPI / PCE / jobs prints, India
    CPI / GDP, tariffs, sanctions, export controls, antitrust, AI law, major IPOs, large tech M&A, extreme index moves,
-   bank or fund failures, major cyberattacks and cloud outages.
+   bank or fund failures, and cyberattacks or outages that hit a major AI service or cloud (not one software firm).
 
 Every alert needs a CONCRETE NEW FACT stated in the item itself: a number (rate, price, revenue, deal value,
 benchmark score, market share, % move, limit), a decision (ruling, approval, ban, rate decision), a filing (8-K, 10-Q,
@@ -894,6 +895,7 @@ REJECT (score 1-5), however big the name in it:
 - US domestic politics and routine agency personnel votes: confirmations, nominee rejections, hearings, partisan fights,
   or leadership vacancies at US agencies (FTC, SEC, CFPB, CFTC, FCC) UNLESS the action directly enacts a concrete rule,
   export control, tariff, antitrust order, or market-moving policy affecting global tech, chips, AI, or markets.
+- Space launches, school and education policy, a lab's internal process, and benchmarks few people follow.
 - Trivial product tweaks (a menu change, a patch version with small fixes, "now in X more countries"), awards, hires
   below CEO level, small partnerships.
 - Stale news: anything that happened more than a day before the current time, or an anniversary or recap. The age shown
@@ -908,7 +910,7 @@ Score each item 1-10:
 - 8: other important concrete news on the topics above: a major product launch, a strong leak with named
   evidence, a notable benchmark result, a $500M+ AI or chip deal or funding round, earnings and guidance, a court ruling
   or regulator action, a memory-price move, a material SEC filing.
-- 7: one concrete new fact on these topics that a wire can carry when the hour has no 8-10.
+- 7: one concrete new fact on these topics that he would be glad to know today. Never lift a weak item to 7 to fill an hour.
 - 6 or less: minor, niche, off topic, or thin. Do not return it.
 
 Rules:
@@ -1108,10 +1110,11 @@ _SMALL_MODEL = re.compile(r"(?:^|[-/])(?:lite|mini|nano)(?:$|[-/])")
 def ask_model(
     config: EditorConfig, system: str, user: str, *,
     skip: frozenset[str] = frozenset(), on_failure: Callable[[str], None] | None = None,
+    budget: float | None = None,
 ) -> tuple[str, dict]:
     if not config.token:
         raise ModelUnavailable("no LLM_API_KEY")
-    deadline = time.monotonic() + MODEL_TIME_BUDGET
+    deadline = time.monotonic() + (MODEL_TIME_BUDGET if budget is None else budget)
     models = list(config.models)
     if config.auto_models and deadline - time.monotonic() > 25:
         listed = _listed_models(config)
@@ -1230,6 +1233,7 @@ class Pick:
     why: str
     update: bool
     source_summary: str = ""
+    checked: bool = False  # the desk check wrote this and tied its numbers to the article
 
 
 def _short(text: str, limit: int) -> str:
@@ -1620,6 +1624,8 @@ def _post_prose(text: str) -> str:
 
 
 def _grounded(pick: Pick) -> Pick:
+    if pick.checked:
+        return pick
     extra_summary = pick.source_summary or ""
     source = f"{pick.candidate.title} {pick.candidate.summary} {extra_summary}"
     headline, why = pick.headline, _clean_why(pick.headline, pick.why)
@@ -1710,7 +1716,7 @@ RULE_MONEY = re.compile(r"\$\s?(\d+(?:\.\d+)?)\s?(billion|bn|b\b|trillion|tn)", 
 TIER1 = _RX(r"reuters|bloomberg|wall street journal|\bwsj\b|financial times|\bft\b|\bcnbc\b|associated press|\bap news|"
             r"the information|nikkei|techcrunch|the verge|axios|ars technica|semianalysis|south china morning post|\bscmp\b|"
             r"trendforce|hugging face|aws news|federal reserve|bureau of labor|\bbea\b|\bsec\b|newsroom|"
-            r"official|blog|press release|investor relations|openai|anthropic|google|nvidia|microsoft")
+            r"\bofficial\b|\bblog\b|press release|investor relations|openai|anthropic|google|nvidia|microsoft")
 LOW_TIER = _RX(r"富途|futu|marketscreener|inshorts|yugatech|dataconomy|arise|benzinga|investing\.com|seeking alpha|"
                r"motley fool|zacks|tipranks|gurufocus|stocktwits|msn|yahoo|ndtv|times now|news18|tradingkey|scconline|"
                r"smbtech|mashable|wccftech|globenewswire|accesswire|ein presswire|x: |reddit|medium|substack")
@@ -1905,6 +1911,7 @@ class EditorResult:
     fallback: bool = False  # the model was configured but failed; items stay open for the next run
     note: str = ""
     raw: list = field(default_factory=list)
+    reserves: list[Pick] = field(default_factory=list)  # good enough to send, held back only by the hourly cap
     judged: list = field(default_factory=list)  # every headline this run settled, to skip next time
 
     @property
@@ -2252,5 +2259,9 @@ def review(
     held_ids = lite_held | {id(pick.candidate) for pick in eligible if id(pick.candidate) not in kept_ids}
     if held_ids:
         result.judged = [item for item in result.judged if id(item) not in held_ids]
+    result.reserves = sorted(
+        {id(p.candidate): p for p in eligible if id(p.candidate) not in kept_ids}.values(),
+        key=lambda p: p.score, reverse=True,
+    )
     _apply_hourly_fill(result, news, memory, config, now, already_sent)
     return result, items

@@ -341,8 +341,12 @@ class RunEditorTests(unittest.TestCase):
         self.settings.ntfy_url = ""
         self.env = patch.dict(os.environ, {"LLM_API_KEY": "t", "EDITOR_ENABLED": "true"})
         self.env.start()
+        # The desk check looks stories up on the web; here it finds nothing and falls back to its rules.
+        self.lookup = patch.object(bot._desk, "gather", side_effect=lambda picks, *_a: [bot._desk.Evidence() for _ in picks])
+        self.lookup.start()
 
     def tearDown(self):
+        self.lookup.stop()
         self.env.stop()
         self.tmp.cleanup()
 
@@ -496,14 +500,14 @@ class RunEditorTests(unittest.TestCase):
                    "headline": "OpenAI raises $40 billion at $300 billion value in round led by SoftBank"}
         # The model calls the flagged follow-up a rewrite: nothing goes out.
         _code, sent, ask = self.run_with([valued], {"picks": [rewrite]}, later)
-        self.assertIn(f"(possible update of {sid}; new: 300)", ask.call_args.args[2])
+        self.assertIn(f"(possible update of {sid}; new: 300)", ask.call_args_list[0].args[2])
         self.assertEqual(sent, [])
         # A real new event (the round closed), confirmed as an update, passes the OpenAI cooldown.
         closed = news("OpenAI closes $40 billion funding round led by SoftBank", source="Reuters")
         closed = editor.replace(closed, published_at=later + timedelta(minutes=50))
         update = dict(rewrite, update=True, headline="OpenAI closes $40 billion funding round led by SoftBank")
         _code, sent, ask = self.run_with([closed], {"picks": [update]}, later + timedelta(hours=1))
-        self.assertIn(f"(possible update of {sid}; new: clos)", ask.call_args.args[2])
+        self.assertIn(f"(possible update of {sid}; new: clos)", ask.call_args_list[0].args[2])
         self.assertEqual(len(sent), 1)
         self.assertTrue(sent[0].title.startswith("Update: OpenAI closes"))
 
