@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import requests
 
@@ -262,6 +262,31 @@ class BackupModelTests(unittest.TestCase):
         answer, _asked, _ = self.ask(lambda _m: (429, ""), lambda _m: (500, ""))
         self.assertIsInstance(answer, editor.ModelUnavailable)
 
+
+    def test_blank_bytes_do_not_keep_a_slow_answer_alive(self):
+        """OpenRouter sends them while it waits, and a plain timeout then never ends the call."""
+        clock = [0.0]
+
+        def drip(_size):
+            while True:
+                clock[0] += 5
+                yield b" "
+        response = MagicMock(status_code=200)
+        response.__enter__.return_value = response
+        response.iter_content.side_effect = drip
+        with patch.object(editor.requests, "post", return_value=response), \
+                patch.object(editor.time, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(requests.Timeout):
+                editor._post_within("https://openrouter.ai/x", {}, {}, 30)
+        self.assertLessEqual(clock[0], 40)
+
+    def test_long_reasoning_is_switched_off_on_openrouter_only(self):
+        answer = (200, b'{"choices": [{"message": {"content": "{}"}}]}')
+        for backup in self.config(**self.KEYS).backups:
+            with patch.object(editor, "_post_within", return_value=answer) as post:
+                editor._call_openai_compatible(
+                    editor.EditorConfig(token=backup.token, api_url=backup.api_url), "m", "s", "u")
+            self.assertEqual(post.call_args.args[2].get("reasoning"), {"enabled": False} if backup.name == "OpenRouter" else None)
 
     def test_slow_backups_leave_the_small_model_its_time(self):
         clock, small = [0.0], []

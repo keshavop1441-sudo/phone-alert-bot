@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import json
 import os
 import tempfile
 import unittest
@@ -260,11 +261,9 @@ class ModelTests(unittest.TestCase):
     def test_falls_through_models_until_one_answers(self):
         config = EditorConfig(token="t", models=("a/big", "a/small"),
                               api_url="https://api.groq.com/openai/v1/chat/completions")
-        bad = Mock(status_code=429)
-        good = Mock(status_code=200)
-        good.json.return_value = {"choices": [{"message": {"content": '```json\n{"picks": []}\n```'}}]}
+        good = json.dumps({"choices": [{"message": {"content": '```json\n{"picks": []}\n```'}}]}).encode()
         with patch.object(editor, "_listed_models", return_value=[]), patch.object(editor.time, "sleep"), \
-                patch.object(editor.requests, "post", side_effect=[bad, bad, good]) as post:
+                patch.object(editor, "_post_within", side_effect=[(429, b""), (429, b""), (200, good)]) as post:
             model, reply = editor.ask_model(config, "s", "u")
         self.assertEqual((model, reply), ("a/small", {"picks": []}))
         self.assertEqual(post.call_count, 3)

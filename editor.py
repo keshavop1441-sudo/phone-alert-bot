@@ -109,7 +109,9 @@ class Backup:
 
 
 # Free models with a context large enough for a full slate (about 20,000 tokens) and a JSON mode.
-OPENROUTER_BACKUP_MODELS = ("z-ai/glm-5.3:free", "prime-intellect/intellect-4:free", "google/gemma-4-31b-it:free")
+# Tried on 23 December 2026 with the real prompt: these three answer in 10 to 15 seconds. GLM and Gemma were always busy.
+OPENROUTER_BACKUP_MODELS = (
+    "nvidia/nemotron-3.5-super-vl:free", "particle-ai/particle-1:free", "nvidia/nemotron-3.5-lightning:free", "z-ai/glm-5.3:free")
 CLOUDFLARE_BACKUP_MODELS = ("@cf/openai/gpt-oss-120b",)
 
 
@@ -1213,6 +1215,18 @@ def _call_gemini(config: EditorConfig, model: str, system: str, user: str) -> tu
     return 200, "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict) and not p.get("thought"))
 
 
+def _post_within(url: str, headers: dict, body: dict, seconds: float) -> tuple[int, bytes]:
+    """POST with a limit on the whole answer. OpenRouter sends blank bytes while it waits, which resets a normal timeout."""
+    end = time.monotonic() + seconds
+    with requests.post(url, headers=headers, json=body, timeout=seconds, stream=True) as response:
+        parts = []
+        for part in response.iter_content(8192):
+            parts.append(part)
+            if time.monotonic() > end:
+                raise requests.Timeout("the answer took too long")
+        return response.status_code, b"".join(parts)
+
+
 def _call_openai_compatible(config: EditorConfig, model: str, system: str, user: str) -> tuple[int, str]:
     body = {
         "model": model,
@@ -1221,16 +1235,14 @@ def _call_openai_compatible(config: EditorConfig, model: str, system: str, user:
         "response_format": {"type": "json_object"},
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
     }
-    response = requests.post(
-        config.api_url,
-        headers={"Authorization": f"Bearer {config.token}", "Content-Type": "application/json"},
-        json=body,
-        timeout=config.timeout,
-    )
-    if response.status_code != 200:
-        return response.status_code, ""
+    if urlsplit(config.api_url).hostname == "openrouter.ai":
+        body["reasoning"] = {"enabled": False}  # its free models otherwise think for over a minute, longer than a run can wait
+    status, content = _post_within(
+        config.api_url, {"Authorization": f"Bearer {config.token}", "Content-Type": "application/json"}, body, config.timeout)
+    if status != 200:
+        return status, ""
     try:
-        return 200, str(response.json()["choices"][0]["message"]["content"] or "")
+        return 200, str(json.loads(content)["choices"][0]["message"]["content"] or "")
     except (KeyError, IndexError, TypeError, ValueError):
         return 200, ""
 
