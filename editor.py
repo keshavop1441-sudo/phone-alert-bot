@@ -60,6 +60,10 @@ HOURLY_BREAKING_CAP = 3
 # After this many alerts are still available, later hours keep a single slot
 # so a busy morning cannot spend the whole day.
 QUIET_ROOM_FLOOR = 23
+# Past that point an hour gets one ordinary story, and a second only for one that clearly cannot wait: a 9 or 10, or
+# an 8 that this many outlets carry.
+STRONG_HOURLY_CAP = 2
+WIDE_COVERAGE = 4
 MAX_PROMPT_SENT = 64
 # Total seconds the model calls may take in one run (retries and fallback models included): external-timer
 # polls time out at 5 minutes, and fetching sources and delivering alerts need the rest.
@@ -468,6 +472,15 @@ class NewsMemory:
             keys + keys,
         ).fetchone() is not None
 
+    def was_sent(self, *keys: str) -> bool:
+        """True when one of these keys belongs to an alert that went out, not merely to a headline that was judged."""
+        keys = tuple(k for k in keys if k)
+        slots = ",".join("?" for _ in keys)
+        return bool(keys) and self.db.execute(
+            f"SELECT 1 FROM editor_sent WHERE status != 'failed' AND (url_key IN ({slots}) OR title_key IN ({slots}))",
+            keys + keys,
+        ).fetchone() is not None
+
     def sent_at_url(self, key: str) -> SentStory | None:
         """The newest alert sent (or possibly sent) from this exact link, if any."""
         row = self.db.execute(
@@ -672,6 +685,39 @@ def _strip_overlapping_lead(title: str, summary: str) -> str:
     return clean
 
 
+def _outlet(item: Candidate) -> str:
+    """One name per publisher, so "CNBC" and "CNBC.com" or two feeds of one site count once."""
+    name = re.sub(r"\.(?:com|net|org|co\.uk|in)\b", "", (item.source or "").casefold())
+    return re.sub(r"[^a-z0-9]+", "", name.split(" - ")[0]) or "unknown"
+
+
+def _earlier_coverage(
+    clusters: list[tuple[list[Candidate], frozenset[str], str]], passed_over: list[Candidate],
+) -> dict[int, list[Candidate]]:
+    """For each new story, the articles about it that earlier runs judged and did not send."""
+    by_word: dict[str, set[int]] = {}
+    for index, (_members, tokens, _entity) in enumerate(clusters):
+        for token in tokens:
+            by_word.setdefault(token, set()).add(index)
+    found: dict[int, list[Candidate]] = {}
+    for item in passed_over:
+        title = clean_title(item.title)
+        tokens = title_tokens(title)
+        shared: dict[int, int] = {}
+        for token in tokens:
+            for index in by_word.get(token, ()):
+                shared[index] = shared.get(index, 0) + 1
+        close = [index for index, count in shared.items() if count >= 2]
+        if not close or editor_junk_reason(item):
+            continue
+        entity = item.entity or next((n for n, p in RULE_ENTITIES.items() if p.search(title)), "")
+        for index in sorted(close, key=lambda i: shared[i], reverse=True):
+            if same_event(tokens, clusters[index][1], entity, clusters[index][2]):
+                found.setdefault(index, []).append(item)
+                break
+    return found
+
+
 def fresh_candidates(
     news: list[Candidate],
     memory: NewsMemory,
@@ -697,6 +743,8 @@ def fresh_candidates(
     sent = memory.recent(now, PROMPT_SENT_HOURS)
     prompt_sent_ids = {story.row_id for story in sent[:MAX_PROMPT_SENT]}
     clusters: list[tuple[list[Candidate], frozenset[str], str]] = []
+    passed_over: list[Candidate] = []  # judged in an earlier run and not sent; they still show how widely a story is carried
+    echoes: set[int] = set()  # groups made only of headlines whose exact wording was judged before
     aware_news = [c for c in news if c.published_at is not None and c.published_at.utcoffset() is not None]
     for candidate in sorted(aware_news, key=lambda c: c.published_at, reverse=True):
         if not (since <= candidate.published_at <= now + timedelta(minutes=10)):
@@ -705,11 +753,17 @@ def fresh_candidates(
         if len(title) < 20:
             continue
         link_key, wording_key = candidate_keys(candidate)
+        echo = False
         if memory.knows(wording_key) and not (
             # Labs announce separate resets in the same words, so a reset post is known by its link alone.
             is_official_reset_notice(candidate) and not memory.knows(link_key)
         ):
-            continue
+            if corroboration is None or candidate.role or memory.was_sent(link_key, wording_key):
+                continue
+            if memory.knows(link_key):
+                passed_over.append(candidate)
+                continue
+            echo = True  # another outlet running the same headline: worth a second look only once many do
         url_story = None
         if memory.knows(link_key):
             # The same link with new wording: a live-updated article ("Fed meets" -> "Fed cuts rates 25 bp").
@@ -722,7 +776,7 @@ def fresh_candidates(
                 continue
         if already_sent and already_sent(candidate):
             continue
-        if editor_junk_reason(candidate):
+        if editor_junk_reason(candidate) or off_topic(candidate):
             if rejected is not None:
                 rejected.append(candidate)
             continue
@@ -753,11 +807,17 @@ def fresh_candidates(
         )
         if matched_cluster is not None:
             matched_cluster[0].append(candidate)
+            if not echo:
+                echoes.discard(id(matched_cluster[0]))
             continue
         clusters.append(([candidate], tokens, cand_entity))
+        if echo:
+            echoes.add(id(clusters[-1][0]))
         # A caller that does not ask for a ranked slate keeps the historical newest-90 cut.
         if recent_hours is None and len(clusters) >= MAX_PROMPT_ITEMS:
             break
+
+    earlier = _earlier_coverage(clusters, passed_over)
 
     def _rep_rank(item: Candidate) -> tuple[int, int, int, datetime]:
         t = clean_title(item.title)
@@ -770,7 +830,15 @@ def fresh_candidates(
 
     picked: list[Candidate] = []
     cluster_siblings: dict[int, list[Candidate]] = {}
-    for members, _, _ in clusters:
+    for index, (members, _, _) in enumerate(clusters):
+        known = earlier.get(index, [])
+        wide = len({_outlet(m) for m in [*members, *known]}) >= WIDE_COVERAGE
+        if id(members) in echoes and not wide:
+            continue
+        if known and wide:
+            # Skipped when one site had it, but now many do: show it again, led by the best outlet.
+            members = [*members, *known]
+            known = []
         best = max(members, key=_rep_rank)
         siblings = [m for m in members if m is not best]
         picked.append(best)
@@ -780,10 +848,10 @@ def fresh_candidates(
                 if sib in possible_updates:
                     possible_updates[best] = possible_updates[sib]
                     break
-        if corroboration is not None and siblings:
-            distinct_sources = list(dict.fromkeys(
-                (m.source or "").strip() for m in [best, *siblings] if (m.source or "").strip()
-            ))
+        if corroboration is not None and (siblings or known):
+            distinct_sources = list({
+                _outlet(m): m.source.strip() for m in reversed([best, *siblings, *known]) if (m.source or "").strip()
+            }.values())[::-1]
             if len(distinct_sources) >= 2:
                 corroboration[best] = distinct_sources
         if fused_summaries is not None and siblings:
@@ -811,7 +879,7 @@ def fresh_candidates(
         posts = [item for item in picked if item.role]
         selected = [item for item in picked if not item.role]
         if len(selected) > MAX_PROMPT_ITEMS:
-            selected = _prompt_slate(selected, now, recent_hours)
+            selected = _prompt_slate(selected, now, recent_hours, corroboration)
         selected = selected + _x_slate(posts)
     # A reset post is short and social, so the 90-seat slate can drop it. Keep every one.
     seen = {id(item) for item in selected}
@@ -895,7 +963,8 @@ REJECT (score 1-5), however big the name in it:
 - US domestic politics and routine agency personnel votes: confirmations, nominee rejections, hearings, partisan fights,
   or leadership vacancies at US agencies (FTC, SEC, CFPB, CFTC, FCC) UNLESS the action directly enacts a concrete rule,
   export control, tariff, antitrust order, or market-moving policy affecting global tech, chips, AI, or markets.
-- Space launches, school and education policy, a lab's internal process, and benchmarks few people follow.
+- Medicines, clinical trials and biotech, even when AI helped find them (Marksans Pharma is the only exception).
+- Space launches, school and education policy, one user's anecdote about a product, a lab's internal process, and benchmarks few people follow.
 - Trivial product tweaks (a menu change, a patch version with small fixes, "now in X more countries"), awards, hires
   below CEO level, small partnerships.
 - Stale news: anything that happened more than a day before the current time, or an anniversary or recap. The age shown
@@ -915,6 +984,12 @@ Score each item 1-10:
 
 Rules:
 - Only score what the item itself says happened. Do not invent facts or numbers.
+- "[N sources: ...]" means N outlets carry the event. Wide coverage of a story on his topics is strong evidence that it
+  matters: with 4 or more outlets, a real event on topics 1-5 is an 8 or higher. It never rescues an off-topic story.
+- Government action in motion is news, not a rumour, when a top wire or named officials report something specific that
+  would move chips, AI or markets: a government weighing named export curbs or tariffs as retaliation, a president
+  saying whether he will sign a bill that has passed, or banned chips found where they should not be. Score 8.
+  Word it as what is reported ("China weighs ...", "Trump declines to say ..."), never as done.
 - Several items about one event: pick only one, preferring the primary source (the company's own post or release, SEC
   filing, central bank, regulator), then a top wire (Reuters, Bloomberg, WSJ, FT, CNBC, AP), then others. A model
   launch and an independent benchmark result for that model are two different events.
@@ -1234,6 +1309,7 @@ class Pick:
     update: bool
     source_summary: str = ""
     checked: bool = False  # the desk check wrote this and tied its numbers to the article
+    outlets: int = 0  # how many outlets carry the story
 
 
 def _short(text: str, limit: int) -> str:
@@ -1310,6 +1386,7 @@ def choose(
     floor_score: int = WIRE_FLOOR_SCORE,
     eligible_out: list | None = None,
     fused_summaries: dict[Candidate, str] | None = None,
+    corroboration: dict[Candidate, list[str]] | None = None,
 ) -> list[Pick]:
     by_id = {f"N{index}": item for index, item in enumerate(items, 1)}
     sent_ids = {f"S{story.row_id}" for story in sent}
@@ -1348,6 +1425,8 @@ def choose(
         if category == "Leak" and candidate.role != "official" and not re.match(r"leak\b", headline, re.I):
             headline = _short("Leak: " + headline, HEADLINE_MAX_CHARS)
         entity = _short(entry.get("entity") or candidate.entity or category, 40)
+        if not update and off_topic(candidate, headline):
+            continue  # the model sometimes lifts a rocket, a drug or a car dealer to a 7 to fill an hour
         named = bool(str(entry.get("entity") or candidate.entity or "").strip())
         tokens = title_tokens(headline) | title_tokens(candidate.title)
         if not update and any(same_event(tokens, story.tokens, entity, story.entity) for story in sent):
@@ -1382,8 +1461,9 @@ def choose(
             why=_whole_sentences(entry.get("why"), WHY_MAX_CHARS),
             update=update,
             source_summary=(fused_summaries or {}).get(candidate, ""),
+            outlets=len((corroboration or {}).get(candidate, ())),
         ))
-    picks.sort(key=lambda p: p.score, reverse=True)
+    picks.sort(key=lambda p: (p.score, p.outlets), reverse=True)
     if eligible_out is not None:
         eligible_out.extend(p for p in picks if p.score >= config.min_score or _concrete_floor(p))
     return _cap_wire_picks(picks, config, room_today, sent_this_hour, floor_score)
@@ -1394,22 +1474,24 @@ def _cap_wire_picks(
 ) -> list[Pick]:
     """Up to three stories at or above min_score per hour, or one floor-score story when there is no blockbuster.
 
-    A 10 still goes out when the day's room is already gone. The hourly cap does not swallow it.
+    Once the day is a third spent, an hour carries one ordinary story and a second only when it is strong, so big news
+    does not queue for hours behind small news. A 10 still goes out when the day's room is already gone.
     """
     breaking = [p for p in picks if p.score >= config.min_score]
     daily_limit = max(0, min(config.max_per_run, room_today))
     quiet_floor = min(QUIET_ROOM_FLOOR, max(0, config.max_per_day - 3))
-    if breaking:
-        hourly_left = max(0, HOURLY_BREAKING_CAP - max(0, sent_this_hour))
-        if room_today <= quiet_floor:
-            hourly_left = min(hourly_left, 0 if sent_this_hour else 1)
-        limit = min(daily_limit, hourly_left)
-        pool = breaking
-    else:
-        hourly_left = 0 if sent_this_hour else 1
-        limit = min(daily_limit, hourly_left)
+    sent_this_hour = max(0, sent_this_hour)
+    if not breaking:
         pool = [p for p in picks if p.score >= floor_score and _concrete_floor(p)]
-    kept = pool[:limit]
+        kept = pool[:min(daily_limit, 0 if sent_this_hour else 1)]
+    elif room_today > quiet_floor:
+        kept = breaking[:min(daily_limit, max(0, HOURLY_BREAKING_CAP - sent_this_hour))]
+    else:
+        kept = []
+        for pick in breaking:
+            taken = sent_this_hour + len(kept)
+            if len(kept) < daily_limit and taken < (STRONG_HOURLY_CAP if _strong(pick) else 1):
+                kept.append(pick)
     # A 10 still goes out when the day is full, once in that clock hour.
     if room_today <= 0 and sent_this_hour <= 0:
         seen = {id(p.candidate) for p in kept}
@@ -1417,6 +1499,10 @@ def _cap_wire_picks(
         overflow = [p for p in picks if p.score >= 10 and id(p.candidate) not in seen]
         kept += overflow[:extra]
     return kept
+
+
+def _strong(pick: Pick) -> bool:
+    return pick.score >= 9 or (pick.score >= 8 and pick.outlets >= WIDE_COVERAGE)
 
 
 def _different_labs(left: str, right: str) -> bool:
@@ -1722,6 +1808,57 @@ LOW_TIER = _RX(r"富途|futu|marketscreener|inshorts|yugatech|dataconomy|arise|b
                r"smbtech|mashable|wccftech|globenewswire|accesswire|ein presswire|x: |reddit|medium|substack")
 
 
+# Subjects the reader never asked for, whoever publishes them. Each one here was sent to his phone by mistake once.
+_TECH_LINK = _RX(r"\bai\b|artificial intelligence|\bchips?\b|chipmak|semiconductor|\bgpus?\b|memory|data cent(?:er|re)|\bcloud\b|"
+                 r"software|\btech|\bllms?\b|robot|quantum|cyber|\bapp\b|internet|telecom|\biphone|export control")
+_OFF_TOPIC = (
+    ("space", _RX(r"\bstarship\b|\brockets?\b|spacecraft|\bastronauts?\b|\bbooster (?:catch|landing)|\bfalcon (?:9|heavy)\b|\blaunchpad\b"),
+     _RX(r"\bipo\b|\bai\b|\bchips?\b|\bnvidia\b|\$\s?\d")),
+    ("medicine", _RX(r"\bdrugs?\b|\bhuman trials?\b|\bclinical (?:trials?|stage)\b|\bphase (?:[1-3]|i{1,3})\b|\btherap(?:y|ies)\b|\bvaccines?\b|"
+                     r"parkinson|alzheimer|\bcancer\b|\boncology\b|\bobesity\b"), _RX(r"marksans|\btariff")),
+    ("hobby hardware", _RX(r"\bmodders?\b|\bmodded\b|\boverclock"), None),
+    ("ex-official's opinion", _RX(r"\b(?:ex|former)[- ](?:[\w-]+ ){0,4}(?:policymaker|governor|official|economist|board member|president|chief)s?\b"
+                                  r".{0,20}\b(?:says?|said|sees?|expects?|warns?|predicts?)\b"), None),
+    ("market wrap", _RX(r"\b(?:wall st(?:reet)?|s&p 500|nasdaq|dow|sensex|nifty|stocks?|markets?|futures)\b(?: \w+){0,2} "
+                        r"(?:closes?|ends?|opens?|finish(?:es)?|settles?) (?:\w+ ){0,2}(?:higher|lower|up|down|flat|mixed|green|red)\b"),
+     _RX(r"\b(?:record|circuit breaker|worst|biggest|crash)")),
+    ("small fraud case", _RX(r"\bsec\b.{0,20}\bcharges?\b|\bcharged (?:in|with)\b.{0,60}\bfraud|\bponzi\b|\bfraud scheme\b"), None),
+    ("gift", _RX(r"\btrump accounts?\b|\bcharitable (?:gift|donation)"), None),
+)
+_BREACH = _RX(r"\bdata (?:breach|leak)\b|\bbreach(?:ed|es)?\b|\bhack(?:ed|ers?)\b|\bransomware\b|\bcyber-?attack|\boffline after\b")
+_CLOUD_NAMES = _RX(r"github|cloudflare|\bokta\b|crowdstrike|snowflake|hugging face|\bnpm\b|pypi|\bstripe\b|\bvercel\b|mistral|perplexity|"
+                   r"cursor|\bai (?:lab|model|agent)|\brbi\b|\bbank|exchange\b|billion")
+_DEAL = _RX(r"\bto (?:buy|acquire)\b|\bacqui(?:res?|red|sition)\b|\bmerg(?:er|es|ing)\b|\bbuyout\b|\btakeover\b")
+
+
+def off_topic(item: Candidate, headline: str = "") -> str:
+    """Which unwanted subject a story is about, or "". Followed companies' own posts and filings always pass."""
+    if item.role in {"official", "staff", "bench"} or item.kind in {"filing", "macro", "regulator", "status"} and item.verified:
+        return ""
+    title = f"{clean_title(item.title)} {headline}".strip()
+    if "marksans" in title.lower():
+        return ""
+    for name, subject, excuse in _OFF_TOPIC:
+        if subject.search(title) and not (excuse and excuse.search(title)):
+            if name == "small fraud case" and any(
+                pattern.search(title) for key, pattern in RULE_ENTITIES.items() if key not in {"SEC", "DOJ", "FTC", "FDA"}
+            ):
+                continue
+            return name
+    followed = any(pattern.search(title) for key, pattern in RULE_ENTITIES.items() if key not in {"SEC", "DOJ", "FTC", "FDA"})
+    if _BREACH.search(title) and not followed and not _CLOUD_NAMES.search(title):
+        return "breach at an ordinary organisation"
+    if _DEAL.search(title) and not followed:
+        text = f"{title} {(item.summary or '')[:400]}"
+        money = max((float(n) * (1000 if unit.lower().startswith("t") else 1) for n, unit in RULE_MONEY.findall(text)), default=0)
+        if money < 20 and not _TECH_LINK.search(text):
+            return "deal with no tech link"
+    host = (urlsplit(item.url).hostname or "").lower()
+    if item.source == "Hacker News" and host in {"news.ycombinator.com", "gist.github.com"}:
+        return "personal post"
+    return ""
+
+
 def rule_score(item: Candidate) -> tuple[int, str]:
     """A strict, explainable importance score for one headline, with the entity it is about."""
     title = clean_title(item.title)
@@ -1955,11 +2092,17 @@ def _prompt_signal(candidate: Candidate) -> int:
 
 def _take_diverse(
     items: list[Candidate], limit: int, *, minimum: int | None = None, per_source: int = 6,
+    corroboration: dict[Candidate, list[str]] | None = None,
 ) -> list[Candidate]:
     if limit <= 0:
         return []
-    pool = [item for item in items if minimum is None or _prompt_signal(item) >= minimum]
-    pool.sort(key=lambda item: (_prompt_signal(item), item.published_at), reverse=True)
+
+    def signal(item: Candidate) -> int:
+        outlets = len((corroboration or {}).get(item, ()))
+        return _prompt_signal(item) + (min(outlets, 8) if outlets >= 3 else 0)
+
+    pool = [item for item in items if minimum is None or signal(item) >= minimum]
+    pool.sort(key=lambda item: (signal(item), item.published_at), reverse=True)
     chosen: list[Candidate] = []
     deferred: list[Candidate] = []
     counts: dict[str, int] = {}
@@ -1999,21 +2142,24 @@ def _x_slate(posts: list[Candidate]) -> list[Candidate]:
     return sorted(chosen, key=lambda p: p.published_at, reverse=True)
 
 
-def _prompt_slate(items: list[Candidate], now: datetime, recent_hours: float) -> list[Candidate]:
+def _prompt_slate(
+    items: list[Candidate], now: datetime, recent_hours: float,
+    corroboration: dict[Candidate, list[str]] | None = None,
+) -> list[Candidate]:
     """When more than 90 headlines survive, keep recent ones and reserve seats for older hard facts."""
     recent_cut = now - timedelta(hours=recent_hours)
     recent: list[Candidate] = []
     older: list[Candidate] = []
     for item in items:
         (recent if item.published_at >= recent_cut else older).append(item)
-    chosen_recent = _take_diverse(recent, min(PROMPT_RECENT_SLOTS, MAX_PROMPT_ITEMS))
+    chosen_recent = _take_diverse(recent, min(PROMPT_RECENT_SLOTS, MAX_PROMPT_ITEMS), corroboration=corroboration)
     older_limit = min(PROMPT_OLDER_SLOTS, MAX_PROMPT_ITEMS - len(chosen_recent))
-    chosen_older = _take_diverse(older, older_limit, minimum=3)
+    chosen_older = _take_diverse(older, older_limit, minimum=3, corroboration=corroboration)
     spare = MAX_PROMPT_ITEMS - len(chosen_recent) - len(chosen_older)
     if spare:
         used = {id(item) for item in chosen_recent + chosen_older}
         rest = [item for item in recent + older if id(item) not in used]
-        chosen_older.extend(_take_diverse(rest, spare))
+        chosen_older.extend(_take_diverse(rest, spare, corroboration=corroboration))
     return sorted(chosen_recent + chosen_older, key=lambda item: item.published_at, reverse=True)
 
 
@@ -2041,7 +2187,7 @@ def _hourly_fill_ok(
         return False
     if item.kind == "social" and not is_official_reset_notice(item):
         return False
-    if editor_junk_reason(item) or RULE_JUNK.search(title):
+    if editor_junk_reason(item) or off_topic(item) or RULE_JUNK.search(title):
         return False
     if already_sent and already_sent(item):
         return False
@@ -2225,7 +2371,7 @@ def review(
     result.picks = choose(
         reply, items, sent, config, room, now,
         sent_this_hour=sent_this_hour, floor_score=floor_score, eligible_out=eligible,
-        fused_summaries=fused_summaries,
+        fused_summaries=fused_summaries, corroboration=corroboration,
     )
     kept_ids = {id(pick.candidate) for pick in result.picks}
     # Stories that cleared the bar but lost the hourly or daily cap stay eligible next poll.
@@ -2254,6 +2400,7 @@ def review(
         result.picks = choose(
             reply, items, sent, config_before_penalty, room, now,
             sent_this_hour=sent_this_hour, floor_score=base_min_score, fused_summaries=fused_summaries,
+            corroboration=corroboration,
         )[:1]
     kept_ids = {id(pick.candidate) for pick in result.picks}
     held_ids = lite_held | {id(pick.candidate) for pick in eligible if id(pick.candidate) not in kept_ids}

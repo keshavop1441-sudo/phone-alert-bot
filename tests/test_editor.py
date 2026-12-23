@@ -375,14 +375,14 @@ class RunEditorTests(unittest.TestCase):
 
     def test_lite_fallback_model_needs_one_point_more_and_does_not_screen_held_8s(self):
         item = news("Spotify to cut 5% of its workforce")
-        reply = {"picks": [{"id": "N1", "score": 8, "headline": "Spotify to cut 5% of its workforce"}]}
+        reply = {"picks": [{"id": "N1", "score": 8, "headline": "Spotify to cut 5% of its workforce", "why": "Ads slowed."}]}
         _code, sent, _ = self.run_with([item], reply, model="gemini-flash-lite-latest")
         self.assertEqual(len(sent), 1)
         self.assertIn("Spotify", sent[0].title)
 
     def test_transient_model_failure_cooldown_expires_after_one_hour(self):
         item = news("Nvidia agrees to buy Groq for $20 billion")
-        reply = {"picks": [{"id": "N1", "score": 9, "entity": "Nvidia", "headline": "Nvidia buys Groq for $20B"}]}
+        reply = {"picks": [{"id": "N1", "score": 9, "entity": "Nvidia", "why": "It explains the cause.", "headline": "Nvidia buys Groq for $20B"}]}
         with NewsMemory(self.settings.state_path) as memory:
             memory.set_meta("model_failed:gemini-3.7-flash", (NOW - timedelta(minutes=30)).isoformat())
             with patch.object(editor, "ask_model", return_value=("gemini-3.7-flash", reply)) as ask:
@@ -399,7 +399,7 @@ class RunEditorTests(unittest.TestCase):
 
     def test_full_gemini_model_keeps_the_normal_bar(self):
         item = news("Meta loses EU court fight over Facebook and Instagram ad data")
-        reply = {"picks": [{"id": "N1", "score": 8, "headline": "Meta loses EU court fight over ad data"}]}
+        reply = {"picks": [{"id": "N1", "score": 8, "headline": "Meta loses EU court fight over ad data", "why": "It ends a 2023 case."}]}
         _code, sent, _ = self.run_with([item], reply, model="gemini-3.6-flash")
         self.assertEqual(len(sent), 1)
 
@@ -427,7 +427,7 @@ class RunEditorTests(unittest.TestCase):
     def test_failed_send_is_not_screened_and_channel_filtered_is_not_an_error(self):
         from notifier import DeliveryError
         item = news("Nvidia files delayed 10-Q, reports $80B quarterly revenue")
-        reply = {"picks": [{"id": "N1", "score": 9, "entity": "Nvidia", "category": "Earnings",
+        reply = {"picks": [{"id": "N1", "score": 9, "entity": "Nvidia", "why": "It explains the cause.", "category": "Earnings",
                             "headline": "Nvidia files delayed 10-Q with $80B revenue"}]}
         # Channel-filtered alert (e.g. NTFY_MIN_URGENCY=critical) returns exit 0 and sends nothing.
         filtered_notifier = Mock()
@@ -487,7 +487,7 @@ class RunEditorTests(unittest.TestCase):
 
     def test_follow_up_with_new_decision_is_flagged_to_the_model_and_sent_as_update(self):
         first = news("OpenAI raises $40 billion in funding round led by SoftBank")
-        reply = {"picks": [{"id": "N1", "score": 9, "entity": "OpenAI", "category": "Funding",
+        reply = {"picks": [{"id": "N1", "score": 9, "entity": "OpenAI", "why": "It explains the cause.", "category": "Funding",
                             "headline": "OpenAI raises $40 billion in funding round led by SoftBank"}]}
         _code, sent, _ = self.run_with([first], reply)
         self.assertEqual(len(sent), 1)
@@ -496,7 +496,7 @@ class RunEditorTests(unittest.TestCase):
             sid = f"S{memory.recent(later, 72)[0].row_id}"
         valued = news("OpenAI raises $40 billion at $300 billion value in round led by SoftBank", source="CNBC")
         valued = editor.replace(valued, published_at=later - timedelta(minutes=10))
-        rewrite = {"id": "N1", "score": 8, "entity": "OpenAI", "category": "Funding", "sent_id": sid, "update": False,
+        rewrite = {"id": "N1", "score": 8, "entity": "OpenAI", "why": "It explains the cause.", "category": "Funding", "sent_id": sid, "update": False,
                    "headline": "OpenAI raises $40 billion at $300 billion value in round led by SoftBank"}
         # The model calls the flagged follow-up a rewrite: nothing goes out.
         _code, sent, ask = self.run_with([valued], {"picks": [rewrite]}, later)
@@ -859,7 +859,7 @@ class WirePaceTests(MemoryCase):
         self.assertEqual(blocked.picks, [])
         self.assertEqual(config.fallback_max_per_day, 3)
 
-    def test_spare_daily_room_keeps_later_hours_to_one_alert(self):
+    def test_later_hours_carry_one_ordinary_story_and_a_second_only_when_it_is_strong(self):
         items = [
             news("Micron forecasts Q2 revenue of $18.7 billion"),
             news("Fed raises interest rates by 25 basis points"),
@@ -870,7 +870,17 @@ class WirePaceTests(MemoryCase):
             for i in range(1, 4)
         ]}
         self.assertEqual(len(choose(reply, items, [], self.config, 36, NOW)), 3)
+        # On 22-23 December 23 hours in a row sent exactly one alert, while bigger stories waited up to ten hours.
+        self.assertEqual(len(choose(reply, items, [], self.config, 23, NOW)), 2)
+        self.assertEqual(len(choose(reply, items, [], self.config, 23, NOW, sent_this_hour=1)), 1)
+        self.assertEqual(choose(reply, items, [], self.config, 23, NOW, sent_this_hour=2), [])
+        for pick in reply["picks"]:
+            pick["score"] = 8
         self.assertEqual(len(choose(reply, items, [], self.config, 23, NOW)), 1)
+        self.assertEqual(choose(reply, items, [], self.config, 23, NOW, sent_this_hour=1), [])
+        wide = {items[2]: ["Reuters", "CNBC", "Bloomberg", "Nikkei"]}
+        first, = choose(reply, items, [], self.config, 23, NOW, sent_this_hour=1, corroboration=wide)
+        self.assertEqual(first.entity, "Samsung")
 
     def test_empty_model_hour_still_sends_one_concrete_story(self):
         item = news("ASML posts quarterly bookings of 7.2 billion euros")

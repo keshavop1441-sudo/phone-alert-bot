@@ -124,7 +124,7 @@ class DeskCheckTests(unittest.TestCase):
     def test_no_time_left_uses_the_rules_and_never_waits_for_a_model(self):
         config = editor.EditorConfig(token="t")
         with patch.object(editor, "ask_model") as ask:
-            kept, _dropped, model = desk.check([pick("Nvidia launches a chip")], [], [], config, NOW,
+            kept, _dropped, model = desk.check([pick("Nvidia launches a chip", why="It ships in May.")], [], [], config, NOW,
                                                search=lambda _q: [], read=lambda _u: "", seconds_left=5)
         ask.assert_not_called()
         self.assertEqual((len(kept), model), (1, ""))
